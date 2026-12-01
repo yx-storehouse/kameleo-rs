@@ -1,0 +1,130 @@
+//! Standalone single-binary Kameleo Local Rust Engine (`kameleo-engine.exe`).
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+use kameleo_core::config::{EngineConfig, DEFAULT_HOST, DEFAULT_PORT};
+use kameleo_server::{build_router, AppState};
+use tokio::net::TcpListener;
+use tracing::info;
+
+fn open_desktop_window(url: &str) {
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ];
+    for exe in candidates {
+        if PathBuf::from(exe).exists() {
+            let _ = Command::new(exe)
+                .args([
+                    &format!("--app={url}"),
+                    "--window-size=1400,880",
+                    "--no-first-run",
+                ])
+                .spawn();
+            return;
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "kameleo_engine=info,kameleo_server=info,kameleo_core=info".into()),
+        )
+        .init();
+
+    let mut host = DEFAULT_HOST.to_string();
+    let mut port = DEFAULT_PORT;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut open_app = false;
+
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--pack-bundle") {
+        // Usage: kameleo-engine.exe --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level]
+        if args.len() < 6 {
+            anyhow::bail!("Usage: --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level]");
+        }
+        let base_exe = PathBuf::from(&args[2]);
+        let out_exe = PathBuf::from(&args[3]);
+        let c_db = PathBuf::from(&args[4]);
+        let kernel_dir = PathBuf::from(&args[5]);
+        let level: i32 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(6);
+        let t0 = std::time::Instant::now();
+        let (payload_len, total_len) = kameleo_core::bundle::pack_all_in_one_exe(
+            &base_exe,
+            &out_exe,
+            Some(c_db.as_path()),
+            &kernel_dir,
+            level,
+        )?;
+        println!(
+            "Packed {} in {:.2}s (embedded payload={:.2} MB, total exe={:.2} MB)",
+            out_exe.display(),
+            t0.elapsed().as_secs_f64(),
+            payload_len as f64 / (1024.0 * 1024.0),
+            total_len as f64 / (1024.0 * 1024.0),
+        );
+        return Ok(());
+    }
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(DEFAULT_PORT);
+                i += 2;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--open-app" => {
+                open_app = true;
+                i += 1;
+            }
+            "--headless-server" => {
+                open_app = false;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    // Bind BEFORE creating AppState so `--port 0` resolves the actual listening port for Origin/Host security checks!
+    let listener = TcpListener::bind((host.as_str(), port)).await?;
+    let bound = listener.local_addr()?;
+    let cfg = EngineConfig::discover(None, data_dir, Some(host.clone()), Some(bound.port()));
+    let state = AppState::new(cfg.clone())?;
+    let router = build_router(state.clone());
+    let url = format!("http://{bound}");
+    info!("Kameleo Local Rust Engine listening on {url}");
+    info!(
+        "c.db={} | proxy.exe={} | kernels={}",
+        cfg.has_cdb(),
+        cfg.has_proxy_exe(),
+        kameleo_core::kernel_mgr::list_installed_kernels(&cfg).len()
+    );
+
+    if open_app {
+        open_desktop_window(&url);
+    }
+
+    let runtime = state.runtime.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutting down... gracefully closing all running Chroma instances");
+            runtime.stop_all().await;
+        })
+        .await?;
+
+    Ok(())
+}

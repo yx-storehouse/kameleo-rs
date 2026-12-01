@@ -1,0 +1,10 @@
+/target/
+/dist/
+/data/
+/crates/kameleo-desktop/gen/
+/ui-demos/
+/ui-demos-roxy/
+**/__pycache__/
+*.pyc
+*.log
+*.tmp

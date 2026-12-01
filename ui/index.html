@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kameleo浏览器 — Rust 本地离线指纹控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231684fc'/%3E%3Cpath d='M16 6l10 5-10 5-10-5 10-5zm-10 10l10 5 10-5m-20 5l10 5 10-5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 17l9 5 9-5"/><path d="M3 12l9 5 9-5"/>
+          </svg>
+        </div>
+        <span class="brand-title">Kameleo浏览器</span>
+        <span class="brand-ver" id="hdr-engine-tag">Rust</span>
+      </div>
+
+      <div class="top-right">
+        <button class="engine-banner" id="btn-banner-kernels">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          <span id="hdr-kernel-summary">离线 Chroma · 无限窗口 →</span>
+        </button>
+        <span class="v-sep"></span>
+        <div class="ip-pill" title="本地控制面 REST API &amp; CDP 网关监听地址">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#1684fc" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          <span>本地引擎</span>
+          <code id="st-addr">127.0.0.1:5055</code>
+        </div>
+        <label class="icon-sq" title="导入 .kprofile.zip 归档包">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <input id="import-zip-input" type="file" accept=".zip" hidden />
+        </label>
+        <button class="icon-sq" id="btn-top-legacy" title="从原版 Kameleo Workspace 导入 profile.bin">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="badge-dot hidden" id="legacy-dot">!</span>
+        </button>
+        <button class="icon-sq" id="btn-theme-toggle" title="切换冰川浅色 / 护眼暗色主题">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button class="icon-sq" id="btn-top-refresh" title="刷新窗口与引擎状态">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <div class="ws-chip" id="btn-health-check" title="点击查看本地引擎体检信息">
+          <div class="ws-avatar">KM</div>
+          <span>Local Workspace</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="body">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <button class="cta-create" id="btn-new-profile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="9" x2="12" y2="15"/><line x1="9" y1="12" x2="15" y2="12"/></svg>
+          创建窗口
+        </button>
+
+        <div class="nav-scroll">
+          <button class="nav-item active" data-nav="windows">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+            窗口管理
+          </button>
+          <button class="nav-item" data-nav="projects">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            项目管理
+            <span class="nav-tag num" id="nav-folder-cnt">0</span>
+          </button>
+          <button class="nav-item" data-nav="proxies">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            代理 IP
+            <span class="nav-tag" id="nav-proxy-tag">Relay</span>
+          </button>
+          <button class="nav-item" data-nav="fingerprints">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 11a2 2 0 0 0-2 2c0 1.2-.1 2.5-.3 4"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M18 12c0 3 0 6-.5 8"/><path d="M14 13c0 2.5 0 6-1 8.5"/></svg>
+            指纹硬件库
+            <span class="nav-tag num" id="nav-cdb-tag">777</span>
+          </button>
+          <button class="nav-item" data-nav="kernels">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
+            内核管理
+            <span class="nav-tag num" id="nav-kernel-cnt">0</span>
+          </button>
+
+          <div class="nav-group-hdr">
+            <span>AI &amp; 自动化</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+          </div>
+
+          <button class="nav-item" data-nav="cdp">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#9333ea" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+            <span style="color:#9333ea;font-weight:600">CDP 网关</span>
+            <span class="nav-tag ai">自动化</span>
+          </button>
+          <button class="nav-item" data-nav="cookies">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            Cookie 同步
+          </button>
+
+          <div class="nav-divider"></div>
+          <button class="nav-item" id="btn-nav-legacy">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            原版迁移
+          </button>
+          <button class="nav-item" id="btn-nav-health">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            引擎状态
+          </button>
+        </div>
+
+        <!-- Bottom Local Engine Status Card -->
+        <div class="local-card">
+          <span class="local-badge">本地离线版</span>
+          <div class="seg-bar" id="seg-bar">
+            <div class="seg-cell"></div><div class="seg-cell"></div><div class="seg-cell"></div><div class="seg-cell"></div><div class="seg-cell"></div>
+          </div>
+          <div class="local-row">
+            <span>运行中窗口</span>
+            <strong id="st-running">0 / ∞</strong>
+          </div>
+          <div class="local-row" style="font-size:11px">
+            <span>c.db 画布库</span>
+            <span id="st-cdb" class="ok-txt">检测中</span>
+          </div>
+          <button class="local-btn" id="btn-engine-diag">引擎状态体检</button>
+        </div>
+      </aside>
+
+      <!-- Main White Canvas -->
+      <main class="main-card">
+        <!-- View 1: Windows Table -->
+        <section class="page-view active" id="pv-windows">
+          <div class="tabs-bar">
+            <div class="tabs-left">
+              <button class="tab-btn active" data-wt="all">全部窗口 <span class="tab-num" id="t-all">0</span></button>
+              <button class="tab-btn" data-wt="fav">收藏 <span class="tab-num" id="t-fav">0</span></button>
+              <button class="tab-btn" data-wt="open">已打开 <span class="tab-num" id="t-open">0</span></button>
+              <button class="tab-btn" data-wt="mobile">移动端 <span class="tab-num" id="t-mobile">0</span></button>
+            </div>
+            <div class="tabs-right">
+              <button class="tb-btn ghost hidden" id="btn-batch-start" style="height:28px;font-size:12px">批量打开</button>
+              <button class="tb-btn ghost hidden" id="btn-batch-stop" style="height:28px;font-size:12px;color:var(--red)">批量关闭</button>
+              <button class="ghost-ico" id="btn-toggle-notes-top" title="切换显示/隐藏备注列原文">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="tb-left">
+              <div class="split-btn">
+                <button class="split-main" id="btn-quick-create">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+                  快速创建
+                </button>
+                <button class="split-gear" id="btn-quick-tpl" title="切换快速创建默认操作系统">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.22 4.22l2.83 2.83M16.95 16.95l2.83 2.83M1 12h4M19 12h4"/></svg>
+                </button>
+              </div>
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="search-input" class="search-input" placeholder="搜索 Ctrl + F" />
+              </div>
+              <button class="tb-btn ghost" id="btn-toggle-filter">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+                筛选
+              </button>
+            </div>
+
+            <div class="tb-right">
+              <button class="tb-btn ai" id="btn-goto-cdp">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/></svg>
+                CDP 自动化
+              </button>
+              <button class="tb-btn" id="btn-test-all-proxy">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+                测试全部代理 IP
+              </button>
+              <button class="icon-sq" id="btn-tb-refresh" style="height:32px;width:32px" title="刷新列表">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-strip" id="filter-strip">
+            <select class="f-select" id="flt-os">
+              <option value="">全部操作系统</option>
+              <option value="windows">Windows</option>
+              <option value="macos">macOS</option>
+              <option value="linux">Linux</option>
+              <option value="android">Android (Mobile)</option>
+            </select>
+            <select class="f-select" id="flt-folder">
+              <option value="ALL">全部项目</option>
+            </select>
+            <button class="tb-btn" id="btn-flt-reset" style="height:28px;font-size:12px">重置筛选</button>
+          </div>
+
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:42px;text-align:center"><input type="checkbox" class="cb" id="cb-all" /></th>
+                  <th style="width:218px">编号</th>
+                  <th style="width:230px">窗口名称</th>
+                  <th style="width:146px">操作</th>
+                  <th style="width:128px">
+                    备注
+                    <button class="ghost-ico" id="btn-eye-notes" style="width:22px;height:22px;display:inline-grid;vertical-align:middle" title="切换显示/隐藏备注原文">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </th>
+                  <th style="width:116px">标签</th>
+                  <th style="width:130px">项目</th>
+                  <th style="width:158px">最后更新</th>
+                  <th style="width:98px;text-align:right">其他</th>
+                </tr>
+              </thead>
+              <tbody id="profiles-tbody"></tbody>
+            </table>
+            <div id="profiles-empty" class="empty-state hidden">
+              暂无浏览器窗口，点击左上角 <strong>创建窗口</strong> 或工具栏 <strong>快速创建</strong> 一键生成。
+            </div>
+          </div>
+
+          <footer class="pager">
+            <div class="pager-left">
+              <span id="pg-total">总计 0 个</span>
+              <select class="pg-box" id="pg-size">
+                <option value="10">10 条/页</option>
+                <option value="20" selected>20 条/页</option>
+                <option value="50">50 条/页</option>
+              </select>
+            </div>
+            <div class="pager-right">
+              <span>页码</span>
+              <button class="pg-arrow" id="pg-prev">‹</button>
+              <span class="pg-num" id="pg-cur">1</span>
+              <button class="pg-arrow" id="pg-next">›</button>
+            </div>
+          </footer>
+        </section>
+
+        <!-- View 2: Projects / Folders -->
+        <section class="page-view" id="pv-projects">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">项目管理 (Folders)</button></div>
+          </div>
+          <div class="subview-body"><div class="cards-grid" id="projects-grid"></div></div>
+        </section>
+
+        <!-- View 3: Proxies -->
+        <section class="page-view" id="pv-proxies">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">代理节点与协议握手诊断</button></div>
+            <div class="tabs-right">
+              <button class="tb-btn" id="btn-px-retest-all" style="height:29px">并发探测全部已配置代理</button>
+            </div>
+          </div>
+          <div class="subview-body"><div class="cards-grid" id="proxies-grid"></div></div>
+        </section>
+
+        <!-- View 4: Fingerprints (c.db 777) -->
+        <section class="page-view" id="pv-fingerprints">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">真实设备指纹库 (c.db 777 硬件池)</button></div>
+          </div>
+          <div class="toolbar">
+            <div class="tb-left">
+              <select id="fp-os" class="f-select" style="height:32px">
+                <option value="">全部 OS</option>
+                <option value="windows">Windows</option>
+                <option value="macos">macOS</option>
+                <option value="linux">Linux</option>
+                <option value="android">Android (Mobile)</option>
+              </select>
+              <select id="fp-browser" class="f-select" style="height:32px">
+                <option value="">Chrome / Edge</option>
+                <option value="chrome">Chrome</option>
+                <option value="edge">Edge</option>
+              </select>
+              <input id="fp-query" class="search-input" style="width:230px;padding-left:10px" placeholder="筛选 GPU (RTX / Apple / Adreno)..." />
+              <button class="tb-btn" id="btn-fp-search">抽样检索</button>
+            </div>
+          </div>
+          <div class="subview-body" style="padding-top:4px"><div class="cards-grid" id="fp-grid"></div></div>
+        </section>
+
+        <!-- View 5: Kernels -->
+        <section class="page-view" id="pv-kernels">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">本地 Chroma 内核管理（便携 / 内嵌 kernels 目录）</button></div>
+          </div>
+          <div class="toolbar">
+            <div class="tb-left" style="width:100%">
+              <input id="kernel-archive-path" class="search-input" style="max-width:420px;padding-left:10px" placeholder="输入本地 .7z 内核归档路径进行离线解压安装..." />
+              <button class="cta-create" id="btn-install-kernel" style="width:auto;height:32px;padding:0 14px;font-size:12.5px">解压安装</button>
+            </div>
+          </div>
+          <div class="subview-body" style="padding-top:4px"><div class="cards-grid" id="kernels-grid"></div></div>
+        </section>
+
+        <!-- View 6: CDP & Automation -->
+        <section class="page-view" id="pv-cdp">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">CDP 反向代理网关与 Playwright / SDK</button></div>
+          </div>
+          <div class="subview-body">
+            <div class="d-sec" style="margin-bottom:14px">
+              <div class="d-sec-t">当前运行中的 CDP 接入点</div>
+              <div id="cdp-live-list" class="cdp-live-list">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>
+            </div>
+            <div class="d-sec">
+              <div class="d-sec-t">Playwright / 标准 Python REST 接入示例</div>
+              <pre class="code-dark" id="cdp-snippet">import json, urllib.request
+from playwright.sync_api import sync_playwright
+
+BASE = "http://127.0.0.1:5055"
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+prof = api("POST", "/api/profiles", {"name": "AutoBot", "osFamily": "windows"})
+rt = api("POST", f"/api/profiles/{prof['id']}/start", {})
+
+with sync_playwright() as p:
+    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{prof['id']}")
+    page = browser.contexts[0].pages[0]
+    page.goto("https://httpbin.org/headers")
+    print(page.content())
+    browser.close()
+
+api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
+              <div style="font-size:12px;color:var(--text-2);line-height:1.8">
+                核心 REST 接口：<code>GET/POST /api/profiles</code> · <code>PUT/DELETE /api/profiles/{id}</code> · <code>POST /api/profiles/{id}/start|stop|duplicate</code> · <code>GET/POST/DELETE /api/profiles/{id}/cookies</code> · <code>WS /cdp/{id}</code>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 7: Cookies Sync -->
+        <section class="page-view" id="pv-cookies">
+          <div class="tabs-bar">
+            <div class="tabs-left"><button class="tab-btn active">Cookie 离线 / 运行态同步 (DPAPI + AES-256-GCM v24)</button></div>
+          </div>
+          <div class="subview-body">
+            <div class="d-sec">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <select id="ck-page-select" class="input" style="width:280px"></select>
+                <button class="tb-btn" id="btn-ck-page-load">读取 Cookie</button>
+                <button class="tb-btn" id="btn-ck-page-save" style="border-color:var(--primary-line);color:var(--primary)">写入 / 导入</button>
+                <button class="tb-btn" id="btn-ck-page-clear" style="color:var(--red)">清空全部</button>
+                <span id="ck-page-status" style="font-size:12px;color:var(--text-2)"></span>
+              </div>
+              <textarea id="ck-page-json" class="code-area" rows="15" placeholder='[{"domain":".example.com","name":"sid","value":"123","path":"/"}]'></textarea>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Row Kebab Context Menu -->
+  <div class="ctx-menu" id="ctx-menu">
+    <button class="ctx-item" data-act="edit">编辑窗口配置</button>
+    <button class="ctx-item" data-act="cdp">查看 / 复制 CDP 接入点</button>
+    <button class="ctx-item" data-act="cookies">管理 / 导入 Cookies</button>
+    <button class="ctx-item" data-act="clone">克隆当前环境</button>
+    <button class="ctx-item" data-act="export">导出 .kprofile.zip</button>
+    <button class="ctx-item danger" data-act="delete">永久删除窗口</button>
+  </div>
+
+  <!-- Create / Edit Drawer -->
+  <div class="drawer-mask" id="drawer-editor">
+    <div class="drawer">
+      <div class="d-head">
+        <h3 id="ed-title">创建浏览器窗口</h3>
+        <button class="ghost-ico close-drawer" data-close="drawer-editor">✕</button>
+      </div>
+      <div class="d-tabs">
+        <button type="button" class="d-tab active" data-ftab="basic">基础与硬件指纹</button>
+        <button type="button" class="d-tab" data-ftab="spoof">反检测伪装</button>
+        <button type="button" class="d-tab" data-ftab="proxy">代理与网络</button>
+        <button type="button" class="d-tab" data-ftab="launch">内核与启动</button>
+      </div>
+      <div class="d-body">
+        <input type="hidden" id="f-id" />
+
+        <div class="fpane active" data-fpane="basic">
+          <div class="d-sec">
+            <div class="d-sec-t">窗口基础信息</div>
+            <div class="f-grid">
+              <div class="field"><label>窗口名称</label><input id="f-name" class="input" placeholder="如：TikTok-US-01" /></div>
+              <div class="field"><label>所属项目 (Folder)</label><input id="f-folder" class="input" value="Default" /></div>
+              <div class="field"><label>操作系统 OS</label>
+                <select id="f-os" class="input">
+                  <option value="windows">Windows</option>
+                  <option value="macos">macOS</option>
+                  <option value="linux">Linux</option>
+                  <option value="android">Android (Mobile)</option>
+                </select>
+              </div>
+              <div class="field"><label>浏览器内核类型</label>
+                <select id="f-browser-product" class="input">
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Edge</option>
+                </select>
+              </div>
+              <div class="field"><label>标签 (逗号分隔)</label><input id="f-tags" class="input" placeholder="US, 主店, 养号" /></div>
+              <div class="field"><label>绑定内核 Kernel</label><select id="f-kernel" class="input"><option value="">自动选用最新 Chroma</option></select></div>
+            </div>
+            <div class="field"><label>备注 Notes</label><textarea id="f-notes" class="input" style="height:56px;padding:8px 10px" rows="2"></textarea></div>
+          </div>
+
+          <div class="d-sec">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+              <div>
+                <div class="d-sec-t" id="f-fp-summary">-</div>
+                <div style="font-size:11.5px;color:var(--text-3);font-family:var(--font-mono);margin-top:2px" id="f-fp-gpu">-</div>
+              </div>
+              <button type="button" id="btn-reroll-fp" class="tb-btn" style="height:29px;font-size:12px">随机更换真实指纹</button>
+            </div>
+            <div class="f-grid">
+              <div class="field"><label>User-Agent</label><input id="f-ua" class="input" /></div>
+              <div class="field"><label>Platform</label><input id="f-platform" class="input" /></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="fpane" data-fpane="spoof">
+          <div class="d-sec">
+            <div class="d-sec-t">原生 C++ Hook 伪装矩阵 (--kpp/opts)</div>
+            <div class="f-grid-3">
+              <div class="field"><label>Canvas 2D</label>
+                <select id="f-canvas" class="input">
+                  <option value="intelligent">Intelligent (c.db)</option>
+                  <option value="noise">Noise (噪声)</option>
+                  <option value="block">Block (禁止)</option>
+                  <option value="off">Off (真实)</option>
+                </select>
+              </div>
+              <div class="field"><label title="Noise 增强多账号 3D 图像隔离，但 Pixelscan 等严格检测站可能标记 WebGL 图像加噪；如目标站对 WebGL 像素加噪敏感，可切换为 Off（保留 WebGL 元数据伪装）。">WebGL 3D</label>
+                <select id="f-webgl" class="input" title="Noise: 隔离多账号但可能被 Pixelscan 标记 masking；Off: 保留真实渲染像素（可单独配合 WebGL 元数据伪装）。">
+                  <option value="noise">Noise (噪声 · 多号隔离，Pixelscan 可能提示加噪)</option>
+                  <option value="block">Block (禁用)</option>
+                  <option value="off">Off (真实像素 · 兼容 Pixelscan)</option>
+                </select>
+              </div>
+              <div class="field"><label>AudioContext</label>
+                <select id="f-audio" class="input">
+                  <option value="noise">Noise (加噪)</option>
+                  <option value="block">Block (静音阻断)</option>
+                  <option value="off">Off (真实)</option>
+                </select>
+              </div>
+              <div class="field"><label>WebGL 元数据</label>
+                <select id="f-webgl-meta-mode" class="input">
+                  <option value="automatic">Automatic</option>
+                  <option value="manual">Manual</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div class="field"><label>自定义 Vendor</label><input id="f-gpu-vendor" class="input" placeholder="自动留空" /></div>
+              <div class="field"><label>自定义 Renderer</label><input id="f-gpu-renderer" class="input" placeholder="自动留空" /></div>
+              <div class="field"><label>WebRTC</label>
+                <select id="f-webrtc-mode" class="input">
+                  <option value="automatic">Automatic (跟代理IP/防漏)</option>
+                  <option value="manual">Manual IP</option>
+                  <option value="block">Block (禁止)</option>
+                  <option value="off">Off (真实)</option>
+                </select>
+              </div>
+              <div class="field"><label>WebRTC 公网 IP</label><input id="f-webrtc-ip" class="input" placeholder="自动模式可留空" /></div>
+              <div class="field"><label>字体隔离</label>
+                <select id="f-fonts" class="input">
+                  <option value="automatic">Automatic</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div class="field"><label>时区模式</label>
+                <select id="f-tz-mode" class="input">
+                  <option value="automatic">Automatic (跟代理IP)</option>
+                  <option value="manual">Manual (手动指定)</option>
+                  <option value="off">Off (本机时区)</option>
+                </select>
+              </div>
+              <div class="field"><label>时区 Timezone</label><input id="f-timezone" class="input" placeholder="America/New_York" /></div>
+              <div class="field"><label>语言模式</label>
+                <select id="f-lang-mode" class="input">
+                  <option value="automatic">Automatic (跟代理IP)</option>
+                  <option value="manual">Manual (手动指定)</option>
+                </select>
+              </div>
+              <div class="field"><label>主语言</label><input id="f-language" class="input" placeholder="en-US" /></div>
+              <div class="field"><label>语言栈</label><input id="f-languages" class="input" placeholder="en-US,en" /></div>
+              <div class="field"><label>屏幕宽 x 高</label><div class="row-2"><input id="f-scr-w" type="number" class="input" /><input id="f-scr-h" type="number" class="input" /></div></div>
+              <div class="field"><label>CPU 核心数</label><input id="f-hw" type="number" class="input" /></div>
+              <div class="field"><label>设备内存 GB</label><input id="f-mem" type="number" min="0.25" max="8" step="0.25" class="input" /></div>
+              <div class="field"><label>TouchPoints</label><input id="f-touch" type="number" class="input" /></div>
+              <div class="field"><label>定位模式 Geo</label>
+                <select id="f-geo-mode" class="input">
+                  <option value="automatic">Automatic (跟代理IP)</option>
+                  <option value="manual">Manual (手动坐标)</option>
+                  <option value="block">Block (禁止定位)</option>
+                  <option value="off">Off (默认)</option>
+                </select>
+              </div>
+              <div class="field"><label>Geo 经纬度</label><div class="row-2"><input id="f-geo-lat" type="number" step="0.0001" class="input" placeholder="纬度" /><input id="f-geo-lng" type="number" step="0.0001" class="input" placeholder="经度" /></div></div>
+              <div class="field"><label>媒体设备 (麦/扬/摄)</label><div class="row-3"><input id="f-md-ai" type="number" class="input" value="1" /><input id="f-md-ao" type="number" class="input" value="1" /><input id="f-md-vi" type="number" class="input" value="1" /></div></div>
+            </div>
+            <div class="checks">
+              <label class="chk"><input id="f-wgpu-block" type="checkbox" /> 禁用 WebGPU</label>
+              <label class="chk"><input id="f-battery" type="checkbox" checked /> Battery API</label>
+              <label class="chk"><input id="f-bluetooth" type="checkbox" checked /> WebBluetooth</label>
+              <label class="chk"><input id="f-shadow" type="checkbox" /> 暴露 Closed ShadowRoot</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="fpane" data-fpane="proxy">
+          <div class="d-sec">
+            <div class="d-sec-t">代理与中继设置</div>
+            <div class="f-grid">
+              <div class="field"><label>代理协议</label>
+                <select id="f-px-scheme" class="input">
+                  <option value="none">None (直连)</option>
+                  <option value="http">HTTP 代理</option>
+                  <option value="https">HTTPS 代理 (TLS 加密隧道)</option>
+                  <option value="socks5">SOCKS5 (TCP + UDP)</option>
+                  <option value="ssh">SSH 隧道</option>
+                </select>
+              </div>
+              <div class="field"><label>主机地址 Host</label><input id="f-px-host" class="input" placeholder="127.0.0.1 或域名" /></div>
+              <div class="field"><label>端口 Port</label><input id="f-px-port" type="number" class="input" value="0" /></div>
+              <div class="field"><label>用户名 Username</label><input id="f-px-user" class="input" /></div>
+              <div class="field"><label>密码 Password</label><input id="f-px-pass" type="password" class="input" /></div>
+              <div class="field" style="justify-content:flex-end">
+                <div style="display:flex;gap:8px">
+                  <button type="button" id="btn-test-proxy" class="tb-btn" style="flex:1;height:33px;justify-content:center">测活 + 查出口 IP</button>
+                  <button type="button" id="btn-sync-geoip" class="tb-btn" style="height:33px;justify-content:center;display:none">同步出口 Geo</button>
+                </div>
+              </div>
+            </div>
+            <div id="proxy-test-res" style="font-size:12px;color:var(--text-2);font-family:var(--font-mono);line-height:1.5"></div>
+            <div class="checks">
+              <label class="chk"><input id="f-px-tunnel" type="checkbox" checked /> SOCKS5 鉴权 / SSH 自动走本地中继隧道（防本地 DNS 泄露）</label>
+              <label class="chk"><input id="f-px-udp" type="checkbox" checked /> WebRTC over SOCKS5 UDP (RFC 1928)</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="fpane" data-fpane="launch">
+          <div class="d-sec">
+            <div class="d-sec-t">浏览器启动选项</div>
+            <div class="f-grid">
+              <div class="field"><label>起始页 URL</label><input id="f-start-page" class="input" value="about:blank" /></div>
+              <div class="field"><label>密码管理器</label>
+                <select id="f-pwd-mgr" class="input">
+                  <option value="enabled">Enabled (允许保存密码)</option>
+                  <option value="disabled">Disabled (禁用密码弹窗)</option>
+                </select>
+              </div>
+              <div class="field" style="grid-column:1/-1"><label>附加参数 (每行一个)</label><textarea id="f-args" class="input" style="height:68px;padding:8px 10px" placeholder="--mute-audio"></textarea></div>
+            </div>
+            <div class="checks">
+              <label class="chk"><input id="f-headless" type="checkbox" /> 无头模式 (--headless=new)</label>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="d-foot">
+        <button class="tb-btn close-drawer" data-close="drawer-editor">取消</button>
+        <button class="cta-create" id="btn-save-profile" style="width:auto;height:34px;padding:0 18px">确认保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cookies Modal -->
+  <div class="drawer-mask" id="modal-cookies">
+    <div class="drawer" style="width:min(580px,92vw)">
+      <div class="d-head">
+        <h3>Cookie 管理 · <span id="ck-profile-name" style="color:var(--primary)"></span></h3>
+        <button class="ghost-ico close-drawer" data-close="modal-cookies">✕</button>
+      </div>
+      <div class="d-body">
+        <div style="font-size:12px;color:var(--text-2)">运行态通过 CDP 实时读写；停止态调用 Windows DPAPI + AES-256-GCM (Chromium v24 主机哈希前缀) 加解密 SQLite。</div>
+        <textarea id="ck-json" class="code-area" rows="16"></textarea>
+        <div id="ck-status" style="font-size:12px;color:var(--text-2)"></div>
+      </div>
+      <div class="d-foot">
+        <button class="tb-btn" id="btn-ck-clear" style="color:var(--red)">清空全部</button>
+        <button class="cta-create" id="btn-ck-save" style="width:auto;height:34px;padding:0 16px">写入 / 导入 Cookie</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CDP Endpoint Modal -->
+  <div class="drawer-mask" id="modal-auto">
+    <div class="drawer" style="width:min(560px,92vw)">
+      <div class="d-head">
+        <h3>CDP 自动化接入点</h3>
+        <button class="ghost-ico close-drawer" data-close="modal-auto">✕</button>
+      </div>
+      <div class="d-body">
+        <div class="field"><label>HTTP CDP URL (直连 Chrome)</label><input id="auto-http" class="input" readonly /></div>
+        <div class="field"><label>内置反向代理 WebSocket URL</label><input id="auto-ws" class="input" readonly /></div>
+        <div class="field"><label>Playwright Python 示例</label><textarea id="auto-pw" class="code-area" rows="9" readonly></textarea></div>
+      </div>
+      <div class="d-foot">
+        <button class="tb-btn" id="btn-copy-ws">复制 WS 地址</button>
+        <button class="cta-create close-drawer" data-close="modal-auto" style="width:auto;height:34px;padding:0 16px">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Engine Diagnostics Drawer -->
+  <div class="drawer-mask" id="modal-health">
+    <div class="drawer" style="width:min(500px,92vw)">
+      <div class="d-head">
+        <h3>纯 Rust 引擎状态与模块自检</h3>
+        <button class="ghost-ico close-drawer" data-close="modal-health">✕</button>
+      </div>
+      <div class="d-body">
+        <div class="d-sec">
+          <div class="d-sec-t">核心原生组件 (Zero External Dependencies)</div>
+          <div id="health-kv-list" class="health-kv-list"></div>
+        </div>
+        <div class="d-sec">
+          <div class="d-sec-t">快捷控制</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="tb-btn" id="btn-health-stop-all" style="color:var(--red)">全部优雅关闭运行中窗口</button>
+            <button class="tb-btn" id="btn-health-import-leg">扫描导入原版 Workspace</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-3)">提示：当有浏览器窗口运行时，关闭主窗体将自动最小化到 Windows 系统托盘；托盘右键「彻底退出 Kameleo」会自动优雅关闭全部内核进程。</div>
+        </div>
+      </div>
+      <div class="d-foot">
+        <button class="cta-create close-drawer" data-close="modal-health" style="width:auto;height:34px;padding:0 16px">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

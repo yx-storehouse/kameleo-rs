@@ -1,0 +1,387 @@
+//! Native Windows Tauri v2 Desktop Application for Kameleo Local Rust Edition.
+//! Zero console window, in-process Axum REST + CDP server, native system tray,
+//! single-instance guard with existing-window activation, and graceful Chroma cleanup.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use kameleo_core::config::{EngineConfig, DEFAULT_HOST, DEFAULT_PORT};
+use kameleo_server::{build_router, AppState};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::Color;
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tokio::net::TcpListener;
+
+const WINDOW_TITLE: &str = "Kameleo 浏览器 · Rust 离线版";
+
+#[cfg(windows)]
+fn focus_existing_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let title_w: Vec<u16> = format!("{WINDOW_TITLE}\0").encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            if !self.0.is_null() {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    // Use `Local\` namespace so standard non-admin Windows users and RDP sessions never hit ACCESS_DENIED.
+    let name: Vec<u16> = "Local\\KameleoLocalRustDesktopV2\0"
+        .encode_utf16()
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        focus_existing_window();
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance_mutex() -> Option<()> {
+    Some(())
+}
+
+#[cfg(windows)]
+fn show_error_dialog(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let msg_w: Vec<u16> = format!("{message}\0").encode_utf16().collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
+static ERROR_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+fn show_error_dialog_once(title: &str, message: &str) {
+    if !ERROR_DIALOG_SHOWN.swap(true, Ordering::SeqCst) {
+        show_error_dialog(title, message);
+    }
+}
+
+fn install_panic_dialog_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev(info);
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "未知运行时异常".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = format!(
+            "Kameleo 桌面端发生未捕获异常并已终止：\n\n{payload}\n位置：{loc}\n\n若提示与 WebView2 相关，请确认系统已安装 Microsoft Edge WebView2 Runtime。"
+        );
+        tracing::error!("{msg}");
+        let crash_dir = resolve_app_data_dir();
+        let _ = fs::create_dir_all(&crash_dir);
+        let log_path = crash_dir.join("desktop_crash.log");
+        let _ = fs::write(log_path, &msg);
+        show_error_dialog_once("Kameleo 启动 / 运行异常", &msg);
+    }));
+}
+
+fn is_portable_layout() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    let portable = parent.join("data");
+    if portable.exists() || parent.join("kernels").exists() {
+        let _ = fs::create_dir_all(&portable);
+        return Some(portable);
+    }
+    None
+}
+
+fn resolve_app_data_dir() -> PathBuf {
+    if let Some(portable) = is_portable_layout() {
+        return portable;
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("KameleoLocalRust").join("data");
+    }
+    PathBuf::from("data")
+}
+
+fn resolve_webview2_data_dir() -> PathBuf {
+    if let Some(portable) = is_portable_layout() {
+        let dir = portable.join("webview2");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("KameleoLocalRust").join("WebView2");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::runtime::Runtime)> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("kameleo-core")
+        .build()?;
+
+    let data_dir = resolve_app_data_dir();
+    let (bound_addr, state) = rt.block_on(async move {
+        let listener = match TcpListener::bind((DEFAULT_HOST, DEFAULT_PORT)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind((DEFAULT_HOST, 0)).await?,
+        };
+        let bound = listener.local_addr()?;
+        let cfg = EngineConfig::discover(
+            None,
+            Some(data_dir),
+            Some(DEFAULT_HOST.to_string()),
+            Some(bound.port()),
+        );
+        let state = AppState::new(cfg)?;
+        let router = build_router(state.clone());
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        anyhow::Ok((bound, state))
+    })?;
+
+    Ok((bound_addr, state, rt))
+}
+
+fn main() {
+    install_panic_dialog_hook();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "kameleo_server=info,kameleo_core=info".into()),
+        )
+        .init();
+
+    // Prevent duplicate instances and activate existing window on re-launch
+    let _single_instance_guard = match acquire_single_instance_mutex() {
+        Some(h) => h,
+        None => return,
+    };
+
+    let (bound_addr, app_state, server_rt) = match start_embedded_server() {
+        Ok(v) => v,
+        Err(e) => {
+            show_error_dialog_once(
+                "Kameleo 启动失败",
+                &format!(
+                    "本地纯 Rust 引擎初始化失败：\n{e}\n\n请确认程序目录具备可读写权限（不要直接在压缩包内预览运行，请先完整解压）。"
+                ),
+            );
+            return;
+        }
+    };
+
+    let ui_url = format!("http://{bound_addr}/");
+    let webview_dir = resolve_webview2_data_dir();
+    let state_for_setup = app_state.clone();
+    let state_for_events = app_state.clone();
+    let rt_handle = server_rt.handle().clone();
+    let rt_handle_exit = server_rt.handle().clone();
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let tray_avail_setup = tray_available.clone();
+    let tray_avail_events = tray_available.clone();
+
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let url = match ui_url.parse() {
+                Ok(u) => u,
+                Err(e) => {
+                    show_error_dialog_once(
+                        "Kameleo 窗口初始化失败",
+                        &format!("内部本地地址解析失败 ({ui_url})：\n{e}"),
+                    );
+                    app.handle().exit(1);
+                    return Ok(());
+                }
+            };
+            let main_win = match WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title(WINDOW_TITLE)
+                .inner_size(1400.0, 860.0)
+                .min_inner_size(1080.0, 680.0)
+                .background_color(Color(244, 246, 250, 255))
+                .data_directory(webview_dir)
+                .center()
+                .resizable(true)
+                .build()
+            {
+                Ok(w) => w,
+                Err(e) => {
+                    show_error_dialog_once(
+                        "Kameleo 窗口初始化失败",
+                        &format!(
+                            "无法创建桌面 WebView2 窗口（可能缺少 Microsoft Edge WebView2 Runtime 或数据目录无写入权限）：\n{e}\n\nWindows 10/11 通常已内置；若未安装，请下载安装 Microsoft Edge WebView2 Runtime 后重试。"
+                        ),
+                    );
+                    app.handle().exit(1);
+                    return Ok(());
+                }
+            };
+            let _ = main_win.set_focus();
+
+            // Native Windows System Tray icon & menu (non-fatal if system tray is unavailable)
+            let tray_res: tauri::Result<()> = (|| {
+                let item_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                let item_stop_all = MenuItem::with_id(app, "stop_all", "关闭全部浏览器窗口", true, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let item_quit = MenuItem::with_id(app, "quit", "彻底退出 Kameleo", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&item_show, &item_stop_all, &sep, &item_quit])?;
+
+                let st_tray = state_for_setup.clone();
+                let rt_tray = rt_handle.clone();
+                let mut tray_builder = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip(format!("Kameleo 浏览器 · 本地引擎 {bound_addr}"))
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(move |app, event| match event.id().as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                if w.is_minimized().unwrap_or(false) {
+                                    let _ = w.unminimize();
+                                }
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "stop_all" => {
+                            let st = st_tray.clone();
+                            rt_tray.spawn(async move {
+                                st.runtime.stop_all().await;
+                            });
+                        }
+                        "quit" => {
+                            let st = st_tray.clone();
+                            rt_tray.block_on(async move {
+                                st.runtime.stop_all().await;
+                            });
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(w) = app.get_webview_window("main") {
+                                if w.is_minimized().unwrap_or(false) {
+                                    let _ = w.unminimize();
+                                }
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _tray = tray_builder.build(app)?;
+                tray_avail_setup.store(true, Ordering::Relaxed);
+                Ok(())
+            })();
+            if let Err(e) = tray_res {
+                tracing::warn!("System tray initialization skipped: {e}");
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let running = !state_for_events.runtime.list_status_map().is_empty();
+                if running && tray_avail_events.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            show_error_dialog_once(
+                "Kameleo 窗口初始化失败",
+                &format!(
+                    "无法创建桌面窗口（可能缺少 Microsoft Edge WebView2 Runtime）：\n{e}\n\nWindows 10/11 通常已内置；若未安装，请下载安装 Microsoft Edge WebView2 Runtime 后重试。"
+                ),
+            );
+            drop(server_rt);
+            return;
+        }
+    };
+
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.run(move |_app_handle, event| {
+            if let RunEvent::Exit = event {
+                rt_handle_exit.block_on(async {
+                    app_state.runtime.stop_all().await;
+                });
+            }
+        });
+    }));
+
+    drop(server_rt);
+}

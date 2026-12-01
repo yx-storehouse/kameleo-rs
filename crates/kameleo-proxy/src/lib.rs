@@ -1,0 +1,2588 @@
+//! 100% Pure-Rust async proxy relay engine:
+//! - SOCKS5 TCP CONNECT + RFC 1928 UDP ASSOCIATE (`CMD=0x03` for WebRTC-over-SOCKS5)
+//! - HTTP CONNECT Basic Auth relay
+//! - SSH v2 Dynamic SOCKS5 tunnel via `russh` (`direct-tcpip`)
+//! - Strict proxy-routed GeoIP exit-IP resolver (0 local DNS / 0 direct leaks)
+//! - Multi-step protocol handshake & exit-location diagnostics (1:1 Kameleo parity)
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+type BoxedStream = Box<dyn AsyncStream>;
+
+/// Strip surrounding `[...]` brackets from an IPv6 literal host if present.
+fn strip_host_brackets(host: &str) -> &str {
+    let h = host.trim();
+    if h.starts_with('[') && h.ends_with(']') && h.len() >= 2 {
+        &h[1..h.len() - 1]
+    } else {
+        h
+    }
+}
+
+/// Format `host:port`, bracketing IPv6 literals as `[ipv6]:port`.
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_host_brackets(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+/// Format HTTP `Host` header value (omitting default port 80/443, bracketing IPv6).
+fn format_http_host_hdr(host: &str, port: u16, is_https: bool) -> String {
+    let clean = strip_host_brackets(host);
+    let default_port = if is_https { 443 } else { 80 };
+    if clean.contains(':') {
+        if port == default_port {
+            format!("[{clean}]")
+        } else {
+            format!("[{clean}]:{port}")
+        }
+    } else if port == default_port {
+        clean.to_string()
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+/// Strictly validate hostnames/IPs to block HTTP CONNECT CRLF injection & RFC 1928 length truncation.
+fn validate_host_str(host: &str) -> Result<()> {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 255 {
+        bail!("invalid host length (must be 1..=255 bytes)");
+    }
+    if h.starts_with('[') || h.ends_with(']') {
+        if !(h.starts_with('[') && h.ends_with(']') && h.len() >= 4) {
+            bail!("malformed bracketed IPv6 host");
+        }
+        let inner = &h[1..h.len() - 1];
+        if inner.parse::<Ipv6Addr>().is_err() {
+            bail!("invalid bracketed IPv6 literal");
+        }
+        return Ok(());
+    }
+    if h.chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ',' | ';' | '/' | '\\' | '@' | '[' | ']'))
+    {
+        bail!("invalid characters in host (CRLF/delimiter injection blocked)");
+    }
+    Ok(())
+}
+
+/// Parse an HTTP response status line and return its numeric status code (e.g. 200, 403, 407).
+fn parse_http_status_code(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let proto = parts.next()?;
+    let code = parts.next()?;
+    if !proto.starts_with("HTTP/") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse::<u16>().ok()
+}
+
+/// Strictly parse an HTTP response status line and return true ONLY when status code is exact `200`.
+/// Rejects `403`, `407`, or spoofed banners like `HTTP/1.1 403 Forbidden (err 2001)`.
+fn is_http_200_status_line(line: &str) -> bool {
+    parse_http_status_code(line) == Some(200)
+}
+
+/// Read an HTTP response header block (`\r\n\r\n`) cleanly across fragmented TCP/TLS reads.
+async fn read_http_response_head(stream: &mut BoxedStream, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while buf.len() < max_bytes {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+/// Returns true for non-fatal UDP socket errors (notably Windows `WSAECONNRESET` 10054 after ICMP unreachable).
+fn is_transient_udp_err(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(10054) | Some(10040))
+}
+
+fn build_tls_connector() -> Result<TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+/// Connect to an upstream HTTP (`use_tls=false`) or HTTPS (`use_tls=true`, real TLS handshake via `rustls`) proxy.
+async fn connect_upstream_http_stream(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+) -> Result<BoxedStream> {
+    let clean = strip_host_brackets(host);
+    let tcp = TcpStream::connect((clean, port)).await?;
+    if !use_tls {
+        return Ok(Box::new(tcp));
+    }
+    let connector = build_tls_connector()?;
+    let server_name = rustls_pki_types::ServerName::try_from(clean.to_string())
+        .map_err(|_| anyhow!("invalid TLS SNI server name: {clean}"))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .context("HTTPS proxy TLS handshake failed")?;
+    Ok(Box::new(tls))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticStep {
+    pub step: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGeoInfo {
+    pub ip: String,
+    pub country: String,
+    pub country_code: String,
+    pub region: String,
+    pub city: String,
+    pub timezone: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub isp: String,
+    pub language: String,
+    pub languages: String,
+    pub latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo: Option<ProxyGeoInfo>,
+    pub steps: Vec<DiagnosticStep>,
+}
+
+/// Bind an ephemeral port on 127.0.0.1 and return it.
+pub fn find_free_port() -> Result<u16> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Handle to an active pure-Rust Tokio local SOCKS5 relay (SOCKS5 / HTTP / SSH).
+pub struct ProxyTunnelHandle {
+    local_port: u16,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl ProxyTunnelHandle {
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ProxyTunnelHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Map ISO-3166-1 alpha-2 country code to realistic primary `(language, languages)`.
+pub fn country_to_locale(cc: &str) -> (&'static str, &'static str) {
+    match cc.trim().to_ascii_uppercase().as_str() {
+        "US" => ("en-US", "en-US,en"),
+        "GB" | "UK" => ("en-GB", "en-GB,en"),
+        "CA" => ("en-CA", "en-CA,en,fr-CA"),
+        "AU" => ("en-AU", "en-AU,en"),
+        "NZ" => ("en-NZ", "en-NZ,en"),
+        "SG" => ("en-SG", "en-SG,en,zh-CN"),
+        "IN" => ("en-IN", "en-IN,en"),
+        "IE" => ("en-IE", "en-IE,en"),
+        "JP" => ("ja-JP", "ja-JP,ja,en-US"),
+        "KR" => ("ko-KR", "ko-KR,ko,en-US"),
+        "DE" => ("de-DE", "de-DE,de,en-US"),
+        "AT" => ("de-AT", "de-AT,de,en-US"),
+        "CH" => ("de-CH", "de-CH,de,fr-CH,en-US"),
+        "FR" => ("fr-FR", "fr-FR,fr,en-US"),
+        "ES" => ("es-ES", "es-ES,es,en-US"),
+        "MX" => ("es-MX", "es-MX,es,en-US"),
+        "IT" => ("it-IT", "it-IT,it,en-US"),
+        "NL" => ("nl-NL", "nl-NL,nl,en-US"),
+        "BE" => ("nl-BE", "nl-BE,nl,fr-BE,en-US"),
+        "PL" => ("pl-PL", "pl-PL,pl,en-US"),
+        "PT" => ("pt-PT", "pt-PT,pt,en-US"),
+        "BR" => ("pt-BR", "pt-BR,pt,en-US"),
+        "RU" => ("ru-RU", "ru-RU,ru,en-US"),
+        "UA" => ("uk-UA", "uk-UA,uk,en-US"),
+        "SE" => ("sv-SE", "sv-SE,sv,en-US"),
+        "NO" => ("nb-NO", "nb-NO,nb,en-US"),
+        "FI" => ("fi-FI", "fi-FI,fi,en-US"),
+        "DK" => ("da-DK", "da-DK,da,en-US"),
+        "TR" => ("tr-TR", "tr-TR,tr,en-US"),
+        "TH" => ("th-TH", "th-TH,th,en-US"),
+        "VN" => ("vi-VN", "vi-VN,vi,en-US"),
+        "ID" => ("id-ID", "id-ID,id,en-US"),
+        "MY" => ("ms-MY", "ms-MY,ms,en-US"),
+        "PH" => ("en-PH", "en-PH,en"),
+        "TW" => ("zh-TW", "zh-TW,zh,en-US"),
+        "HK" => ("zh-HK", "zh-HK,zh,en-US"),
+        "CN" => ("zh-CN", "zh-CN,zh,en-US"),
+        "AE" | "SA" => ("ar-AE", "ar-AE,ar,en-US"),
+        "IL" => ("he-IL", "he-IL,he,en-US"),
+        _ => ("en-US", "en-US,en"),
+    }
+}
+
+/// Parsed SOCKS5 request from local Chrome client (`CMD=0x01 CONNECT` or `CMD=0x03 UDP ASSOCIATE`).
+struct Socks5Request {
+    cmd: u8,
+    host: String,
+    port: u16,
+    raw_request: Vec<u8>,
+}
+
+/// Complete local SOCKS5 greeting & parse the client's CONNECT or UDP ASSOCIATE request.
+/// Prefers no-auth (`0x00`), and seamlessly accepts RFC 1929 (`0x02`) if Chrome sends credentials.
+async fn accept_local_socks5_request(client: &mut TcpStream) -> Result<Socks5Request> {
+    let mut head = [0u8; 2];
+    client.read_exact(&mut head).await?;
+    if head[0] != 5 {
+        bail!("invalid socks5 version from local client");
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    client.read_exact(&mut methods).await?;
+    if methods.contains(&0) {
+        client.write_all(&[5, 0]).await?;
+    } else if methods.contains(&2) {
+        client.write_all(&[5, 2]).await?;
+        let mut auth_head = [0u8; 2];
+        client.read_exact(&mut auth_head).await?;
+        let mut u_buf = vec![0u8; auth_head[1] as usize];
+        client.read_exact(&mut u_buf).await?;
+        let mut plen = [0u8; 1];
+        client.read_exact(&mut plen).await?;
+        let mut p_buf = vec![0u8; plen[0] as usize];
+        client.read_exact(&mut p_buf).await?;
+        client.write_all(&[1, 0]).await?;
+    } else {
+        let _ = client.write_all(&[5, 0xFF]).await;
+        bail!("no acceptable local socks5 auth method");
+    }
+
+    let mut req_head = [0u8; 4];
+    client.read_exact(&mut req_head).await?;
+    if req_head[0] != 5 || (req_head[1] != 1 && req_head[1] != 3) {
+        let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        bail!("unsupported socks5 command {}", req_head[1]);
+    }
+
+    let mut raw = Vec::with_capacity(64);
+    raw.extend_from_slice(&req_head);
+    let (host, port) = match req_head[3] {
+        1 => {
+            let mut b = [0u8; 6];
+            client.read_exact(&mut b).await?;
+            raw.extend_from_slice(&b);
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let p = u16::from_be_bytes([b[4], b[5]]);
+            (ip.to_string(), p)
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            client.read_exact(&mut l).await?;
+            let len = l[0] as usize;
+            let mut b = vec![0u8; len + 2];
+            client.read_exact(&mut b).await?;
+            raw.push(l[0]);
+            raw.extend_from_slice(&b);
+            let domain = String::from_utf8_lossy(&b[..len]).into_owned();
+            let p = u16::from_be_bytes([b[len], b[len + 1]]);
+            (domain, p)
+        }
+        4 => {
+            let mut b = [0u8; 18];
+            client.read_exact(&mut b).await?;
+            raw.extend_from_slice(&b);
+            let mut segs = [0u8; 16];
+            segs.copy_from_slice(&b[..16]);
+            let ip = Ipv6Addr::from(segs);
+            let p = u16::from_be_bytes([b[16], b[17]]);
+            (ip.to_string(), p)
+        }
+        other => bail!("unsupported socks5 atyp {other}"),
+    };
+
+    Ok(Socks5Request {
+        cmd: req_head[1],
+        host,
+        port,
+        raw_request: raw,
+    })
+}
+
+async fn socks5_upstream_handshake(
+    upstream: &mut TcpStream,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    if username.is_empty() {
+        upstream.write_all(&[5, 1, 0]).await?;
+    } else {
+        upstream.write_all(&[5, 2, 0, 2]).await?;
+    }
+    let mut u_resp = [0u8; 2];
+    upstream.read_exact(&mut u_resp).await?;
+    if u_resp[0] != 5 || u_resp[1] == 0xFF {
+        bail!("upstream rejected auth methods");
+    }
+    if u_resp[1] == 2 {
+        let ub = username.as_bytes();
+        let pb = password.as_bytes();
+        if ub.len() > 255 || pb.len() > 255 {
+            bail!("SOCKS5 RFC 1929 username/password exceeds 255-byte protocol limit");
+        }
+        let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+        auth.push(1);
+        auth.push(ub.len() as u8);
+        auth.extend_from_slice(ub);
+        auth.push(pb.len() as u8);
+        auth.extend_from_slice(pb);
+        upstream.write_all(&auth).await?;
+        let mut a_resp = [0u8; 2];
+        upstream.read_exact(&mut a_resp).await?;
+        if a_resp[1] != 0 {
+            bail!("upstream socks5 auth failed");
+        }
+    }
+    Ok(())
+}
+
+async fn read_socks5_reply(upstream: &mut TcpStream) -> Result<(u8, String, u16, Vec<u8>)> {
+    let mut rep_head = [0u8; 4];
+    upstream.read_exact(&mut rep_head).await?;
+    let mut rep_raw = Vec::with_capacity(32);
+    rep_raw.extend_from_slice(&rep_head);
+    let (host, port) = match rep_head[3] {
+        1 => {
+            let mut b = [0u8; 6];
+            upstream.read_exact(&mut b).await?;
+            rep_raw.extend_from_slice(&b);
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            (ip.to_string(), u16::from_be_bytes([b[4], b[5]]))
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            upstream.read_exact(&mut l).await?;
+            let len = l[0] as usize;
+            let mut b = vec![0u8; len + 2];
+            upstream.read_exact(&mut b).await?;
+            rep_raw.push(l[0]);
+            rep_raw.extend_from_slice(&b);
+            let dom = String::from_utf8_lossy(&b[..len]).into_owned();
+            (dom, u16::from_be_bytes([b[len], b[len + 1]]))
+        }
+        4 => {
+            let mut b = [0u8; 18];
+            upstream.read_exact(&mut b).await?;
+            rep_raw.extend_from_slice(&b);
+            let mut segs = [0u8; 16];
+            segs.copy_from_slice(&b[..16]);
+            let ip = Ipv6Addr::from(segs);
+            (ip.to_string(), u16::from_be_bytes([b[16], b[17]]))
+        }
+        other => bail!("unsupported socks5 reply atyp {other}"),
+    };
+    Ok((rep_head[1], host, port, rep_raw))
+}
+
+/// Hold a local blackhole UDP ASSOCIATE relay so Chrome/WebRTC NEVER falls back to direct host UDP STUN
+/// when the upstream proxy is TCP-only (HTTP/HTTPS/SSH or a SOCKS5 server that rejects `CMD=0x03`).
+async fn serve_blackhole_udp_associate(mut client: TcpStream) -> Result<()> {
+    let local_udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let local_udp_port = local_udp.local_addr()?.port();
+    let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+    local_rep[8..10].copy_from_slice(&local_udp_port.to_be_bytes());
+    client.write_all(&local_rep).await?;
+
+    let mut c_buf = vec![0u8; 65535];
+    let mut tcp_c_buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            res = local_udp.recv_from(&mut c_buf) => {
+                match res {
+                    Ok(_) => { /* intentionally drop datagram — zero direct host UDP leak */ }
+                    Err(e) if is_transient_udp_err(&e) => continue,
+                    Err(_) => break,
+                }
+            }
+            res = client.read(&mut tcp_c_buf) => {
+                if !matches!(res, Ok(n) if n > 0) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Standalone local SOCKS5 UDP-ASSOCIATE blackhole sink used when a profile is proxied over
+/// a direct (non-relayed) TCP-only proxy (e.g. no-auth HTTP/HTTPS, TCP-only no-auth SOCKS5,
+/// or `webrtcSocks5Udp=false`). Captures 100% of Chroma's WebRTC UDP STUN traffic on loopback
+/// (`0` direct host UDP packets) while preserving Chroma's rewritten public IP in SDP.
+pub async fn start_webrtc_udp_blackhole_relay() -> Result<ProxyTunnelHandle> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = listener.local_addr()?.port();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut client, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let Ok(Ok(req)) = timeout(
+                            Duration::from_secs(15),
+                            accept_local_socks5_request(&mut client),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if req.cmd == 3 {
+                            let _ = serve_blackhole_udp_associate(client).await;
+                        } else {
+                            let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ProxyTunnelHandle {
+        local_port,
+        shutdown_tx: Some(tx),
+    })
+}
+
+/// Probe whether an upstream SOCKS5 proxy actually supports RFC 1928 `CMD=0x03 UDP ASSOCIATE`.
+/// Returns `true` ONLY if upstream replies `REP=0x00` with a non-zero UDP relay port.
+pub async fn probe_socks5_udp_support(
+    upstream_host: &str,
+    upstream_port: u16,
+    username: &str,
+    password: &str,
+    timeout_secs: u64,
+) -> bool {
+    let dur = Duration::from_secs(timeout_secs.max(1));
+    let clean = strip_host_brackets(upstream_host);
+    let fut = async {
+        let mut upstream = TcpStream::connect((clean, upstream_port)).await?;
+        socks5_upstream_handshake(&mut upstream, username, password).await?;
+        upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        let (rep_code, _, bnd_port, _) = read_socks5_reply(&mut upstream).await?;
+        Ok::<bool, anyhow::Error>(rep_code == 0 && bnd_port != 0)
+    };
+    matches!(timeout(dur, fut).await, Ok(Ok(true)))
+}
+
+/// 1. Pure-Rust local no-auth SOCKS5 -> upstream SOCKS5 relay (TCP CONNECT + UDP ASSOCIATE).
+pub async fn start_native_socks5_relay(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+) -> Result<ProxyTunnelHandle> {
+    start_native_socks5_relay_with_udp(upstream_host, upstream_port, username, password, true).await
+}
+
+/// 1b. Pure-Rust local no-auth SOCKS5 -> upstream SOCKS5 relay with configurable UDP ASSOCIATE mode.
+/// When `allow_udp` is `false` or upstream rejects `CMD=0x03`, UDP ASSOCIATE is blackholed locally
+/// rather than returning `REP=0x07` so WebRTC never silently falls back to direct host UDP STUN.
+pub async fn start_native_socks5_relay_with_udp(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+    allow_udp: bool,
+) -> Result<ProxyTunnelHandle> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = listener.local_addr()?.port();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let u_host = upstream_host.clone();
+                    let u_user = username.clone();
+                    let u_pass = password.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_socks5_upstream(client, &u_host, upstream_port, &u_user, &u_pass, allow_udp).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ProxyTunnelHandle {
+        local_port,
+        shutdown_tx: Some(tx),
+    })
+}
+
+async fn handle_socks5_upstream(
+    mut client: TcpStream,
+    upstream_host: &str,
+    upstream_port: u16,
+    username: &str,
+    password: &str,
+    allow_udp: bool,
+) -> Result<()> {
+    let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
+        .await
+        .context("local socks5 handshake timeout")??;
+
+    if req.cmd == 3 && !allow_udp {
+        return serve_blackhole_udp_associate(client).await;
+    }
+
+    let clean_host = strip_host_brackets(upstream_host);
+    let mut upstream = timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((clean_host, upstream_port)),
+    )
+    .await
+    .context("upstream socks5 connect timeout")??;
+
+    if let Err(err) = timeout(
+        Duration::from_secs(15),
+        socks5_upstream_handshake(&mut upstream, username, password),
+    )
+    .await
+    .context("upstream socks5 handshake timeout")
+    .and_then(|r| r)
+    {
+        let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        return Err(err);
+    }
+
+    if req.cmd == 3 {
+        // RFC 1928 UDP ASSOCIATE relay (supports WebRTC-over-SOCKS5 UDP cleanly)
+        upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        let (rep_code, bnd_host, bnd_port, _) =
+            timeout(Duration::from_secs(15), read_socks5_reply(&mut upstream))
+                .await
+                .context("upstream socks5 UDP ASSOCIATE reply timeout")??;
+        if rep_code != 0 || bnd_port == 0 {
+            // Upstream SOCKS5 is TCP-only (e.g. REP=0x07): blackhole UDP locally instead of returning
+            // an error reply that causes Chromium WebRTC to fall back to direct host UDP STUN!
+            drop(upstream);
+            return serve_blackhole_udp_associate(client).await;
+        }
+
+        // Resolve upstream UDP relay address (if upstream replied 0.0.0.0, use upstream TCP peer IP)
+        let upstream_udp_target: SocketAddr = if bnd_host == "0.0.0.0" || bnd_host == "::" {
+            let peer_ip = upstream.peer_addr()?.ip();
+            SocketAddr::new(peer_ip, bnd_port)
+        } else {
+            tokio::net::lookup_host((strip_host_brackets(&bnd_host), bnd_port))
+                .await?
+                .next()
+                .ok_or_else(|| anyhow!("cannot resolve upstream UDP relay {bnd_host}:{bnd_port}"))?
+        };
+
+        let local_udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let local_udp_port = local_udp.local_addr()?.port();
+        let bind_addr = if upstream_udp_target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let upstream_udp = UdpSocket::bind(bind_addr).await?;
+        upstream_udp.connect(upstream_udp_target).await?;
+
+        let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        local_rep[8..10].copy_from_slice(&local_udp_port.to_be_bytes());
+        client.write_all(&local_rep).await?;
+
+        let mut c_buf = vec![0u8; 65535];
+        let mut u_buf = vec![0u8; 65535];
+        let mut tcp_c_buf = [0u8; 64];
+        let mut tcp_u_buf = [0u8; 64];
+        let mut last_client_udp: Option<SocketAddr> = None;
+
+        loop {
+            tokio::select! {
+                res = local_udp.recv_from(&mut c_buf) => {
+                    match res {
+                        Ok((n, src)) if n > 0 => {
+                            last_client_udp = Some(src);
+                            let _ = upstream_udp.send(&c_buf[..n]).await;
+                        }
+                        Ok(_) => continue,
+                        Err(e) if is_transient_udp_err(&e) => continue,
+                        Err(_) => break,
+                    }
+                }
+                res = upstream_udp.recv(&mut u_buf) => {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            if let Some(dst) = last_client_udp {
+                                let _ = local_udp.send_to(&u_buf[..n], dst).await;
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(e) if is_transient_udp_err(&e) => continue,
+                        Err(_) => break,
+                    }
+                }
+                res = client.read(&mut tcp_c_buf) => {
+                    if !matches!(res, Ok(n) if n > 0) {
+                        break;
+                    }
+                }
+                res = upstream.read(&mut tcp_u_buf) => {
+                    if !matches!(res, Ok(n) if n > 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Standard TCP CONNECT: forward raw_request verbatim (preserves ATYP=0x03 remote domain, 0 local DNS!)
+    upstream.write_all(&req.raw_request).await?;
+    let (rep_code, _, _, rep_raw) =
+        timeout(Duration::from_secs(15), read_socks5_reply(&mut upstream))
+            .await
+            .context("upstream socks5 CONNECT reply timeout")??;
+    client.write_all(&rep_raw).await?;
+    if rep_code != 0 {
+        return Ok(());
+    }
+
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+/// 2. Pure-Rust local no-auth SOCKS5 -> upstream HTTP CONNECT proxy relay (plain TCP).
+pub async fn start_native_http_relay(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+) -> Result<ProxyTunnelHandle> {
+    start_native_http_relay_with_tls(upstream_host, upstream_port, username, password, false).await
+}
+
+/// 2b. Pure-Rust local no-auth SOCKS5 -> upstream HTTPS CONNECT proxy relay (real TLS via `tokio-rustls`).
+pub async fn start_native_https_relay(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+) -> Result<ProxyTunnelHandle> {
+    start_native_http_relay_with_tls(upstream_host, upstream_port, username, password, true).await
+}
+
+async fn start_native_http_relay_with_tls(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+    use_tls: bool,
+) -> Result<ProxyTunnelHandle> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = listener.local_addr()?.port();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let u_host = upstream_host.clone();
+                    let u_user = username.clone();
+                    let u_pass = password.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http_upstream(client, &u_host, upstream_port, &u_user, &u_pass, use_tls).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ProxyTunnelHandle {
+        local_port,
+        shutdown_tx: Some(tx),
+    })
+}
+
+/// Fast prefix check so a TLS ClientHello (`0x16 0x03 ...`) or other binary protocol on a
+/// 403-rejected non-443 port fails immediately instead of stalling 15s waiting for `\r\n\r\n`.
+fn looks_like_http_method_prefix(buf: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+    if buf.is_empty() {
+        return true;
+    }
+    METHODS.iter().any(|m| {
+        if buf.len() < m.len() {
+            m.starts_with(buf)
+        } else {
+            buf.starts_with(m)
+        }
+    })
+}
+
+/// Rewrite a plain HTTP/1.x request head from origin-form (`GET /path HTTP/1.1`) to proxy
+/// absolute-URI form (`GET http://host/path HTTP/1.1`) for standard HTTP proxies (e.g. Squid
+/// when `CONNECT host:80` is denied with `403 Forbidden`).
+fn rewrite_plain_http_for_proxy(
+    raw_head: &[u8],
+    target_host: &str,
+    target_port: u16,
+    auth_hdr: &str,
+) -> Option<Vec<u8>> {
+    let head_str = std::str::from_utf8(raw_head).ok()?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    let uri = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_method = matches!(
+        method,
+        "GET" | "POST" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "PATCH"
+    );
+    if !valid_method || !version.starts_with("HTTP/") {
+        return None;
+    }
+    let host_hdr = format_http_host_hdr(target_host, target_port, false);
+    let abs_uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        uri.to_string()
+    } else if uri.starts_with('/') {
+        format!("http://{host_hdr}{uri}")
+    } else {
+        return None;
+    };
+
+    let mut out = format!("{method} {abs_uri} {version}\r\n");
+    let mut has_host = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("proxy-authorization:")
+            || lower.starts_with("proxy-connection:")
+            || lower.starts_with("connection:")
+        {
+            continue;
+        }
+        if lower.starts_with("host:") {
+            has_host = true;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if !has_host {
+        out.push_str(&format!("Host: {host_hdr}\r\n"));
+    }
+    if !auth_hdr.is_empty() {
+        out.push_str(auth_hdr);
+    }
+    out.push_str("Proxy-Connection: close\r\nConnection: close\r\n\r\n");
+    Some(out.into_bytes())
+}
+
+async fn handle_http_upstream(
+    mut client: TcpStream,
+    upstream_host: &str,
+    upstream_port: u16,
+    username: &str,
+    password: &str,
+    use_tls: bool,
+) -> Result<()> {
+    let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
+        .await
+        .context("local socks5 handshake timeout")??;
+    if req.cmd == 3 {
+        return serve_blackhole_udp_associate(client).await;
+    }
+    if req.cmd != 1 {
+        let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        return Ok(());
+    }
+    if validate_host_str(&req.host).is_err() {
+        let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        bail!("rejected unsafe CONNECT target host");
+    }
+    let mut upstream = timeout(
+        Duration::from_secs(10),
+        connect_upstream_http_stream(upstream_host, upstream_port, use_tls),
+    )
+    .await
+    .context("upstream http(s) proxy connect timeout")??;
+
+    let auth_hdr = if !username.is_empty() {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        format!("Proxy-Authorization: Basic {token}\r\n")
+    } else {
+        String::new()
+    };
+    let host_port = format_host_port(&req.host, req.port);
+    let connect_req = format!(
+        "CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\nProxy-Connection: Keep-Alive\r\n{auth_hdr}\r\n"
+    );
+    let resp_buf = timeout(Duration::from_secs(15), async {
+        upstream.write_all(connect_req.as_bytes()).await?;
+        read_http_response_head(&mut upstream, 8192).await
+    })
+    .await
+    .context("upstream HTTP CONNECT response timeout")??;
+    let header_str = String::from_utf8_lossy(&resp_buf);
+    let first_line = header_str.lines().next().unwrap_or("");
+    if is_http_200_status_line(first_line) {
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        return Ok(());
+    }
+
+    // Standard HTTP proxies (e.g. Squid) reject `CONNECT host:80` (and other non-SSL ports) with
+    // 403 (`CONNECT !SSL_ports`), expecting absolute-URI HTTP proxy requests (`GET http://host/path HTTP/1.1`).
+    // Never fall back on 407 (Proxy Authentication Required) or on HTTPS port 443 (where 403 is an ACL block
+    // and falling back would stall TLS ClientHello waiting for `\r\n\r\n`).
+    let status_code = parse_http_status_code(first_line);
+    if matches!(status_code, Some(403 | 405 | 501)) && req.port != 443 {
+        drop(upstream);
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+
+        let mut req_buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 4096];
+        let head_end = timeout(Duration::from_secs(15), async {
+            while req_buf.len() < 65536 {
+                let n = client.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if !looks_like_http_method_prefix(&req_buf) {
+                    return Ok::<Option<usize>, anyhow::Error>(None);
+                }
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok::<Option<usize>, anyhow::Error>(Some(pos));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .context("client plain HTTP request read timeout")??;
+
+        let Some(pos) = head_end else {
+            bail!("CONNECT rejected ({first_line}) and client did not send plain HTTP request");
+        };
+        let Some(rewritten) =
+            rewrite_plain_http_for_proxy(&req_buf[..pos], &req.host, req.port, &auth_hdr)
+        else {
+            bail!("CONNECT rejected ({first_line}) for non-HTTP protocol");
+        };
+
+        let mut fresh_upstream = timeout(
+            Duration::from_secs(10),
+            connect_upstream_http_stream(upstream_host, upstream_port, use_tls),
+        )
+        .await
+        .context("upstream http(s) proxy reconnect timeout")??;
+        fresh_upstream.write_all(&rewritten).await?;
+        if req_buf.len() > pos + 4 {
+            fresh_upstream.write_all(&req_buf[pos + 4..]).await?;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut fresh_upstream).await;
+        return Ok(());
+    }
+
+    let socks_rep = if status_code == Some(403) { 2 } else { 1 };
+    let _ = client.write_all(&[5, socks_rep, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    bail!("HTTP CONNECT failed: {first_line}");
+}
+
+/// 3. 100% Pure-Rust SSH v2 Dynamic SOCKS5 Tunnel via `russh` (`direct-tcpip`) with auto-reconnect.
+struct KameleoSshHandler;
+
+#[async_trait::async_trait]
+impl russh::client::Handler for KameleoSshHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::ssh_key::PublicKey,
+    ) -> std::result::Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+async fn connect_ssh_session(
+    ssh_host: &str,
+    ssh_port: u16,
+    username: &str,
+    password: &str,
+    timeout_dur: Duration,
+) -> Result<russh::client::Handle<KameleoSshHandler>> {
+    let config = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(600)),
+        keepalive_interval: Some(Duration::from_secs(20)),
+        keepalive_max: 3,
+        ..Default::default()
+    });
+    let clean_host = strip_host_brackets(ssh_host);
+    let mut session = timeout(
+        timeout_dur,
+        russh::client::connect(config, (clean_host, ssh_port), KameleoSshHandler),
+    )
+    .await
+    .context("SSH TCP/handshake timed out")??;
+
+    let auth_ok = timeout(timeout_dur, async {
+        if !password.is_empty() {
+            session
+                .authenticate_password(username.to_string(), password.to_string())
+                .await
+                .context("SSH password auth failed")
+        } else {
+            session
+                .authenticate_none(username.to_string())
+                .await
+                .context("SSH none auth failed")
+        }
+    })
+    .await
+    .context("SSH authentication timed out")??;
+    if !auth_ok {
+        let _ = session
+            .disconnect(russh::Disconnect::ByApplication, "auth failed", "en")
+            .await;
+        bail!("SSH authentication rejected for user '{username}'");
+    }
+    Ok(session)
+}
+
+struct SshSessionPool {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    session: tokio::sync::Mutex<Option<Arc<russh::client::Handle<KameleoSshHandler>>>>,
+}
+
+impl SshSessionPool {
+    async fn get_session(&self) -> Result<Arc<russh::client::Handle<KameleoSshHandler>>> {
+        let mut guard = self.session.lock().await;
+        if let Some(ref sess) = *guard {
+            if !sess.is_closed() {
+                return Ok(sess.clone());
+            }
+        }
+        let fresh = Arc::new(
+            connect_ssh_session(
+                &self.host,
+                self.port,
+                &self.username,
+                &self.password,
+                Duration::from_secs(12),
+            )
+            .await?,
+        );
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    async fn reconnect_if_stale(
+        &self,
+        failed: &Arc<russh::client::Handle<KameleoSshHandler>>,
+    ) -> Result<Arc<russh::client::Handle<KameleoSshHandler>>> {
+        let mut guard = self.session.lock().await;
+        if let Some(ref cur) = *guard {
+            if !Arc::ptr_eq(cur, failed) && !cur.is_closed() {
+                return Ok(cur.clone());
+            }
+        }
+        let fresh = Arc::new(
+            connect_ssh_session(
+                &self.host,
+                self.port,
+                &self.username,
+                &self.password,
+                Duration::from_secs(12),
+            )
+            .await?,
+        );
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    async fn disconnect(&self) {
+        let sess = self.session.lock().await.take();
+        if let Some(s) = sess {
+            let _ = s
+                .disconnect(russh::Disconnect::ByApplication, "closed", "en")
+                .await;
+        }
+    }
+}
+
+pub async fn start_native_ssh_socks5_relay(
+    ssh_host: String,
+    ssh_port: u16,
+    username: String,
+    password: String,
+) -> Result<ProxyTunnelHandle> {
+    let initial = connect_ssh_session(
+        &ssh_host,
+        ssh_port,
+        &username,
+        &password,
+        Duration::from_secs(12),
+    )
+    .await?;
+
+    let pool = Arc::new(SshSessionPool {
+        host: ssh_host,
+        port: ssh_port,
+        username,
+        password,
+        session: tokio::sync::Mutex::new(Some(Arc::new(initial))),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = listener.local_addr()?.port();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => {
+                    pool.disconnect().await;
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let pool_c = pool.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_ssh_socks5_client(client, pool_c).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ProxyTunnelHandle {
+        local_port,
+        shutdown_tx: Some(tx),
+    })
+}
+
+async fn handle_ssh_socks5_client(
+    mut client: TcpStream,
+    pool: Arc<SshSessionPool>,
+) -> Result<()> {
+    let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
+        .await
+        .context("local socks5 handshake timeout")??;
+    if req.cmd == 3 {
+        return serve_blackhole_udp_associate(client).await;
+    }
+    if req.cmd != 1 {
+        let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        return Ok(());
+    }
+    let session = match pool.get_session().await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err);
+        }
+    };
+    let open_res = timeout(
+        Duration::from_secs(15),
+        session.channel_open_direct_tcpip(&req.host, req.port as u32, "127.0.0.1", 0),
+    )
+    .await;
+
+    let channel = match open_res {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(first_err)) => {
+            // If SSH session dropped or disconnected, reconnect once transparently and retry
+            let should_retry = session.is_closed()
+                || matches!(
+                    first_err,
+                    russh::Error::Disconnect
+                        | russh::Error::SendError
+                        | russh::Error::IO(_)
+                        | russh::Error::InactivityTimeout
+                );
+            if should_retry {
+                match pool.reconnect_if_stale(&session).await {
+                    Ok(fresh) => match timeout(
+                        Duration::from_secs(15),
+                        fresh.channel_open_direct_tcpip(&req.host, req.port as u32, "127.0.0.1", 0),
+                    )
+                    .await
+                    {
+                        Ok(Ok(ch)) => ch,
+                        Ok(Err(err)) => {
+                            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                            return Err(err.into());
+                        }
+                        Err(_) => {
+                            let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                            bail!("SSH direct-tcpip open timed out after reconnect");
+                        }
+                    },
+                    Err(err) => {
+                        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(first_err.into());
+            }
+        }
+        Err(_) => {
+            // A half-open/silently-dropped SSH session can stall `channel_open_direct_tcpip`
+            // until timeout: reconnect once cleanly instead of leaving a poisoned session in the pool.
+            match pool.reconnect_if_stale(&session).await {
+                Ok(fresh) => match timeout(
+                    Duration::from_secs(15),
+                    fresh.channel_open_direct_tcpip(&req.host, req.port as u32, "127.0.0.1", 0),
+                )
+                .await
+                {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(err)) => {
+                        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        return Err(err.into());
+                    }
+                    Err(_) => {
+                        let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        bail!("SSH direct-tcpip open timed out after reconnect");
+                    }
+                },
+                Err(err) => {
+                    let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut ssh_stream = channel.into_stream();
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut ssh_stream).await;
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust Proxy-Routed HTTP GET & GeoIP Exit-IP Resolver (Zero Direct Leaks)
+// ============================================================================
+
+/// Parse `http://` or `https://` URL (including bracketed IPv6 `[::1]:8080/path`).
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        bail!("GeoIP URL must use http:// or https:// (got {url})");
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| anyhow!("malformed IPv6 authority in URL: {url}"))?;
+        let h = &authority[1..close];
+        let after = &authority[close + 1..];
+        let p = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>().unwrap_or(default_port)
+        } else {
+            default_port
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps.parse::<u16>().unwrap_or(default_port);
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    Ok((is_https, host, port, path.to_string()))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rn) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_str = String::from_utf8_lossy(&raw[i..i + rn]);
+        let size = usize::from_str_radix(len_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += rn + 2;
+        if size == 0 || i + size > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        i += size + 2;
+    }
+    out
+}
+
+fn parse_http_json_response(raw_resp: &[u8]) -> Result<(Option<u16>, Value)> {
+    let sep = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response from GeoIP"))?;
+    let head_raw = String::from_utf8_lossy(&raw_resp[..sep]);
+    let status_code = head_raw.lines().next().and_then(parse_http_status_code);
+    if !matches!(status_code, Some(200..=299)) {
+        bail!("GeoIP endpoint returned HTTP {:?}", status_code);
+    }
+    let head_str = head_raw.to_ascii_lowercase();
+    let mut body = raw_resp[sep + 4..].to_vec();
+    if head_str.contains("transfer-encoding: chunked") {
+        body = decode_chunked_body(&body);
+    }
+    let parsed: Value = serde_json::from_slice(&body).context("invalid JSON from GeoIP endpoint")?;
+    Ok((status_code, parsed))
+}
+
+async fn http_get_json_via_proxy(
+    scheme: &str,
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: &str,
+    target_url: &str,
+    timeout_dur: Duration,
+) -> Result<Value> {
+    const MAX_GEOIP_RESP_BYTES: u64 = 256 * 1024;
+    let (is_https, t_host, t_port, t_path) = parse_http_url(target_url)?;
+    validate_host_str(&t_host)?;
+    validate_host_str(proxy_host)?;
+    let scheme_l = scheme.trim().to_ascii_lowercase();
+    let host_hdr = format_http_host_hdr(&t_host, t_port, is_https);
+    let host_port = format_host_port(&t_host, t_port);
+
+    // For HTTP/HTTPS proxies fetching plain `http://` GeoIP URLs, use standard RFC 9110
+    // absolute-URI proxy forwarding FIRST (Squid rejects `CONNECT :80` with 403 Forbidden!).
+    // If a CONNECT-only proxy rejects/closes absolute-URI without 407, fall back to CONNECT.
+    if (scheme_l == "http" || scheme_l == "https") && !is_https {
+        let use_tls = scheme_l == "https";
+        let auth_hdr = if !username.is_empty() {
+            let tok = base64::engine::general_purpose::STANDARD
+                .encode(format!("{username}:{password}"));
+            format!("Proxy-Authorization: Basic {tok}\r\n")
+        } else {
+            String::new()
+        };
+        let abs_req = format!(
+            "GET http://{host_hdr}{t_path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}User-Agent: Mozilla/5.0\r\nAccept: application/json\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
+        );
+        let direct_attempt = timeout(timeout_dur, async {
+            let mut s = connect_upstream_http_stream(proxy_host, proxy_port, use_tls).await?;
+            s.write_all(abs_req.as_bytes()).await?;
+            let mut buf = Vec::with_capacity(4096);
+            let mut limited = (&mut s).take(MAX_GEOIP_RESP_BYTES);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, anyhow::Error>(buf)
+        })
+        .await;
+
+        if let Ok(Ok(raw_resp)) = direct_attempt {
+            if !raw_resp.is_empty() {
+                let first_line = String::from_utf8_lossy(&raw_resp)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let code = parse_http_status_code(&first_line);
+                if code == Some(407) {
+                    bail!("HTTP proxy authentication failed: {first_line}");
+                }
+                if let Ok((_, parsed)) = parse_http_json_response(&raw_resp) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+
+    let mut stream: BoxedStream = timeout(timeout_dur, async {
+        let raw_stream: BoxedStream = match scheme_l.as_str() {
+            "socks5" => {
+                let clean_px = strip_host_brackets(proxy_host);
+                let mut s = TcpStream::connect((clean_px, proxy_port)).await?;
+                socks5_upstream_handshake(&mut s, username, password).await?;
+                // Send ATYP=0x01 (IPv4), ATYP=0x04 (IPv6), or ATYP=0x03 (domain -> 0 local DNS!)
+                let mut req = vec![5u8, 1, 0];
+                if let Ok(ipv4) = t_host.parse::<Ipv4Addr>() {
+                    req.push(1);
+                    req.extend_from_slice(&ipv4.octets());
+                } else if let Ok(ipv6) = t_host.parse::<Ipv6Addr>() {
+                    req.push(4);
+                    req.extend_from_slice(&ipv6.octets());
+                } else {
+                    let hb = t_host.as_bytes();
+                    if hb.len() > 255 {
+                        bail!("SOCKS5 target hostname exceeds 255 bytes");
+                    }
+                    req.push(3);
+                    req.push(hb.len() as u8);
+                    req.extend_from_slice(hb);
+                }
+                req.extend_from_slice(&t_port.to_be_bytes());
+                s.write_all(&req).await?;
+                let (rep, _, _, _) = read_socks5_reply(&mut s).await?;
+                if rep != 0 {
+                    bail!("SOCKS5 CONNECT rejected with code {rep}");
+                }
+                Box::new(s)
+            }
+            "http" | "https" => {
+                let use_tls = scheme_l == "https";
+                let mut s = connect_upstream_http_stream(proxy_host, proxy_port, use_tls).await?;
+                let auth_hdr = if !username.is_empty() {
+                    let tok = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{username}:{password}"));
+                    format!("Proxy-Authorization: Basic {tok}\r\n")
+                } else {
+                    String::new()
+                };
+                let c_req = format!(
+                    "CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}\r\n"
+                );
+                s.write_all(c_req.as_bytes()).await?;
+                let rbuf = read_http_response_head(&mut s, 4096).await?;
+                let first = String::from_utf8_lossy(&rbuf)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if !is_http_200_status_line(&first) {
+                    bail!("HTTP CONNECT failed: {first}");
+                }
+                s
+            }
+            other => bail!("unsupported scheme for proxy HTTP GET: {other}"),
+        };
+
+        if is_https {
+            let connector = build_tls_connector()?;
+            let sni = rustls_pki_types::ServerName::try_from(t_host.clone())
+                .map_err(|_| anyhow!("invalid GeoIP TLS SNI server name: {t_host}"))?;
+            let tls = connector
+                .connect(sni, raw_stream)
+                .await
+                .context("GeoIP HTTPS TLS handshake failed")?;
+            Ok::<BoxedStream, anyhow::Error>(Box::new(tls))
+        } else {
+            Ok::<BoxedStream, anyhow::Error>(raw_stream)
+        }
+    })
+    .await
+    .context("proxy tunnel timeout")??;
+
+    let http_req = format!(
+        "GET {t_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Mozilla/5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+
+    let raw_resp = timeout(timeout_dur, async {
+        stream.write_all(http_req.as_bytes()).await?;
+        let mut buf = Vec::with_capacity(4096);
+        let mut limited = (&mut stream).take(MAX_GEOIP_RESP_BYTES);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .context("proxy GeoIP read timeout")??;
+
+    let (_, parsed) = parse_http_json_response(&raw_resp)?;
+    Ok(parsed)
+}
+
+fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
+    if v.get("status").and_then(Value::as_str) == Some("fail")
+        || v.get("success").and_then(Value::as_bool) == Some(false)
+    {
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("fail");
+        bail!("GeoIP lookup failed: {msg}");
+    }
+    let ip = v
+        .get("query")
+        .or_else(|| v.get("ip"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ip.is_empty() {
+        bail!("GeoIP JSON missing IP address");
+    }
+    let country_code = v
+        .get("countryCode")
+        .or_else(|| v.get("country_code"))
+        .and_then(Value::as_str)
+        .unwrap_or("US")
+        .to_string();
+    let country = v
+        .get("country")
+        .and_then(Value::as_str)
+        .unwrap_or(&country_code)
+        .to_string();
+    let region = v
+        .get("regionName")
+        .or_else(|| v.get("region"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let city = v
+        .get("city")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let timezone = v
+        .get("timezone")
+        .and_then(|tz| {
+            tz.as_str()
+                .map(String::from)
+                .or_else(|| tz.get("id").and_then(Value::as_str).map(String::from))
+        })
+        .unwrap_or_else(|| "America/New_York".into());
+    let latitude = v
+        .get("lat")
+        .or_else(|| v.get("latitude"))
+        .and_then(Value::as_f64)
+        .unwrap_or(40.7128);
+    let longitude = v
+        .get("lon")
+        .or_else(|| v.get("longitude"))
+        .and_then(Value::as_f64)
+        .unwrap_or(-74.0060);
+    let isp = v
+        .get("isp")
+        .or_else(|| v.get("org"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let (lang, langs) = country_to_locale(&country_code);
+    Ok(ProxyGeoInfo {
+        ip,
+        country,
+        country_code,
+        region,
+        city,
+        timezone,
+        latitude,
+        longitude,
+        isp,
+        language: lang.to_string(),
+        languages: langs.to_string(),
+        latency_ms: (latency_ms * 10.0).round() / 10.0,
+    })
+}
+
+/// Resolve the proxy's real exit IP, timezone, coordinates, and locale strictly THROUGH the proxy.
+/// Supports `KAMELEO_GEOIP_URL` env override for deterministic offline testing or self-hosted GeoIP.
+pub async fn resolve_proxy_geoip(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    timeout_secs: u64,
+) -> Result<ProxyGeoInfo> {
+    let scheme_l = scheme.trim().to_ascii_lowercase();
+    let dur = Duration::from_secs(timeout_secs.max(2));
+    let t0 = Instant::now();
+
+    let mut urls = Vec::new();
+    if let Ok(custom) = std::env::var("KAMELEO_GEOIP_URL") {
+        let trimmed = custom.trim().to_string();
+        if !trimmed.is_empty() {
+            urls.push(trimmed);
+        }
+    }
+    if urls.is_empty() {
+        urls.push(
+            "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,query"
+                .to_string(),
+        );
+        urls.push("https://ipwho.is/".to_string());
+        urls.push("http://ipwho.is/".to_string());
+    }
+
+    // For SSH, spin up an ephemeral local SOCKS5 relay over `russh` for the GeoIP check
+    let mut ssh_relay: Option<ProxyTunnelHandle> = None;
+    let (eff_scheme, eff_host, eff_port, eff_user, eff_pass) = if scheme_l == "ssh" {
+        let h = start_native_ssh_socks5_relay(
+            host.to_string(),
+            port,
+            username.to_string(),
+            password.to_string(),
+        )
+        .await?;
+        let lp = h.local_port();
+        ssh_relay = Some(h);
+        ("socks5", "127.0.0.1", lp, "", "")
+    } else {
+        (scheme_l.as_str(), host, port, username, password)
+    };
+
+    let mut last_err = anyhow!("GeoIP resolution failed");
+    for url in &urls {
+        match http_get_json_via_proxy(eff_scheme, eff_host, eff_port, eff_user, eff_pass, url, dur).await {
+            Ok(val) => match parse_geo_json(&val, t0.elapsed().as_secs_f64() * 1000.0) {
+                Ok(info) => {
+                    drop(ssh_relay);
+                    return Ok(info);
+                }
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    drop(ssh_relay);
+    Err(last_err)
+}
+
+/// Backward-compatible wrapper: runs DNS -> TCP -> protocol auth -> optional GeoIP exit-IP step.
+pub async fn test_proxy_connection(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    timeout_secs: u64,
+) -> ProxyTestResult {
+    test_proxy_connection_full(scheme, host, port, username, password, timeout_secs, true).await
+}
+
+/// Full Kameleo-aligned multi-step proxy diagnostic (DNS -> TCP -> Handshake/Auth -> ProxyLocation GeoIP).
+pub async fn test_proxy_connection_full(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    timeout_secs: u64,
+    check_geoip: bool,
+) -> ProxyTestResult {
+    let scheme_l = scheme.trim().to_ascii_lowercase();
+    let mut steps = Vec::new();
+    if scheme_l == "none" || scheme_l.is_empty() || host.trim().is_empty() || port == 0 {
+        return ProxyTestResult {
+            ok: true,
+            status: "success".into(),
+            scheme: Some("none".into()),
+            geo: None,
+            steps: vec![DiagnosticStep {
+                step: "direct".into(),
+                ok: true,
+                detail: "No proxy configured".into(),
+            }],
+        };
+    }
+
+    if let Err(err) = validate_host_str(host) {
+        steps.push(DiagnosticStep {
+            step: "validate_host".into(),
+            ok: false,
+            detail: err.to_string(),
+        });
+        return ProxyTestResult {
+            ok: false,
+            status: "failed".into(),
+            scheme: Some(scheme_l),
+            geo: None,
+            steps,
+        };
+    }
+
+    let clean_host = strip_host_brackets(host);
+    let dur = Duration::from_secs(timeout_secs.max(1));
+    let t0 = Instant::now();
+    let resolved: SocketAddr = match timeout(dur, tokio::net::lookup_host((clean_host, port))).await {
+        Ok(Ok(mut iter)) => match iter.next() {
+            Some(addr) => {
+                steps.push(DiagnosticStep {
+                    step: "dns_resolve".into(),
+                    ok: true,
+                    detail: format!("{} -> {}", host, addr.ip()),
+                });
+                addr
+            }
+            None => {
+                steps.push(DiagnosticStep {
+                    step: "dns_resolve".into(),
+                    ok: false,
+                    detail: "No addresses resolved".into(),
+                });
+                return ProxyTestResult {
+                    ok: false,
+                    status: "failed".into(),
+                    scheme: Some(scheme_l),
+                    geo: None,
+                    steps,
+                };
+            }
+        },
+        Ok(Err(err)) => {
+            steps.push(DiagnosticStep {
+                step: "dns_resolve".into(),
+                ok: false,
+                detail: err.to_string(),
+            });
+            return ProxyTestResult {
+                ok: false,
+                status: "failed".into(),
+                scheme: Some(scheme_l),
+                geo: None,
+                steps,
+            };
+        }
+        Err(_) => {
+            steps.push(DiagnosticStep {
+                step: "dns_resolve".into(),
+                ok: false,
+                detail: "DNS resolution timed out".into(),
+            });
+            return ProxyTestResult {
+                ok: false,
+                status: "failed".into(),
+                scheme: Some(scheme_l),
+                geo: None,
+                steps,
+            };
+        }
+    };
+
+    let mut stream = match timeout(dur, TcpStream::connect(resolved)).await {
+        Ok(Ok(s)) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            steps.push(DiagnosticStep {
+                step: "tcp_connect".into(),
+                ok: true,
+                detail: format!("Connected in {:.1} ms", ms),
+            });
+            s
+        }
+        Ok(Err(err)) => {
+            steps.push(DiagnosticStep {
+                step: "tcp_connect".into(),
+                ok: false,
+                detail: err.to_string(),
+            });
+            return ProxyTestResult {
+                ok: false,
+                status: "failed".into(),
+                scheme: Some(scheme_l),
+                geo: None,
+                steps,
+            };
+        }
+        Err(_) => {
+            steps.push(DiagnosticStep {
+                step: "tcp_connect".into(),
+                ok: false,
+                detail: "TCP connect timed out".into(),
+            });
+            return ProxyTestResult {
+                ok: false,
+                status: "failed".into(),
+                scheme: Some(scheme_l),
+                geo: None,
+                steps,
+            };
+        }
+    };
+
+    let handshake_res: Result<bool> = timeout(dur, async {
+        match scheme_l.as_str() {
+            "socks5" => {
+                let greeting: &[u8] = if username.is_empty() {
+                    &[5, 1, 0]
+                } else {
+                    &[5, 2, 0, 2]
+                };
+                stream.write_all(greeting).await?;
+                let mut resp = [0u8; 2];
+                stream.read_exact(&mut resp).await?;
+                if resp[0] != 5 || resp[1] == 0xFF {
+                    steps.push(DiagnosticStep {
+                        step: "socks5_greeting".into(),
+                        ok: false,
+                        detail: format!("Rejected: {:02x}{:02x}", resp[0], resp[1]),
+                    });
+                    return Ok(false);
+                }
+                steps.push(DiagnosticStep {
+                    step: "socks5_greeting".into(),
+                    ok: true,
+                    detail: format!("Method={}", resp[1]),
+                });
+                if resp[1] == 2 {
+                    let ub = username.as_bytes();
+                    let pb = password.as_bytes();
+                    if ub.len() > 255 || pb.len() > 255 {
+                        steps.push(DiagnosticStep {
+                            step: "socks5_auth".into(),
+                            ok: false,
+                            detail: "Username or password exceeds 255-byte RFC 1929 limit".into(),
+                        });
+                        return Ok(false);
+                    }
+                    let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+                    auth.push(1);
+                    auth.push(ub.len() as u8);
+                    auth.extend_from_slice(ub);
+                    auth.push(pb.len() as u8);
+                    auth.extend_from_slice(pb);
+                    stream.write_all(&auth).await?;
+                    let mut a_resp = [0u8; 2];
+                    stream.read_exact(&mut a_resp).await?;
+                    if a_resp[1] != 0 {
+                        steps.push(DiagnosticStep {
+                            step: "socks5_auth".into(),
+                            ok: false,
+                            detail: format!("Auth failed: {:02x}{:02x}", a_resp[0], a_resp[1]),
+                        });
+                        return Ok(false);
+                    }
+                    steps.push(DiagnosticStep {
+                        step: "socks5_auth".into(),
+                        ok: true,
+                        detail: "Authenticated".into(),
+                    });
+                }
+                Ok(true)
+            }
+            "http" | "https" => {
+                let mut http_stream: BoxedStream = if scheme_l == "https" {
+                    let connector = build_tls_connector()?;
+                    let sni = rustls_pki_types::ServerName::try_from(clean_host.to_string())
+                        .map_err(|_| anyhow!("invalid TLS SNI server name: {clean_host}"))?;
+                    match connector.connect(sni, stream).await {
+                        Ok(tls) => {
+                            steps.push(DiagnosticStep {
+                                step: "tls_handshake".into(),
+                                ok: true,
+                                detail: format!("TLS established with {clean_host}:{port}"),
+                            });
+                            Box::new(tls)
+                        }
+                        Err(err) => {
+                            steps.push(DiagnosticStep {
+                                step: "tls_handshake".into(),
+                                ok: false,
+                                detail: format!("TLS handshake failed: {err}"),
+                            });
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    Box::new(stream)
+                };
+                let auth_hdr = if !username.is_empty() {
+                    let token = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{username}:{password}"));
+                    format!("Proxy-Authorization: Basic {token}\r\n")
+                } else {
+                    String::new()
+                };
+                let req = format!(
+                    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{auth_hdr}\r\n"
+                );
+                http_stream.write_all(req.as_bytes()).await?;
+                let rbuf = read_http_response_head(&mut http_stream, 4096).await?;
+                let text = String::from_utf8_lossy(&rbuf);
+                let banner = text.lines().next().unwrap_or("").trim().to_string();
+                // Strictly require exact HTTP 200 (never treat 403 / 407 / "403 Error 2001" as OK!)
+                let ok = is_http_200_status_line(&banner);
+                steps.push(DiagnosticStep {
+                    step: "http_connect".into(),
+                    ok,
+                    detail: if banner.is_empty() {
+                        "Empty HTTP proxy response".into()
+                    } else {
+                        banner
+                    },
+                });
+                Ok(ok)
+            }
+            "ssh" => {
+                // Drop initial probe TCP socket and perform a REAL SSH v2 KEX + authentication handshake via `russh`
+                // so wrong credentials or banner-only endpoints NEVER report `ok: true`.
+                drop(stream);
+                let config = Arc::new(russh::client::Config {
+                    inactivity_timeout: Some(dur),
+                    ..Default::default()
+                });
+                let mut sess = match russh::client::connect(config, resolved, KameleoSshHandler).await {
+                    Ok(s) => {
+                        steps.push(DiagnosticStep {
+                            step: "ssh_handshake".into(),
+                            ok: true,
+                            detail: "SSH v2 key exchange established".into(),
+                        });
+                        s
+                    }
+                    Err(err) => {
+                        steps.push(DiagnosticStep {
+                            step: "ssh_handshake".into(),
+                            ok: false,
+                            detail: format!("SSH handshake failed: {err}"),
+                        });
+                        return Ok(false);
+                    }
+                };
+                let auth_res = if !password.is_empty() {
+                    sess.authenticate_password(username.to_string(), password.to_string())
+                        .await
+                } else {
+                    sess.authenticate_none(username.to_string()).await
+                };
+                let _ = sess
+                    .disconnect(russh::Disconnect::ByApplication, "probe complete", "en")
+                    .await;
+                match auth_res {
+                    Ok(true) => {
+                        steps.push(DiagnosticStep {
+                            step: "ssh_auth".into(),
+                            ok: true,
+                            detail: format!("Authenticated user '{username}'"),
+                        });
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        steps.push(DiagnosticStep {
+                            step: "ssh_auth".into(),
+                            ok: false,
+                            detail: format!("SSH authentication rejected for user '{username}'"),
+                        });
+                        Ok(false)
+                    }
+                    Err(err) => {
+                        steps.push(DiagnosticStep {
+                            step: "ssh_auth".into(),
+                            ok: false,
+                            detail: format!("SSH auth error: {err}"),
+                        });
+                        Ok(false)
+                    }
+                }
+            }
+            _ => Err(anyhow!("Unsupported proxy scheme: {}", scheme_l)),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("Handshake timed out")));
+
+    let handshake_ok = match handshake_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            steps.push(DiagnosticStep {
+                step: "handshake".into(),
+                ok: false,
+                detail: err.to_string(),
+            });
+            false
+        }
+    };
+
+    if !handshake_ok {
+        return ProxyTestResult {
+            ok: false,
+            status: "failed".into(),
+            scheme: Some(scheme_l),
+            geo: None,
+            steps,
+        };
+    }
+
+    // Step 4: ProxyLocation exit IP + GeoIP probe strictly through the proxy
+    let mut geo = None;
+    let mut status = "success".to_string();
+    if check_geoip {
+        let geo_timeout = timeout_secs.min(4).max(2);
+        match resolve_proxy_geoip(&scheme_l, host, port, username, password, geo_timeout).await {
+            Ok(info) => {
+                steps.push(DiagnosticStep {
+                    step: "proxy_location".into(),
+                    ok: true,
+                    detail: format!(
+                        "{} ({}, {} | {} | {:.0} ms)",
+                        info.ip, info.country_code, info.city, info.timezone, info.latency_ms
+                    ),
+                });
+                geo = Some(info);
+            }
+            Err(err) => {
+                status = "partial_success".into();
+                steps.push(DiagnosticStep {
+                    step: "proxy_location".into(),
+                    ok: false,
+                    detail: format!("Handshake OK, GeoIP unreachable ({err})"),
+                });
+            }
+        }
+    }
+
+    ProxyTestResult {
+        ok: true,
+        status,
+        scheme: Some(scheme_l),
+        geo,
+        steps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_mock_socks5_auth_probe_and_relay() {
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = srv.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut h = [0u8; 2];
+                    if s.read_exact(&mut h).await.is_err() { return; }
+                    let mut m = vec![0u8; h[1] as usize];
+                    if s.read_exact(&mut m).await.is_err() { return; }
+                    let _ = s.write_all(&[5, 2]).await;
+                    let mut ah = [0u8; 2];
+                    if s.read_exact(&mut ah).await.is_err() { return; }
+                    let mut u = vec![0u8; ah[1] as usize];
+                    if s.read_exact(&mut u).await.is_err() { return; }
+                    let mut pl = [0u8; 1];
+                    if s.read_exact(&mut pl).await.is_err() { return; }
+                    let mut p = vec![0u8; pl[0] as usize];
+                    if s.read_exact(&mut p).await.is_err() { return; }
+                    let ok = u == b"alice" && p == b"s3cr3t";
+                    let _ = s.write_all(&[1, if ok { 0 } else { 1 }]).await;
+                });
+            }
+        });
+
+        let ok = test_proxy_connection_full("socks5", "127.0.0.1", port, "alice", "s3cr3t", 3, false).await;
+        assert!(ok.ok, "expected valid auth to pass: {:?}", ok);
+        let bad = test_proxy_connection_full("socks5", "127.0.0.1", port, "alice", "wrong", 3, false).await;
+        assert!(!bad.ok, "expected wrong auth to fail");
+    }
+
+    #[tokio::test]
+    async fn test_socks5_udp_associate_relay_roundtrip() {
+        // Upstream mock authenticated SOCKS5 server supporting UDP ASSOCIATE echo
+        let upstream_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_udp_port = upstream_udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, src)) = upstream_udp.recv_from(&mut buf).await {
+                let _ = upstream_udp.send_to(&buf[..n], src).await;
+            }
+        });
+
+        let upstream_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_tcp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream_tcp.accept().await {
+                let mut h = [0u8; 2];
+                let _ = s.read_exact(&mut h).await;
+                let mut m = vec![0u8; h[1] as usize];
+                let _ = s.read_exact(&mut m).await;
+                let _ = s.write_all(&[5, 2]).await;
+                let mut ah = [0u8; 2];
+                let _ = s.read_exact(&mut ah).await;
+                let mut u = vec![0u8; ah[1] as usize];
+                let _ = s.read_exact(&mut u).await;
+                let mut pl = [0u8; 1];
+                let _ = s.read_exact(&mut pl).await;
+                let mut p = vec![0u8; pl[0] as usize];
+                let _ = s.read_exact(&mut p).await;
+                let _ = s.write_all(&[1, 0]).await;
+
+                // Read UDP ASSOCIATE request (10 bytes for IPv4 0.0.0.0:0)
+                let mut req = [0u8; 10];
+                let _ = s.read_exact(&mut req).await;
+                assert_eq!(req[1], 3, "expected CMD=0x03 UDP ASSOCIATE");
+                let mut rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                rep[8..10].copy_from_slice(&upstream_udp_port.to_be_bytes());
+                let _ = s.write_all(&rep).await;
+                let mut hold = [0u8; 8];
+                let _ = s.read(&mut hold).await;
+            }
+        });
+
+        let mut relay = start_native_socks5_relay(
+            "127.0.0.1".into(),
+            upstream_port,
+            "u".into(),
+            "p".into(),
+        )
+        .await
+        .unwrap();
+
+        let mut ctrl = TcpStream::connect(("127.0.0.1", relay.local_port()))
+            .await
+            .unwrap();
+        ctrl.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).await.unwrap();
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep = [0u8; 10];
+        ctrl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0);
+        let local_udp_port = u16::from_be_bytes([rep[8], rep[9]]);
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pkt = b"\x00\x00\x00\x01\x7f\x00\x00\x01\x14\xe9STUN_UDP_OK";
+        client_udp
+            .send_to(pkt, ("127.0.0.1", local_udp_port))
+            .await
+            .unwrap();
+        let mut echo = [0u8; 256];
+        let (n, _) = timeout(Duration::from_secs(3), client_udp.recv_from(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echo[..n], pkt);
+        drop(ctrl);
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_http_403_rejected_and_https_initiates_real_tls() {
+        // 1. Mock HTTP proxy returning 403 Forbidden MUST fail (`ok == false`)
+        let srv_403 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_403 = srv_403.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = srv_403.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            }
+        });
+        let r403 = test_proxy_connection_full("http", "127.0.0.1", port_403, "", "", 3, false).await;
+        assert!(!r403.ok, "HTTP 403 must NOT be treated as connected: {:?}", r403);
+        assert_eq!(r403.status, "failed");
+
+        // 2. Mock HTTP proxy returning 200 Connection Established MUST pass
+        let srv_200 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_200 = srv_200.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = srv_200.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+            }
+        });
+        let r200 = test_proxy_connection_full("http", "127.0.0.1", port_200, "", "", 3, false).await;
+        assert!(r200.ok, "HTTP 200 should pass: {:?}", r200);
+
+        // 3. `https` scheme MUST send a real TLS ClientHello record (0x16 0x03), NEVER plaintext CONNECT!
+        let srv_tls_spy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_tls_spy = srv_tls_spy.local_addr().unwrap().port();
+        let (tx, rx) = oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = srv_tls_spy.accept().await {
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+        let r_tls = test_proxy_connection_full("https", "127.0.0.1", port_tls_spy, "", "", 3, false).await;
+        assert!(!r_tls.ok, "TLS handshake against non-TLS socket must fail");
+        let first_bytes = rx.await.unwrap();
+        assert!(
+            first_bytes.len() >= 2 && first_bytes[0] == 0x16 && first_bytes[1] == 0x03,
+            "expected real TLS ClientHello (0x16 0x03), got: {:?}",
+            &first_bytes[..first_bytes.len().min(16)]
+        );
+    }
+
+    #[test]
+    fn test_host_crlf_and_http_200_parser_strictness() {
+        assert!(validate_host_str("proxy.example.com").is_ok());
+        assert!(validate_host_str("2001:db8::1").is_ok());
+        assert!(validate_host_str("[2001:db8::1]").is_ok());
+        assert!(validate_host_str("[::1]").is_ok());
+        assert!(validate_host_str("[not-ipv6]").is_err());
+        assert!(validate_host_str("[::1").is_err());
+        assert!(validate_host_str("evil.com\r\nX-Injected: 1").is_err());
+        assert!(validate_host_str("1.2.3.4 , EXCLUDE *").is_err());
+        assert!(validate_host_str(&"a".repeat(256)).is_err());
+
+        assert!(is_http_200_status_line("HTTP/1.1 200 Connection Established"));
+        assert!(is_http_200_status_line("HTTP/1.0 200 OK"));
+        assert!(!is_http_200_status_line("HTTP/1.1 403 Forbidden (code 2001)"));
+        assert!(!is_http_200_status_line("HTTP/1.1 407 Proxy Auth Required 200"));
+        assert!(!is_http_200_status_line("200 OK"));
+
+        let (tls, h, p, path) = parse_http_url("http://[::1]:8080/geoip").unwrap();
+        assert!(!tls && h == "::1" && p == 8080 && path == "/geoip");
+        let (tls2, h2, p2, path2) = parse_http_url("https://ipwho.is/").unwrap();
+        assert!(tls2 && h2 == "ipwho.is" && p2 == 443 && path2 == "/");
+
+        let e_10054 = std::io::Error::from_raw_os_error(10054);
+        assert!(is_transient_udp_err(&e_10054));
+        let e_rst = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert!(is_transient_udp_err(&e_rst));
+    }
+
+    #[tokio::test]
+    async fn test_squid_rejects_connect_80_works_via_absolute_uri() {
+        // Mock Squid proxy: rejects CONNECT *:80 with 403 Forbidden, serves GET http://... cleanly
+        let squid = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let squid_port = squid.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = squid.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while buf.len() < 8192 {
+                        let Ok(n) = s.read(&mut tmp).await else { return };
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("CONNECT ") {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if first.starts_with("GET http://") {
+                        let body = r#"{"status":"success","query":"203.0.113.88","countryCode":"US","timezone":"America/New_York"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        // 1. GeoIP lookup via Squid must succeed using absolute-URI GET
+        let geo_val = http_get_json_via_proxy(
+            "http",
+            "127.0.0.1",
+            squid_port,
+            "u",
+            "p",
+            "http://example.invalid/geoip",
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(geo_val["query"], "203.0.113.88");
+
+        // 2. Local SOCKS5 -> HTTP relay over Squid must fall back to absolute-URI on CONNECT :80 403
+        let mut relay = start_native_http_relay("127.0.0.1".into(), squid_port, "u".into(), "p".into())
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        c.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        c.read_exact(&mut g).await.unwrap();
+        let dom = b"example.invalid";
+        let mut s5req = vec![5u8, 1, 0, 3, dom.len() as u8];
+        s5req.extend_from_slice(dom);
+        s5req.extend_from_slice(&80u16.to_be_bytes());
+        c.write_all(&s5req).await.unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0);
+        c.write_all(b"GET /geoip HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("203.0.113.88"), "expected Squid absolute-URI response, got: {resp_str}");
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_ssh_banner_only_and_fragmented_http_and_tcp_only_socks5_probe() {
+        // 1. Banner-only fake SSH server MUST fail test_proxy_connection_full (real auth required!)
+        let fake_ssh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_ssh_port = fake_ssh.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = fake_ssh.accept().await else { break };
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"SSH-2.0-OpenSSH_9.0\r\n").await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let ssh_res = test_proxy_connection_full("ssh", "127.0.0.1", fake_ssh_port, "root", "wrong", 3, false).await;
+        assert!(!ssh_res.ok, "banner-only SSH server must NOT report ok=true: {:?}", ssh_res);
+
+        // 2. Fragmented HTTP 200 response (arriving 1 chunk at a time) must still pass!
+        let frag_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frag_port = frag_http.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = frag_http.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                for part in [b"HTTP/".as_slice(), b"1.1 ", b"200 ", b"OK\r\n\r\n"] {
+                    let _ = s.write_all(part).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+        });
+        let frag_res = test_proxy_connection_full("http", "127.0.0.1", frag_port, "", "", 3, false).await;
+        assert!(frag_res.ok, "fragmented HTTP 200 response must pass: {:?}", frag_res);
+
+        // 3. TCP-only SOCKS5 server returning REP=0x07 on CMD=0x03 -> probe returns false & relay blackholes UDP
+        let tcp_only_s5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_only_port = tcp_only_s5.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = tcp_only_s5.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut h = [0u8; 2];
+                    if s.read_exact(&mut h).await.is_err() { return; }
+                    let mut m = vec![0u8; h[1] as usize];
+                    if s.read_exact(&mut m).await.is_err() { return; }
+                    let _ = s.write_all(&[5, 0]).await;
+                    let mut req = [0u8; 10];
+                    if s.read_exact(&mut req).await.is_err() { return; }
+                    // Reject UDP ASSOCIATE with REP=0x07
+                    let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                });
+            }
+        });
+        assert!(
+            !probe_socks5_udp_support("127.0.0.1", tcp_only_port, "", "", 2).await,
+            "TCP-only SOCKS5 returning REP=0x07 must probe as UDP unsupported"
+        );
+        let mut relay = start_native_socks5_relay("127.0.0.1".into(), tcp_only_port, "".into(), "".into())
+            .await
+            .unwrap();
+        let mut ctrl = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        ctrl.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).await.unwrap();
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep = [0u8; 10];
+        ctrl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0, "TCP-only SOCKS5 relay should blackhole UDP ASSOCIATE (REP=0x00) instead of triggering direct fallback");
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_https_403_fails_fast_and_ipwhois_error_rejected() {
+        // 1. ipwho.is rate-limit/error JSON (`success: false` with an `ip` field) MUST be rejected!
+        let err_json = serde_json::json!({
+            "ip": "1.2.3.4",
+            "success": false,
+            "message": "You've hit the monthly limit"
+        });
+        assert!(
+            parse_geo_json(&err_json, 12.0).is_err(),
+            "ipwho.is success=false must fail GeoIP instead of fabricating US/NYC defaults"
+        );
+
+        // 2. Squid returning 403 on CONNECT :443 must fail IMMEDIATELY (not hang 15s waiting for HTTP head!)
+        let sq403 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sq403_port = sq403.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = sq403.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        let mut relay = start_native_http_relay("127.0.0.1".into(), sq403_port, "".into(), "".into())
+            .await
+            .unwrap();
+
+        // 2a. Port 443 -> immediate SOCKS5 error reply (REP=0x02) in < 1s
+        let t0 = Instant::now();
+        let mut c443 = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        c443.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        c443.read_exact(&mut g).await.unwrap();
+        let dom = b"blocked.example";
+        let mut req443 = vec![5u8, 1, 0, 3, dom.len() as u8];
+        req443.extend_from_slice(dom);
+        req443.extend_from_slice(&443u16.to_be_bytes());
+        c443.write_all(&req443).await.unwrap();
+        let mut rep443 = [0u8; 10];
+        c443.read_exact(&mut rep443).await.unwrap();
+        assert_ne!(rep443[1], 0, "403 on port 443 must NOT reply SOCKS5 success");
+        assert!(t0.elapsed() < Duration::from_secs(2), "port 443 403 took too long: {:?}", t0.elapsed());
+
+        // 2b. Non-443 port (8443) with TLS ClientHello bytes -> aborts immediately without 15s hang!
+        let t1 = Instant::now();
+        let mut c8443 = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        c8443.write_all(&[5, 1, 0]).await.unwrap();
+        c8443.read_exact(&mut g).await.unwrap();
+        let mut req8443 = vec![5u8, 1, 0, 3, dom.len() as u8];
+        req8443.extend_from_slice(dom);
+        req8443.extend_from_slice(&8443u16.to_be_bytes());
+        c8443.write_all(&req8443).await.unwrap();
+        let mut rep8443 = [0u8; 10];
+        c8443.read_exact(&mut rep8443).await.unwrap();
+        // Send TLS ClientHello record header (no \r\n\r\n)
+        c8443.write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00]).await.unwrap();
+        let mut drain = [0u8; 16];
+        let n = timeout(Duration::from_secs(2), c8443.read(&mut drain)).await.unwrap().unwrap_or(0);
+        assert_eq!(n, 0, "non-HTTP TLS payload on 403 port must close immediately");
+        assert!(t1.elapsed() < Duration::from_secs(2), "TLS ClientHello on 403 port hung: {:?}", t1.elapsed());
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_real_ssh_auth_direct_tcpip_and_session_drop_reconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TestSshHandler {
+            echo_port: u16,
+            active_session_drop: Arc<tokio::sync::Mutex<Option<oneshot::Sender<()>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl russh::server::Handler for TestSshHandler {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                if user == "alice" && password == "s3cr3t" {
+                    Ok(russh::server::Auth::Accept)
+                } else {
+                    Ok(russh::server::Auth::Reject {
+                        proceed_with_methods: None,
+                    })
+                }
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: russh::Channel<russh::server::Msg>,
+                _host_to_connect: &str,
+                _port_to_connect: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                _session: &mut russh::server::Session,
+            ) -> std::result::Result<bool, Self::Error> {
+                let echo_port = self.echo_port;
+                let mut stream = channel.into_stream();
+                tokio::spawn(async move {
+                    if let Ok(mut target) = TcpStream::connect(("127.0.0.1", echo_port)).await {
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+                    }
+                });
+                let _ = &self.active_session_drop;
+                Ok(true)
+            }
+        }
+
+        // Local TCP echo target behind SSH tunnel
+        let echo_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_srv.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let key = russh::keys::ssh_key::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
+        );
+        let ssh_cfg = Arc::new(russh::server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::from_millis(10)),
+            ..Default::default()
+        });
+
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let drop_slot: Arc<tokio::sync::Mutex<Option<oneshot::Sender<()>>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let cc_clone = conn_count.clone();
+        let ds_clone = drop_slot.clone();
+        let cfg_clone = ssh_cfg.clone();
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = ssh_listener.accept().await else { break };
+                cc_clone.fetch_add(1, Ordering::SeqCst);
+                let cfg = cfg_clone.clone();
+                let ds = ds_clone.clone();
+                let (kill_tx, kill_rx) = oneshot::channel::<()>();
+                *ds.lock().await = Some(kill_tx);
+                tokio::spawn(async move {
+                    let handler = TestSshHandler {
+                        echo_port,
+                        active_session_drop: ds,
+                    };
+                    if let Ok(rs) = russh::server::run_stream(cfg, tcp, handler).await {
+                        let h = rs.handle();
+                        tokio::select! {
+                            _ = rs => {}
+                            _ = kill_rx => {
+                                let _ = h
+                                    .disconnect(
+                                        russh::Disconnect::ByApplication,
+                                        "server killed".into(),
+                                        "en".into(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Real SSH auth check: valid creds -> ok=true, wrong creds -> ok=false!
+        let ok_res = test_proxy_connection_full("ssh", "127.0.0.1", ssh_port, "alice", "s3cr3t", 4, false).await;
+        assert!(ok_res.ok, "valid SSH credentials must pass real auth: {:?}", ok_res);
+        let bad_res = test_proxy_connection_full("ssh", "127.0.0.1", ssh_port, "alice", "wrongpass", 4, false).await;
+        assert!(!bad_res.ok, "wrong SSH password must fail real auth: {:?}", bad_res);
+
+        // 2. Real SSH dynamic SOCKS5 relay forwards direct-tcpip traffic
+        let mut relay = start_native_ssh_socks5_relay(
+            "127.0.0.1".into(),
+            ssh_port,
+            "alice".into(),
+            "s3cr3t".into(),
+        )
+        .await
+        .unwrap();
+
+        async fn socks5_echo(port: u16, msg: &[u8]) -> Result<Vec<u8>> {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await?;
+            c.write_all(&[5, 1, 0]).await?;
+            let mut g = [0u8; 2];
+            c.read_exact(&mut g).await?;
+            let mut req = vec![5u8, 1, 0, 1, 127, 0, 0, 1];
+            req.extend_from_slice(&80u16.to_be_bytes());
+            c.write_all(&req).await?;
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await?;
+            if rep[1] != 0 {
+                bail!("socks5 connect rep={}", rep[1]);
+            }
+            c.write_all(msg).await?;
+            let mut out = vec![0u8; msg.len()];
+            c.read_exact(&mut out).await?;
+            Ok(out)
+        }
+
+        let r1 = socks5_echo(relay.local_port(), b"SSH_ROUND_1").await.unwrap();
+        assert_eq!(&r1, b"SSH_ROUND_1");
+
+        // 3. Abruptly kill the live SSH server session -> next SOCKS5 request MUST transparently reconnect!
+        let conns_before = conn_count.load(Ordering::SeqCst);
+        if let Some(kill) = drop_slot.lock().await.take() {
+            let _ = kill.send(());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let r2 = socks5_echo(relay.local_port(), b"SSH_RECONNECT_OK").await.unwrap();
+        assert_eq!(&r2, b"SSH_RECONNECT_OK");
+        assert!(
+            conn_count.load(Ordering::SeqCst) > conns_before,
+            "expected SshSessionPool to establish a fresh SSH session after server drop"
+        );
+
+        relay.stop();
+        srv_task.abort();
+    }
+}

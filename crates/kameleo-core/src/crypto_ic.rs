@@ -1,0 +1,322 @@
+//! Cryptographic primitives, c.db visitor catalog, and Intelligent Canvas synthesizer.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rusqlite::{params_from_iter, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::{CDB_AES_IV_B64, CDB_AES_KEY_B64, OPTS_XOR_KEY};
+
+type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitorEntry {
+    pub os_family: String,
+    pub browser_product: String,
+    pub gpu_vendor: String,
+    pub gpu_renderer: String,
+}
+
+/// Symmetric 32-byte repeating XOR cipher used by Chroma for `--kpp/opts` and `--kpp/ic`.
+pub fn xor_crypt(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ OPTS_XOR_KEY[i & 31])
+        .collect()
+}
+
+/// Decrypt an AES-256-CBC PKCS#7 blob from `c.db` `Canvases.Key`.
+pub fn aes256_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = ciphertext.to_vec();
+    let dec = Aes256CbcDec::new_from_slices(key, iv)
+        .map_err(|e| anyhow!("invalid AES key/iv: {e}"))?;
+    let plain = dec
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|e| anyhow!("AES-256-CBC decrypt failed: {e}"))?;
+    Ok(plain.to_vec())
+}
+
+fn cdb_key_iv() -> Result<(Vec<u8>, Vec<u8>)> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    Ok((engine.decode(CDB_AES_KEY_B64)?, engine.decode(CDB_AES_IV_B64)?))
+}
+
+static CANVAS_CACHE: OnceLock<Mutex<HashMap<String, HashMap<i64, String>>>> = OnceLock::new();
+static VISITOR_CACHE: OnceLock<Mutex<HashMap<String, Vec<VisitorEntry>>>> = OnceLock::new();
+
+fn to_sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let escaped = raw
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    if escaped.starts_with('/') {
+        format!("file:{escaped}?immutable=1")
+    } else {
+        format!("file:///{escaped}?immutable=1")
+    }
+}
+
+fn open_ro(path: &Path) -> Result<Connection> {
+    let uri = to_sqlite_immutable_uri(path);
+    if let Ok(con) = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        return Ok(con);
+    }
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?)
+}
+
+pub fn load_decrypted_canvases(c_db_path: &Path) -> Result<HashMap<i64, String>> {
+    let key_str = c_db_path.to_string_lossy().to_string();
+    let cache = CANVAS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key_str) {
+        return Ok(hit.clone());
+    }
+
+    let (aes_key, aes_iv) = cdb_key_iv()?;
+    let con = open_ro(c_db_path)?;
+    let mut stmt = con.prepare("SELECT Id, Key FROM Canvases")?;
+    let mut out = HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let cid: i64 = row.get(0)?;
+        let enc: Vec<u8> = row.get(1)?;
+        if let Ok(plain) = aes256_cbc_decrypt(&aes_key, &aes_iv, &enc) {
+            out.insert(cid, String::from_utf8_lossy(&plain).into_owned());
+        }
+    }
+
+    cache.lock().unwrap().insert(key_str, out.clone());
+    Ok(out)
+}
+
+pub fn load_visitor_catalog(c_db_path: &Path) -> Vec<VisitorEntry> {
+    if !c_db_path.exists() {
+        return Vec::new();
+    }
+    let key_str = c_db_path.to_string_lossy().to_string();
+    let cache = VISITOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key_str) {
+        return hit.clone();
+    }
+
+    let Ok(con) = open_ro(c_db_path) else {
+        return Vec::new();
+    };
+    let sql = "SELECT DISTINCT OsFamily, BrowserProduct, GpuVendor, GpuRenderer \
+               FROM Visitors WHERE GpuVendor IS NOT NULL AND GpuRenderer IS NOT NULL \
+               ORDER BY OsFamily, BrowserProduct, GpuVendor, GpuRenderer";
+    let Ok(mut stmt) = con.prepare(sql) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut rows) = stmt.query([]) {
+        while let Ok(Some(row)) = rows.next() {
+            out.push(VisitorEntry {
+                os_family: row.get::<_, Option<String>>(0).ok().flatten().unwrap_or_else(|| "windows".into()),
+                browser_product: row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_else(|| "chrome".into()),
+                gpu_vendor: row.get::<_, Option<String>>(2).ok().flatten().unwrap_or_default(),
+                gpu_renderer: row.get::<_, Option<String>>(3).ok().flatten().unwrap_or_default(),
+            });
+        }
+    }
+
+    cache.lock().unwrap().insert(key_str, out.clone());
+    out
+}
+
+/// Pre-warm both `Visitors` and decrypted `Canvases` caches so first launch / search is instant.
+pub fn warm_cdb_caches(c_db_path: &Path) -> (usize, usize) {
+    if !c_db_path.exists() {
+        return (0, 0);
+    }
+    let visitors = load_visitor_catalog(c_db_path).len();
+    let canvases = load_decrypted_canvases(c_db_path).map(|m| m.len()).unwrap_or(0);
+    (visitors, canvases)
+}
+
+/// Deterministically synthesize `{decrypted_canvas_key: "data:image/png;base64,..."}` via 5-tier fallback.
+pub fn build_intelligent_canvas_dict(
+    c_db_path: Option<&Path>,
+    profile_id: &str,
+    os_family: &str,
+    browser_product: &str,
+    gpu_vendor: &str,
+    gpu_renderer: &str,
+) -> HashMap<String, String> {
+    let Some(path) = c_db_path.filter(|p| p.exists()) else {
+        return HashMap::new();
+    };
+    let Ok(canvas_keys) = load_decrypted_canvases(path) else {
+        return HashMap::new();
+    };
+    let Ok(con) = open_ro(path) else {
+        return HashMap::new();
+    };
+
+    let mut tiers: Vec<(&str, Vec<String>)> = Vec::new();
+    if !os_family.is_empty()
+        && !browser_product.is_empty()
+        && !gpu_vendor.is_empty()
+        && !gpu_renderer.is_empty()
+    {
+        tiers.push((
+            "v.OsFamily = ? AND v.BrowserProduct = ? AND v.GpuVendor = ? AND v.GpuRenderer = ?",
+            vec![
+                os_family.into(),
+                browser_product.into(),
+                gpu_vendor.into(),
+                gpu_renderer.into(),
+            ],
+        ));
+    }
+    if !os_family.is_empty() && !browser_product.is_empty() && !gpu_vendor.is_empty() {
+        tiers.push((
+            "v.OsFamily = ? AND v.BrowserProduct = ? AND v.GpuVendor = ?",
+            vec![os_family.into(), browser_product.into(), gpu_vendor.into()],
+        ));
+    }
+    if !os_family.is_empty() && !browser_product.is_empty() {
+        tiers.push((
+            "v.OsFamily = ? AND v.BrowserProduct = ?",
+            vec![os_family.into(), browser_product.into()],
+        ));
+    }
+    if !os_family.is_empty() {
+        tiers.push(("v.OsFamily = ?", vec![os_family.into()]));
+    }
+    if !browser_product.is_empty() {
+        tiers.push(("v.BrowserProduct = ?", vec![browser_product.into()]));
+    }
+    tiers.push(("1=1", vec![]));
+
+    let seed_hash = Sha256::digest(profile_id.as_bytes());
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&seed_hash);
+    let mut rng = StdRng::from_seed(seed);
+
+    let mut selected: BTreeMap<i64, i64> = BTreeMap::new();
+    for (where_sql, params) in tiers {
+        let sql = format!(
+            "SELECT vc.CanvasId, vc.ToDataUrlId \
+             FROM VisitorCanvases vc \
+             INNER JOIN Visitors v ON vc.VisitorId = v.Id \
+             WHERE {where_sql} \
+             GROUP BY vc.CanvasId, vc.ToDataUrlId"
+        );
+        if let Ok(mut stmt) = con.prepare(&sql) {
+            // Use BTreeMap + sorted candidate IDs so seeded Intelligent Canvas is 100% deterministic
+            // across process restarts (never affected by HashMap random SipHash iteration order!).
+            let mut by_cid: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            if let Ok(mut rows) = stmt.query(params_from_iter(params.iter())) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let (Ok(cid), Ok(tdid)) = (row.get::<_, i64>(0), row.get::<_, i64>(1)) {
+                        if !selected.contains_key(&cid) {
+                            by_cid.entry(cid).or_default().push(tdid);
+                        }
+                    }
+                }
+            }
+            for (cid, mut tdids) in by_cid {
+                if !tdids.is_empty() {
+                    tdids.sort_unstable();
+                    tdids.dedup();
+                    let pick = tdids[rng.gen_range(0..tdids.len())];
+                    selected.insert(cid, pick);
+                }
+            }
+        }
+        if selected.len() >= canvas_keys.len() {
+            break;
+        }
+    }
+
+    let mut url_ids: Vec<i64> = selected.values().copied().collect();
+    url_ids.sort_unstable();
+    url_ids.dedup();
+
+    let mut data_urls: HashMap<i64, String> = HashMap::new();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for chunk in url_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT Id, Value FROM ToDataUrls WHERE Id IN ({ph})");
+        if let Ok(mut stmt) = con.prepare(&sql) {
+            if let Ok(mut rows) = stmt.query(params_from_iter(chunk.iter())) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let (Ok(tdid), Ok(val)) = (row.get::<_, i64>(0), row.get::<_, Vec<u8>>(1)) {
+                        data_urls.insert(
+                            tdid,
+                            format!("data:image/png;base64,{}", b64.encode(&val)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result = HashMap::with_capacity(selected.len());
+    for (cid, tdid) in selected {
+        if let (Some(k), Some(v)) = (canvas_keys.get(&cid), data_urls.get(&tdid)) {
+            result.insert(k.clone(), v.clone());
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xor_roundtrip() {
+        let msg = br#"{"osFamily":"macos","intelligentCanvas":true}"#;
+        let enc = xor_crypt(msg);
+        assert_ne!(enc, msg);
+        assert_eq!(xor_crypt(&enc), msg);
+    }
+
+    #[test]
+    fn test_real_cdb_if_present() {
+        let path = Path::new(r"D:\Program Files\Kameleo\c.db");
+        if path.exists() {
+            let visitors = load_visitor_catalog(path);
+            assert!(visitors.len() > 100, "expected visitors from c.db");
+            let canvases = load_decrypted_canvases(path).unwrap();
+            assert!(canvases.len() > 500, "expected decrypted canvas keys");
+            let ic1 = build_intelligent_canvas_dict(
+                Some(path),
+                "00000000-0000-0000-0000-000000000001",
+                "windows",
+                "chrome",
+                "",
+                "",
+            );
+            let ic2 = build_intelligent_canvas_dict(
+                Some(path),
+                "00000000-0000-0000-0000-000000000001",
+                "windows",
+                "chrome",
+                "",
+                "",
+            );
+            assert!(ic1.len() > 500, "expected synthesized IC dictionary");
+            assert_eq!(ic1, ic2, "Intelligent Canvas must be 100% deterministic across calls");
+        }
+    }
+}

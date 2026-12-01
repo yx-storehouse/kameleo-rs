@@ -1,0 +1,90 @@
+﻿<#
+.SYNOPSIS
+    一键编译 Kameleo Local Rust Edition，并可选同步/重新打包便携版与单文件版。
+
+.EXAMPLE
+    # 1. 仅编译 Release（产出 target\release\Kameleo.exe 与 kameleo-engine.exe）
+    .\build_portable.ps1
+
+.EXAMPLE
+    # 2. 编译并自动替换已有便携目录内的 exe，同时重新生成 dist\Kameleo-Portable-Win64.zip 与 Kameleo-AllInOne.exe
+    .\build_portable.ps1 -RuntimeDir "D:\Kameleo-Portable-Win64" -PackZip -PackAllInOne
+#>
+param(
+    [string]$RuntimeDir = "",
+    [switch]$PackZip,
+    [switch]$PackAllInOne
+)
+
+$ErrorActionPreference = "Stop"
+if (Test-Path "$env:USERPROFILE\.cargo\bin") {
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+}
+Set-Location $PSScriptRoot
+
+Write-Host "=== [1/3] 编译纯 Rust Release 工作区（静态 CRT，零 VCRUNTIME140.dll 依赖）===" -ForegroundColor Cyan
+cargo build --release --workspace
+
+New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+Copy-Item "target\release\Kameleo.exe" "dist\Kameleo.exe" -Force
+Copy-Item "target\release\kameleo-engine.exe" "dist\kameleo-engine.exe" -Force
+Write-Host "[OK] 已生成 dist\Kameleo.exe 与 dist\kameleo-engine.exe" -ForegroundColor Green
+
+if (-not $RuntimeDir) {
+    Write-Host "`n提示：如需更新已有便携包或重打 ZIP/单文件版，请传入 -RuntimeDir 指向含 c.db 和 kernels 的便携目录。" -ForegroundColor Yellow
+    Write-Host "示例：.\build_portable.ps1 -RuntimeDir `"C:\path\to\Kameleo-Portable-Win64`" -PackZip -PackAllInOne" -ForegroundColor Yellow
+    exit 0
+}
+
+$cdbPath = Join-Path $RuntimeDir "c.db"
+$kernelsRoot = Join-Path $RuntimeDir "kernels"
+if (-not (Test-Path $cdbPath)) { throw "未在 $RuntimeDir 找到 c.db" }
+if (-not (Test-Path $kernelsRoot)) { throw "未在 $RuntimeDir 找到 kernels 目录" }
+$kernelDir = Get-ChildItem $kernelsRoot -Directory | Where-Object { $_.Name -like "chroma-*" } | Sort-Object Name -Descending | Select-Object -First 1
+if (-not $kernelDir) { throw "未在 $kernelsRoot 找到 chroma-* 内核目录" }
+
+Write-Host "`n=== [2/3] 组装干净便携目录 dist\Kameleo-Portable-Win64 ===" -ForegroundColor Cyan
+$stage = "dist\Kameleo-Portable-Win64"
+$runtimeResolved = (Resolve-Path $RuntimeDir).Path.TrimEnd('\', '/')
+$stageFull = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $stage)).TrimEnd('\', '/')
+$inPlace = $runtimeResolved.Equals($stageFull, [System.StringComparison]::OrdinalIgnoreCase)
+if (-not $inPlace -and $runtimeResolved.StartsWith("$stageFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "-RuntimeDir ($runtimeResolved) 位于暂存目录 $stageFull 内部，已阻止清空以保护运行资源！"
+}
+
+if ($inPlace) {
+    Write-Host "[INFO] -RuntimeDir 与输出目录相同，原地刷新二进制（保留 c.db / kernels / data）" -ForegroundColor Yellow
+    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels" | Out-Null
+    Copy-Item "target\release\Kameleo.exe" "$stage\Kameleo.exe" -Force
+    Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
+    Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
+} else {
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels" | Out-Null
+
+    Copy-Item "target\release\Kameleo.exe" "$stage\Kameleo.exe" -Force
+    Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
+    Copy-Item $cdbPath "$stage\c.db" -Force
+    Copy-Item $kernelDir.FullName "$stage\kernels\$($kernelDir.Name)" -Recurse -Force
+    Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
+
+    $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
+    if (Test-Path $readmeSrc) {
+        Copy-Item $readmeSrc "$stage\使用说明.txt" -Force
+    }
+}
+
+if ($PackAllInOne) {
+    Write-Host "`n=== [3a] 打包单文件内嵌版 dist\Kameleo-AllInOne.exe ===" -ForegroundColor Cyan
+    & "target\release\kameleo-engine.exe" --pack-bundle "target\release\Kameleo.exe" "dist\Kameleo-AllInOne.exe" $cdbPath $kernelDir.FullName 6
+}
+
+if ($PackZip) {
+    Write-Host "`n=== [3b] 打包标准 Windows 兼容便携压缩包 dist\Kameleo-Portable-Win64.zip ===" -ForegroundColor Cyan
+    $zipOut = Join-Path (Resolve-Path "dist").Path "Kameleo-Portable-Win64.zip"
+    if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+    Compress-Archive -Path $stage -DestinationPath $zipOut -CompressionLevel Optimal
+    Write-Host "[OK] 已生成 $zipOut" -ForegroundColor Green
+}
+
+Write-Host "`n全部完成！" -ForegroundColor Green
