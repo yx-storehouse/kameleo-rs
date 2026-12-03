@@ -689,6 +689,9 @@ def run_redteam():
         bad_angle = []
         bad_browser_prod = []
         bad_ver = []
+        kernels_resp = req_json(base, "GET", "/api/kernels")["kernels"]
+        active_chroma = next((k for k in kernels_resp if k.get("engine", "chroma") != "junglefox"), kernels_resp[0])
+        exp_full = str(active_chroma["fullVersion"])
         valid_mems = {0.25, 0.5, 1, 1.0, 2, 2.0, 4, 4.0, 8, 8.0}
         for osf in ("windows", "macos", "linux", "android"):
             for _ in range(25):
@@ -701,7 +704,7 @@ def run_redteam():
                     rend = fp["webglMeta"]["renderer"]
                     if not rend.startswith("ANGLE ("):
                         bad_angle.append((osf, rend))
-                if fp["userAgent"]["metadata"]["fullVersion"] != "156.0.8078.36":
+                if fp["userAgent"]["metadata"]["fullVersion"] != exp_full:
                     bad_ver.append(fp["userAgent"]["metadata"]["fullVersion"])
 
         search_all = req_json(base, "GET", "/api/fingerprints/search?limit=50")["fingerprints"]
@@ -719,7 +722,7 @@ def run_redteam():
               len(bad_angle) == 0, f"bad={bad_angle[:3]}")
         check("FP-Fuzz", "c.db search API never emits non-Chromium browser.product (firefox/safari)",
               len(bad_browser_prod) == 0, f"bad={bad_browser_prod[:5]} (total {len(bad_browser_prod)})")
-        check("FP-Fuzz", "All 100 profiles exact version 156.0.8078.36",
+        check("FP-Fuzz", f"All 100 profiles exact version {exp_full}",
               len(bad_ver) == 0, f"bad={bad_ver[:3]}")
 
         # 1.2 Live Linux Profile (Cross-Context SharedWorker + Iframe + MediaDevices + Battery/BT off + Font isolation + DST)

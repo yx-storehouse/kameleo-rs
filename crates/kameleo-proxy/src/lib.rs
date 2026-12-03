@@ -5,7 +5,7 @@
 //! - Strict proxy-routed GeoIP exit-IP resolver (0 local DNS / 0 direct leaks)
 //! - Multi-step protocol handshake & exit-location diagnostics (1:1 Kameleo parity)
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,26 +60,46 @@ fn format_http_host_hdr(host: &str, port: u16, is_https: bool) -> String {
     }
 }
 
-/// Strictly validate hostnames/IPs to block HTTP CONNECT CRLF injection & RFC 1928 length truncation.
-fn validate_host_str(host: &str) -> Result<()> {
-    let h = host.trim();
-    if h.is_empty() || h.len() > 255 {
-        bail!("invalid host length (must be 1..=255 bytes)");
+/// Strictly validate hostnames (RFC 1123) or IPv4/IPv6 literals to block HTTP CONNECT CRLF injection,
+/// `--host-resolver-rules` wildcard/delimiter injection, and RFC 1928 length truncation.
+pub fn is_valid_host_str(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
     }
+    let h = host;
     if h.starts_with('[') || h.ends_with(']') {
         if !(h.starts_with('[') && h.ends_with(']') && h.len() >= 4) {
-            bail!("malformed bracketed IPv6 host");
+            return false;
         }
-        let inner = &h[1..h.len() - 1];
-        if inner.parse::<Ipv6Addr>().is_err() {
-            bail!("invalid bracketed IPv6 literal");
-        }
-        return Ok(());
+        return h[1..h.len() - 1].parse::<Ipv6Addr>().is_ok();
     }
-    if h.chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ',' | ';' | '/' | '\\' | '@' | '[' | ']'))
-    {
-        bail!("invalid characters in host (CRLF/delimiter injection blocked)");
+    if h.parse::<Ipv4Addr>().is_ok() || h.parse::<Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if h.starts_with('.') || h.ends_with('.') || h.contains("..") {
+        return false;
+    }
+    for label in h.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_host_str(host: &str) -> Result<()> {
+    if !is_valid_host_str(host) {
+        bail!("invalid host (must be valid RFC 1123 hostname or IPv4/IPv6 literal)");
     }
     Ok(())
 }
@@ -507,8 +527,25 @@ pub async fn start_webrtc_udp_blackhole_relay() -> Result<ProxyTunnelHandle> {
     })
 }
 
+/// Validate RFC 1928 §7 SOCKS5 UDP request datagram framing (`RSV=0,0`, `FRAG=0`, valid `ATYP` & length).
+fn is_valid_socks5_udp_datagram(pkt: &[u8]) -> bool {
+    if pkt.len() < 10 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 {
+        return false;
+    }
+    match pkt[3] {
+        1 => pkt.len() >= 10, // 4 hdr + 4 IPv4 + 2 port
+        3 => {
+            let dom_len = pkt[4] as usize;
+            dom_len > 0 && pkt.len() >= 7 + dom_len
+        }
+        4 => pkt.len() >= 22, // 4 hdr + 16 IPv6 + 2 port
+        _ => false,
+    }
+}
+
 /// Probe whether an upstream SOCKS5 proxy actually supports RFC 1928 `CMD=0x03 UDP ASSOCIATE`.
-/// Returns `true` ONLY if upstream replies `REP=0x00` with a non-zero UDP relay port.
+/// Returns `true` ONLY if upstream replies `REP=0x00` with a non-zero UDP relay port and literal IP
+/// (refusing `ATYP=0x03` domain replies that would trigger local DNS resolution).
 pub async fn probe_socks5_udp_support(
     upstream_host: &str,
     upstream_port: u16,
@@ -522,8 +559,10 @@ pub async fn probe_socks5_udp_support(
         let mut upstream = TcpStream::connect((clean, upstream_port)).await?;
         socks5_upstream_handshake(&mut upstream, username, password).await?;
         upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        let (rep_code, _, bnd_port, _) = read_socks5_reply(&mut upstream).await?;
-        Ok::<bool, anyhow::Error>(rep_code == 0 && bnd_port != 0)
+        let (rep_code, bnd_host, bnd_port, rep_raw) = read_socks5_reply(&mut upstream).await?;
+        let is_literal_ip = rep_raw.get(3).copied() != Some(3)
+            && strip_host_brackets(&bnd_host).parse::<IpAddr>().is_ok();
+        Ok::<bool, anyhow::Error>(rep_code == 0 && bnd_port != 0 && is_literal_ip)
     };
     matches!(timeout(dur, fut).await, Ok(Ok(true)))
 }
@@ -587,6 +626,11 @@ async fn handle_socks5_upstream(
         .await
         .context("local socks5 handshake timeout")??;
 
+    if req.cmd == 3 && req.raw_request.get(3).copied() == Some(3) {
+        let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        bail!("rejected ATYP=0x03 domain on SOCKS5 UDP ASSOCIATE request");
+    }
+
     if req.cmd == 3 && !allow_udp {
         return serve_blackhole_udp_associate(client).await;
     }
@@ -614,7 +658,7 @@ async fn handle_socks5_upstream(
     if req.cmd == 3 {
         // RFC 1928 UDP ASSOCIATE relay (supports WebRTC-over-SOCKS5 UDP cleanly)
         upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        let (rep_code, bnd_host, bnd_port, _) =
+        let (rep_code, bnd_host, bnd_port, rep_raw) =
             timeout(Duration::from_secs(15), read_socks5_reply(&mut upstream))
                 .await
                 .context("upstream socks5 UDP ASSOCIATE reply timeout")??;
@@ -625,15 +669,23 @@ async fn handle_socks5_upstream(
             return serve_blackhole_udp_associate(client).await;
         }
 
-        // Resolve upstream UDP relay address (if upstream replied 0.0.0.0, use upstream TCP peer IP)
-        let upstream_udp_target: SocketAddr = if bnd_host == "0.0.0.0" || bnd_host == "::" {
+        // Refuse ATYP=0x03 domain replies on UDP ASSOCIATE so we NEVER perform local host DNS resolution!
+        if rep_raw.get(3).copied() == Some(3) {
+            let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            bail!("refusing local DNS resolution for ATYP=0x03 in upstream UDP ASSOCIATE reply");
+        }
+        let parsed_bnd_ip: IpAddr = match strip_host_brackets(&bnd_host).parse::<IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => {
+                let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                bail!("upstream UDP ASSOCIATE returned non-IP relay address: {bnd_host}");
+            }
+        };
+        let upstream_udp_target: SocketAddr = if parsed_bnd_ip.is_unspecified() {
             let peer_ip = upstream.peer_addr()?.ip();
             SocketAddr::new(peer_ip, bnd_port)
         } else {
-            tokio::net::lookup_host((strip_host_brackets(&bnd_host), bnd_port))
-                .await?
-                .next()
-                .ok_or_else(|| anyhow!("cannot resolve upstream UDP relay {bnd_host}:{bnd_port}"))?
+            SocketAddr::new(parsed_bnd_ip, bnd_port)
         };
 
         let local_udp = UdpSocket::bind("127.0.0.1:0").await?;
@@ -654,14 +706,36 @@ async fn handle_socks5_upstream(
         let mut u_buf = vec![0u8; 65535];
         let mut tcp_c_buf = [0u8; 64];
         let mut tcp_u_buf = [0u8; 64];
-        let mut last_client_udp: Option<SocketAddr> = None;
+        // Pre-pin if the client explicitly supplied a concrete loopback UDP port in CMD=0x03,
+        // otherwise permanently pin on the FIRST valid SOCKS5-framed UDP datagram (preventing
+        // loopback UDP reply hijacking / multi-socket corruption).
+        let mut pinned_client_udp: Option<SocketAddr> = if req.port != 0 {
+            req.host
+                .parse::<IpAddr>()
+                .ok()
+                .filter(|ip| ip.is_loopback())
+                .map(|ip| SocketAddr::new(ip, req.port))
+        } else {
+            None
+        };
 
         loop {
             tokio::select! {
                 res = local_udp.recv_from(&mut c_buf) => {
                     match res {
                         Ok((n, src)) if n > 0 => {
-                            last_client_udp = Some(src);
+                            if !is_valid_socks5_udp_datagram(&c_buf[..n]) {
+                                continue;
+                            }
+                            match pinned_client_udp {
+                                None => {
+                                    pinned_client_udp = Some(src);
+                                }
+                                Some(pinned) if pinned != src => {
+                                    continue;
+                                }
+                                Some(_) => {}
+                            }
                             let _ = upstream_udp.send(&c_buf[..n]).await;
                         }
                         Ok(_) => continue,
@@ -672,7 +746,7 @@ async fn handle_socks5_upstream(
                 res = upstream_udp.recv(&mut u_buf) => {
                     match res {
                         Ok(n) if n > 0 => {
-                            if let Some(dst) = last_client_udp {
+                            if let Some(dst) = pinned_client_udp {
                                 let _ = local_udp.send_to(&u_buf[..n], dst).await;
                             }
                         }
@@ -853,6 +927,216 @@ fn rewrite_plain_http_for_proxy(
     Some(out.into_bytes())
 }
 
+/// Rewrite an HTTP/1.x response head to force `Connection: close` so the client never reuses
+/// a single-shot 403-fallback socket for subsequent unrewritten origin-form HTTP requests.
+fn rewrite_response_head_force_close(raw_head: &[u8]) -> (Option<u16>, Vec<u8>) {
+    let head_str = String::from_utf8_lossy(raw_head);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("HTTP/1.1 502 Bad Gateway");
+    let status_code = parse_http_status_code(status_line);
+    let mut out = format!("{status_line}\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("connection:") || lower.starts_with("proxy-connection:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    (status_code, out.into_bytes())
+}
+
+/// Forward a single chunked HTTP body stream from `src` to `dst`, stopping right after the
+/// terminating `0\r\n...trailer...\r\n` chunk without reading/forwarding any subsequent keep-alive request.
+async fn forward_chunked_stream<R, W>(src: &mut R, dst: &mut W, initial: &[u8]) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = initial.to_vec();
+    let mut tmp = [0u8; 8192];
+    loop {
+        // Parse chunk size line (`<hex>[;ext]\r\n`)
+        let rn = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 8192 {
+                bail!("oversized chunk header line");
+            }
+            let n = src.read(&mut tmp).await?;
+            if n == 0 {
+                if !buf.is_empty() {
+                    dst.write_all(&buf).await?;
+                }
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let len_str = std::str::from_utf8(&buf[..rn]).context("invalid UTF-8 in chunk size")?;
+        let hex_tok = len_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_tok, 16).context("invalid hex chunk size")?;
+        dst.write_all(&buf[..rn + 2]).await?;
+        buf.drain(..rn + 2);
+
+        if size == 0 {
+            // Read optional trailer headers terminated by `\r\n` (empty line if no trailers)
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    dst.write_all(b"\r\n").await?;
+                    return Ok(());
+                }
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    dst.write_all(&buf[..end + 4]).await?;
+                    return Ok(());
+                }
+                if buf.len() > 32 * 1024 {
+                    bail!("oversized chunk trailers");
+                }
+                let n = src.read(&mut tmp).await?;
+                if n == 0 {
+                    if !buf.is_empty() {
+                        dst.write_all(&buf).await?;
+                    }
+                    return Ok(());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        let mut remaining = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("chunk size overflow"))?;
+        if !buf.is_empty() {
+            let take = buf.len().min(remaining);
+            dst.write_all(&buf[..take]).await?;
+            buf.drain(..take);
+            remaining -= take;
+        }
+        while remaining > 0 {
+            let want = tmp.len().min(remaining);
+            let n = src.read(&mut tmp[..want]).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            dst.write_all(&tmp[..n]).await?;
+            remaining -= n;
+        }
+    }
+}
+
+/// Forward exactly `len` bytes from `initial` then `src` into `dst`.
+async fn forward_exact_bytes<R, W>(src: &mut R, dst: &mut W, initial: &[u8], mut len: usize) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if !initial.is_empty() && len > 0 {
+        let take = initial.len().min(len);
+        dst.write_all(&initial[..take]).await?;
+        len -= take;
+    }
+    let mut tmp = [0u8; 8192];
+    while len > 0 {
+        let want = tmp.len().min(len);
+        let n = src.read(&mut tmp[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&tmp[..n]).await?;
+        len -= n;
+    }
+    Ok(())
+}
+
+/// Perform a single-request/single-response HTTP exchange over a 403-rejected HTTP proxy:
+/// forwards ONLY this single request body to upstream, forces `Connection: close` on the
+/// response head back to the client, forwards the single response body cleanly, and closes
+/// the socket so keep-alive clients open a fresh connection (and never send unrewritten
+/// origin-form / unauthenticated follow-up requests over the raw socket).
+async fn forward_single_plain_http_exchange(
+    client: &mut TcpStream,
+    upstream: &mut BoxedStream,
+    orig_req_head: &[u8],
+    rewritten_req_head: &[u8],
+    leftover_req_body: &[u8],
+) -> Result<()> {
+    let orig_head_str = String::from_utf8_lossy(orig_req_head);
+    let req_method = orig_head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let req_chunked = header_has_chunked_te(&orig_head_str);
+    let req_cl = header_content_length_strict(&orig_head_str)?;
+
+    upstream.write_all(rewritten_req_head).await?;
+    if req_chunked {
+        forward_chunked_stream(client, upstream, leftover_req_body).await?;
+    } else if let Some(cl) = req_cl {
+        if cl > 0 {
+            forward_exact_bytes(client, upstream, leftover_req_body, cl).await?;
+        }
+    }
+    upstream.flush().await?;
+
+    // Read response head from upstream (preserving any body bytes read alongside headers)
+    let mut resp_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let sep = timeout(Duration::from_secs(30), async {
+        while resp_buf.len() < 65536 {
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, anyhow::Error>(None);
+            }
+            resp_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .context("upstream plain HTTP response head timeout")??;
+
+    let Some(pos) = sep else {
+        if !resp_buf.is_empty() {
+            let _ = client.write_all(&resp_buf).await;
+        }
+        let _ = client.shutdown().await;
+        return Ok(());
+    };
+
+    let raw_resp_head = &resp_buf[..pos];
+    let resp_head_str = String::from_utf8_lossy(raw_resp_head);
+    let (status_code, rewritten_resp_head) = rewrite_response_head_force_close(raw_resp_head);
+    client.write_all(&rewritten_resp_head).await?;
+
+    let leftover_resp_body = &resp_buf[pos + 4..];
+    let no_body = req_method == "HEAD"
+        || matches!(status_code, Some(100..=199 | 204 | 304));
+    if !no_body {
+        if header_has_chunked_te(&resp_head_str) {
+            let _ = forward_chunked_stream(upstream, client, leftover_resp_body).await;
+        } else if let Some(cl) = header_content_length(&resp_head_str) {
+            let _ = forward_exact_bytes(upstream, client, leftover_resp_body, cl).await;
+        } else {
+            if !leftover_resp_body.is_empty() {
+                let _ = client.write_all(leftover_resp_body).await;
+            }
+            let _ = tokio::io::copy(upstream, client).await;
+        }
+    }
+    let _ = client.flush().await;
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
 async fn handle_http_upstream(
     mut client: TcpStream,
     upstream_host: &str,
@@ -951,11 +1235,19 @@ async fn handle_http_upstream(
         )
         .await
         .context("upstream http(s) proxy reconnect timeout")??;
-        fresh_upstream.write_all(&rewritten).await?;
-        if req_buf.len() > pos + 4 {
-            fresh_upstream.write_all(&req_buf[pos + 4..]).await?;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut fresh_upstream).await;
+        let leftover = if req_buf.len() > pos + 4 {
+            &req_buf[pos + 4..]
+        } else {
+            &[]
+        };
+        forward_single_plain_http_exchange(
+            &mut client,
+            &mut fresh_upstream,
+            &req_buf[..pos],
+            &rewritten,
+            leftover,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1277,23 +1569,198 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
     Ok((is_https, host, port, path.to_string()))
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+/// Returns true if an HTTP header block contains a `Transfer-Encoding` header with a `chunked` token
+/// (handling whitespace and comma-separated lists like `Transfer-Encoding: gzip, chunked`).
+fn header_has_chunked_te(head_raw: &str) -> bool {
+    for line in head_raw.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+                if val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extract numeric `Content-Length` strictly: rejects malformed or conflicting duplicate `Content-Length` headers.
+fn header_content_length_strict(head_raw: &str) -> Result<Option<usize>> {
+    let mut found: Option<usize> = None;
+    for line in head_raw.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                for tok in val.split(',') {
+                    let t = tok.trim();
+                    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                        bail!("malformed Content-Length header: {val}");
+                    }
+                    let n = t
+                        .parse::<usize>()
+                        .map_err(|_| anyhow!("Content-Length overflow: {val}"))?;
+                    if let Some(prev) = found {
+                        if prev != n {
+                            bail!("conflicting duplicate Content-Length headers ({prev} vs {n})");
+                        }
+                    } else {
+                        found = Some(n);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Extract numeric `Content-Length` from an HTTP header block, if present and consistent.
+fn header_content_length(head_raw: &str) -> Option<usize> {
+    header_content_length_strict(head_raw).ok().flatten()
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body using checked arithmetic so crafted
+/// hex lengths like `ffffffffffffffff` can never overflow `i + size` or panic.
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < raw.len() {
         let Some(rn) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            bail!("malformed chunked body: missing CRLF after chunk size");
         };
-        let len_str = String::from_utf8_lossy(&raw[i..i + rn]);
-        let size = usize::from_str_radix(len_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
-        i += rn + 2;
-        if size == 0 || i + size > raw.len() {
+        let len_str = std::str::from_utf8(&raw[i..i + rn])
+            .map_err(|_| anyhow!("invalid UTF-8 in chunk size"))?;
+        let hex_tok = len_str.split(';').next().unwrap_or("").trim();
+        if hex_tok.is_empty() {
+            bail!("empty chunk size");
+        }
+        let size = usize::from_str_radix(hex_tok, 16)
+            .map_err(|_| anyhow!("invalid hex chunk size: {hex_tok}"))?;
+        i = i
+            .checked_add(rn)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| anyhow!("chunked offset overflow"))?;
+        if size == 0 {
+            return Ok(out);
+        }
+        let end = i
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("chunk size overflow"))?;
+        if end > raw.len() {
+            bail!("truncated chunked body");
+        }
+        out.extend_from_slice(&raw[i..end]);
+        let next = end
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("chunked trailer offset overflow"))?;
+        if next > raw.len() || &raw[end..next] != b"\r\n" {
+            bail!("missing CRLF after chunk payload");
+        }
+        i = next;
+    }
+    bail!("truncated chunked body: missing terminating 0 chunk")
+}
+
+/// Returns true once a buffered chunked HTTP body has received the terminating `0\r\n...\r\n` chunk.
+fn chunked_body_is_complete(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rn) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(len_str) = std::str::from_utf8(&raw[i..i + rn]) else {
+            return true; // malformed -> stop waiting
+        };
+        let hex_tok = len_str.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex_tok, 16) else {
+            return true; // malformed -> stop waiting
+        };
+        let Some(after_hdr) = i.checked_add(rn).and_then(|v| v.checked_add(2)) else {
+            return true;
+        };
+        if size == 0 {
+            let rest = &raw[after_hdr..];
+            return rest.starts_with(b"\r\n")
+                || rest.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(next) = after_hdr.checked_add(size).and_then(|v| v.checked_add(2)) else {
+            return true;
+        };
+        if next > raw.len() {
+            return false;
+        }
+        i = next;
+    }
+    false
+}
+
+/// Read a complete HTTP/1.1 response (headers + body) respecting `Content-Length` and
+/// `Transfer-Encoding: chunked` framing so keep-alive proxies/servers never stall `read_to_end`!
+async fn read_http_response_complete(stream: &mut BoxedStream, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut sep_opt: Option<usize> = None;
+
+    // 1. Read until `\r\n\r\n` header terminator
+    while buf.len() < max_bytes {
+        let want = tmp.len().min(max_bytes - buf.len());
+        let n = stream.read(&mut tmp[..want]).await?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            sep_opt = Some(pos);
             break;
         }
-        out.extend_from_slice(&raw[i..i + size]);
-        i += size + 2;
+        if buf.len() >= 32 * 1024 {
+            bail!("HTTP response headers exceeded 32 KB limit");
+        }
     }
-    out
+
+    let Some(sep) = sep_opt else {
+        return Ok(buf);
+    };
+    let head_raw = String::from_utf8_lossy(&buf[..sep]).into_owned();
+    let body_start = sep + 4;
+
+    if header_has_chunked_te(&head_raw) {
+        while !chunked_body_is_complete(&buf[body_start..]) && buf.len() < max_bytes {
+            let want = tmp.len().min(max_bytes - buf.len());
+            let n = stream.read(&mut tmp[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        return Ok(buf);
+    }
+
+    if let Some(cl) = header_content_length(&head_raw) {
+        let target_len = body_start.saturating_add(cl).min(max_bytes);
+        while buf.len() < target_len {
+            let want = tmp.len().min(target_len - buf.len());
+            let n = stream.read(&mut tmp[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        buf.truncate(target_len);
+        return Ok(buf);
+    }
+
+    // Fallback when neither Content-Length nor chunked TE is present: read until EOF up to max_bytes
+    while buf.len() < max_bytes {
+        let want = tmp.len().min(max_bytes - buf.len());
+        let n = stream.read(&mut tmp[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(buf)
 }
 
 fn parse_http_json_response(raw_resp: &[u8]) -> Result<(Option<u16>, Value)> {
@@ -1306,10 +1773,9 @@ fn parse_http_json_response(raw_resp: &[u8]) -> Result<(Option<u16>, Value)> {
     if !matches!(status_code, Some(200..=299)) {
         bail!("GeoIP endpoint returned HTTP {:?}", status_code);
     }
-    let head_str = head_raw.to_ascii_lowercase();
     let mut body = raw_resp[sep + 4..].to_vec();
-    if head_str.contains("transfer-encoding: chunked") {
-        body = decode_chunked_body(&body);
+    if header_has_chunked_te(&head_raw) {
+        body = decode_chunked_body(&body)?;
     }
     let parsed: Value = serde_json::from_slice(&body).context("invalid JSON from GeoIP endpoint")?;
     Ok((status_code, parsed))
@@ -1324,7 +1790,7 @@ async fn http_get_json_via_proxy(
     target_url: &str,
     timeout_dur: Duration,
 ) -> Result<Value> {
-    const MAX_GEOIP_RESP_BYTES: u64 = 256 * 1024;
+    const MAX_GEOIP_RESP_BYTES: usize = 256 * 1024;
     let (is_https, t_host, t_port, t_path) = parse_http_url(target_url)?;
     validate_host_str(&t_host)?;
     validate_host_str(proxy_host)?;
@@ -1350,10 +1816,7 @@ async fn http_get_json_via_proxy(
         let direct_attempt = timeout(timeout_dur, async {
             let mut s = connect_upstream_http_stream(proxy_host, proxy_port, use_tls).await?;
             s.write_all(abs_req.as_bytes()).await?;
-            let mut buf = Vec::with_capacity(4096);
-            let mut limited = (&mut s).take(MAX_GEOIP_RESP_BYTES);
-            limited.read_to_end(&mut buf).await?;
-            Ok::<Vec<u8>, anyhow::Error>(buf)
+            read_http_response_complete(&mut s, MAX_GEOIP_RESP_BYTES).await
         })
         .await;
 
@@ -1417,7 +1880,7 @@ async fn http_get_json_via_proxy(
                     String::new()
                 };
                 let c_req = format!(
-                    "CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}\r\n"
+                    "CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\nProxy-Connection: close\r\n{auth_hdr}\r\n"
                 );
                 s.write_all(c_req.as_bytes()).await?;
                 let rbuf = read_http_response_head(&mut s, 4096).await?;
@@ -1456,10 +1919,7 @@ async fn http_get_json_via_proxy(
 
     let raw_resp = timeout(timeout_dur, async {
         stream.write_all(http_req.as_bytes()).await?;
-        let mut buf = Vec::with_capacity(4096);
-        let mut limited = (&mut stream).take(MAX_GEOIP_RESP_BYTES);
-        limited.read_to_end(&mut buf).await?;
-        Ok::<Vec<u8>, anyhow::Error>(buf)
+        read_http_response_complete(&mut stream, MAX_GEOIP_RESP_BYTES).await
     })
     .await
     .context("proxy GeoIP read timeout")??;
@@ -1637,7 +2097,7 @@ pub async fn test_proxy_connection_full(
 ) -> ProxyTestResult {
     let scheme_l = scheme.trim().to_ascii_lowercase();
     let mut steps = Vec::new();
-    if scheme_l == "none" || scheme_l.is_empty() || host.trim().is_empty() || port == 0 {
+    if scheme_l == "none" || scheme_l.is_empty() {
         return ProxyTestResult {
             ok: true,
             status: "success".into(),
@@ -1648,6 +2108,36 @@ pub async fn test_proxy_connection_full(
                 ok: true,
                 detail: "No proxy configured".into(),
             }],
+        };
+    }
+
+    if host.trim().is_empty() {
+        steps.push(DiagnosticStep {
+            step: "validate_config".into(),
+            ok: false,
+            detail: format!("Incomplete proxy configuration: scheme '{scheme_l}' requires a non-empty host"),
+        });
+        return ProxyTestResult {
+            ok: false,
+            status: "failed".into(),
+            scheme: Some(scheme_l),
+            geo: None,
+            steps,
+        };
+    }
+
+    if port == 0 {
+        steps.push(DiagnosticStep {
+            step: "validate_config".into(),
+            ok: false,
+            detail: format!("Incomplete proxy configuration: scheme '{scheme_l}' requires a port in 1..=65535 (got 0)"),
+        });
+        return ProxyTestResult {
+            ok: false,
+            status: "failed".into(),
+            scheme: Some(scheme_l),
+            geo: None,
+            steps,
         };
     }
 
@@ -2584,5 +3074,318 @@ mod tests {
 
         relay.stop();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_v4_udp_peer_pinning_and_atyp03_rejected_without_local_dns() {
+        // 1. Upstream SOCKS5 server returning ATYP=0x03 domain on UDP ASSOCIATE MUST be rejected!
+        let bad_s5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_s5.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = bad_s5.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut h = [0u8; 2];
+                    if s.read_exact(&mut h).await.is_err() { return; }
+                    let mut m = vec![0u8; h[1] as usize];
+                    if s.read_exact(&mut m).await.is_err() { return; }
+                    let _ = s.write_all(&[5, 0]).await;
+                    let mut req = [0u8; 10];
+                    if s.read_exact(&mut req).await.is_err() { return; }
+                    let dom = b"dns-leak-canary.invalid";
+                    let mut rep = vec![5u8, 0, 0, 3, dom.len() as u8];
+                    rep.extend_from_slice(dom);
+                    rep.extend_from_slice(&9999u16.to_be_bytes());
+                    let _ = s.write_all(&rep).await;
+                });
+            }
+        });
+        assert!(
+            !probe_socks5_udp_support("127.0.0.1", bad_port, "", "", 2).await,
+            "UDP ASSOCIATE returning ATYP=0x03 must fail probe"
+        );
+        let mut bad_relay = start_native_socks5_relay("127.0.0.1".into(), bad_port, "".into(), "".into())
+            .await
+            .unwrap();
+        let mut ctrl_bad = TcpStream::connect(("127.0.0.1", bad_relay.local_port())).await.unwrap();
+        ctrl_bad.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        ctrl_bad.read_exact(&mut g).await.unwrap();
+        ctrl_bad.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep_bad = [0u8; 10];
+        ctrl_bad.read_exact(&mut rep_bad).await.unwrap();
+        assert_eq!(rep_bad[1], 8, "ATYP=0x03 UDP reply must be rejected with REP=0x08");
+        bad_relay.stop();
+
+        // 2. UDP client peer pinning: second local socket CANNOT hijack replies from pinned client!
+        let upstream_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_udp_port = upstream_udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = upstream_udp.recv_from(&mut buf).await {
+                let _ = upstream_udp.send_to(&buf[..n], src).await;
+            }
+        });
+        let upstream_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_tcp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream_tcp.accept().await {
+                let mut h = [0u8; 2];
+                let _ = s.read_exact(&mut h).await;
+                let mut m = vec![0u8; h[1] as usize];
+                let _ = s.read_exact(&mut m).await;
+                let _ = s.write_all(&[5, 0]).await;
+                let mut req = [0u8; 10];
+                let _ = s.read_exact(&mut req).await;
+                let mut rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                rep[8..10].copy_from_slice(&upstream_udp_port.to_be_bytes());
+                let _ = s.write_all(&rep).await;
+                let mut hold = [0u8; 8];
+                let _ = s.read(&mut hold).await;
+            }
+        });
+
+        let mut relay = start_native_socks5_relay("127.0.0.1".into(), upstream_port, "".into(), "".into())
+            .await
+            .unwrap();
+        let mut ctrl = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        ctrl.write_all(&[5, 1, 0]).await.unwrap();
+        ctrl.read_exact(&mut g).await.unwrap();
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep = [0u8; 10];
+        ctrl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0);
+        let local_udp_port = u16::from_be_bytes([rep[8], rep[9]]);
+
+        // Malformed non-SOCKS5 datagram from attacker first must NOT pin attacker!
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        attacker.send_to(b"GARBAGE_HIJACK", ("127.0.0.1", local_udp_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Legitimate client sends first valid SOCKS5 UDP datagram -> permanently pinned!
+        let legit = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pkt1 = b"\x00\x00\x00\x01\x7f\x00\x00\x01\x14\xe9LEGIT_1";
+        legit.send_to(pkt1, ("127.0.0.1", local_udp_port)).await.unwrap();
+        let mut echo = [0u8; 256];
+        let (n1, _) = timeout(Duration::from_secs(2), legit.recv_from(&mut echo)).await.unwrap().unwrap();
+        assert_eq!(&echo[..n1], pkt1);
+
+        // Now attacker sends a valid SOCKS5 UDP datagram -> MUST be dropped & NOT receive reply or steal pin!
+        let attack_pkt = b"\x00\x00\x00\x01\x7f\x00\x00\x01\x14\xe9HIJACK_ATTEMPT";
+        attacker.send_to(attack_pkt, ("127.0.0.1", local_udp_port)).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(200), attacker.recv_from(&mut echo)).await.is_err(),
+            "unpinned second UDP socket must NOT receive echoed reply"
+        );
+
+        // Legit client still receives its own subsequent replies!
+        let pkt2 = b"\x00\x00\x00\x01\x7f\x00\x00\x01\x14\xe9LEGIT_2";
+        legit.send_to(pkt2, ("127.0.0.1", local_udp_port)).await.unwrap();
+        let (n2, _) = timeout(Duration::from_secs(2), legit.recv_from(&mut echo)).await.unwrap().unwrap();
+        assert_eq!(&echo[..n2], pkt2);
+
+        drop(ctrl);
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_v5_b6_chunked_overflow_te_matching_keepalive_geoip_and_403_close() {
+        // 1. Huge hex chunk size MUST return Err (never panic or overflow!)
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"fffffffffffffffe\r\nhello\r\n0\r\n\r\n").is_err());
+
+        // 2. Transfer-Encoding header matching handles whitespace & comma lists
+        assert!(header_has_chunked_te("HTTP/1.1 200 OK\r\nTransfer-Encoding:  gzip, chunked\r\n"));
+        assert!(header_has_chunked_te("HTTP/1.1 200 OK\r\ntransfer-encoding:\tCHUNKED\r\n"));
+        assert!(!header_has_chunked_te("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"));
+
+        let chunked_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  gzip, chunked\r\n\r\n15\r\n{\"query\":\"198.51.100.\r\n4\r\n77\"}\r\n0\r\n\r\n";
+        let (_, parsed) = parse_http_json_response(chunked_resp).unwrap();
+        assert_eq!(parsed["query"], "198.51.100.77");
+
+        // 3. Keep-alive mock GeoIP proxy that NEVER closes TCP socket returns immediately (< 1s)!
+        let ka_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ka_port = ka_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ka_srv.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("/chunked") {
+                        let body = r#"{"status":"success","query":"203.0.113.55","countryCode":"DE","timezone":"Europe/Berlin"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding:  chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"status":"success","query":"203.0.113.54","countryCode":"JP","timezone":"Asia/Tokyo"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    // Deliberately keep socket open for 10 seconds to prove GeoIP client does not hang!
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                });
+            }
+        });
+
+        let t0 = Instant::now();
+        let g1 = http_get_json_via_proxy("http", "127.0.0.1", ka_port, "", "", "http://example.invalid/cl", Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(g1["query"], "203.0.113.54");
+        assert!(t0.elapsed() < Duration::from_secs(2), "keep-alive Content-Length GeoIP stalled: {:?}", t0.elapsed());
+
+        let t1 = Instant::now();
+        let g2 = http_get_json_via_proxy("http", "127.0.0.1", ka_port, "", "", "http://example.invalid/chunked", Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(g2["query"], "203.0.113.55");
+        assert!(t1.elapsed() < Duration::from_secs(2), "keep-alive chunked GeoIP stalled: {:?}", t1.elapsed());
+
+        // 4. Plain-HTTP 403 fallback rewrites response Connection: keep-alive -> Connection: close and closes cleanly!
+        let ka_squid = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ka_squid_port = ka_squid.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ka_squid.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("CONNECT ") {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if req.starts_with("GET http://") {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nOK").await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+        let mut relay = start_native_http_relay("127.0.0.1".into(), ka_squid_port, "u".into(), "p".into())
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        c.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        c.read_exact(&mut g).await.unwrap();
+        let dom = b"example.invalid";
+        let mut s5req = vec![5u8, 1, 0, 3, dom.len() as u8];
+        s5req.extend_from_slice(dom);
+        s5req.extend_from_slice(&80u16.to_be_bytes());
+        c.write_all(&s5req).await.unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0);
+        c.write_all(b"GET /first HTTP/1.1\r\nHost: example.invalid\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let t2 = Instant::now();
+        timeout(Duration::from_secs(3), c.read_to_end(&mut resp)).await.unwrap().unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.to_ascii_lowercase().contains("connection: close"), "expected forced Connection: close, got: {resp_str}");
+        assert!(resp_str.ends_with("\r\n\r\nOK"));
+        assert!(t2.elapsed() < Duration::from_secs(2));
+        relay.stop();
+
+        // 5. Strict RFC 1123 host validation rejects wildcards, delimiters, and trailing CRLF/whitespace
+        assert!(!is_valid_host_str("*"));
+        assert!(!is_valid_host_str("*.example.com"));
+        assert!(!is_valid_host_str("1.2.3.4 EXCLUDE *"));
+        assert!(!is_valid_host_str("-bad.example.com"));
+        assert!(!is_valid_host_str("bad-.example.com"));
+        assert!(!is_valid_host_str("a..b.com"));
+        assert!(!is_valid_host_str("example.com\r\n"));
+        assert!(!is_valid_host_str(" example.com"));
+        assert!(is_valid_host_str("proxy-01.example.com"));
+        assert!(is_valid_host_str("127.0.0.1"));
+        assert!(is_valid_host_str("[::1]"));
+
+        // 6. Truncated chunked body without terminating `0\r\n` & conflicting Content-Length rejected
+        assert!(decode_chunked_body(b"5\r\nhello\r\n").is_err());
+        assert!(decode_chunked_body(b"").is_err());
+        assert!(header_content_length_strict("POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 10\r\n").is_err());
+        assert_eq!(header_content_length_strict("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n").unwrap(), Some(5));
+
+        // 7. Pipelined HTTP/1.1 requests over 403 fallback MUST NOT smuggle second unrewritten request to upstream
+        let smuggled_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let smuggled_flag = smuggled_seen.clone();
+        let pipe_squid = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pipe_port = pipe_squid.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = pipe_squid.accept().await else { break };
+                let flag = smuggled_flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/smuggled") {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if req.starts_with("CONNECT ") {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if req.starts_with("GET http://") || req.starts_with("POST http://") {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nDONE").await;
+                        // Wait briefly to see if any smuggled trailing bytes arrive
+                        let mut extra = [0u8; 512];
+                        if let Ok(Ok(m)) = timeout(Duration::from_millis(200), s.read(&mut extra)).await {
+                            if m > 0 && String::from_utf8_lossy(&extra[..m]).contains("/smuggled") {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut pipe_relay = start_native_http_relay("127.0.0.1".into(), pipe_port, "u".into(), "p".into())
+            .await
+            .unwrap();
+        for payload in [
+            b"GET /first HTTP/1.1\r\nHost: example.invalid\r\nConnection: keep-alive\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: example.invalid\r\n\r\n".as_slice(),
+            b"POST /chunk HTTP/1.1\r\nHost: example.invalid\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: 1\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: example.invalid\r\n\r\n".as_slice(),
+        ] {
+            let mut c = TcpStream::connect(("127.0.0.1", pipe_relay.local_port())).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            let mut g = [0u8; 2];
+            c.read_exact(&mut g).await.unwrap();
+            let dom = b"example.invalid";
+            let mut s5req = vec![5u8, 1, 0, 3, dom.len() as u8];
+            s5req.extend_from_slice(dom);
+            s5req.extend_from_slice(&80u16.to_be_bytes());
+            c.write_all(&s5req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0);
+            c.write_all(payload).await.unwrap();
+            let mut resp = Vec::new();
+            timeout(Duration::from_secs(3), c.read_to_end(&mut resp)).await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&resp).ends_with("DONE"));
+        }
+        assert!(
+            !smuggled_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "pipelined second request must NEVER be forwarded unrewritten after 403 fallback"
+        );
+        pipe_relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_p0_test_proxy_fail_closed_on_incomplete_config() {
+        let direct = test_proxy_connection_full("none", "", 0, "", "", 2, false).await;
+        assert!(direct.ok);
+
+        let port0 = test_proxy_connection_full("socks5", "127.0.0.1", 0, "", "", 2, false).await;
+        assert!(!port0.ok && port0.status == "failed", "socks5 port=0 must fail closed: {:?}", port0);
+
+        let no_host = test_proxy_connection_full("http", "", 8080, "", "", 2, false).await;
+        assert!(!no_host.ok && no_host.status == "failed", "http empty host must fail closed: {:?}", no_host);
     }
 }

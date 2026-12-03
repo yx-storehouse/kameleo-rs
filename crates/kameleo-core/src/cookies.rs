@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const EPOCH_DIFF_USEC: i64 = 11_644_473_600 * 1_000_000;
+/// Cap cookie expiry at 9999-12-31T23:59:59Z so `* 1000` (Firefox ms) and `* 1_000_000 + EPOCH_DIFF_USEC` (Chrome) can never overflow `i64`.
+const MAX_COOKIE_EXPIRY_SECS: f64 = 253_402_300_799.0;
 const PENDING_SESSION_COOKIES_FILE: &str = "pending_session_cookies.json";
 
 #[cfg(windows)]
@@ -80,6 +82,46 @@ fn find_cookie_db(user_data_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn find_firefox_cookie_db(user_data_dir: &Path) -> Option<PathBuf> {
+    let p = user_data_dir.join("cookies.sqlite");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn firefox_table_exists(con: &Connection, table: &str) -> bool {
+    con.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn firefox_user_version(con: &Connection) -> i64 {
+    con.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+}
+
+/// Inspect `profile.json` to determine whether this profile belongs to Firefox (Junglefox) or Chromium (Chroma),
+/// so switching a profile from Chrome -> Firefox never lets a stale Chromium `Cookies` DB shadow `cookies.sqlite`.
+fn profile_prefers_firefox(profile_dir: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(profile_dir.join("profile.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let prod = val
+        .pointer("/fingerprint/browser/product")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if prod.is_empty() {
+        None
+    } else {
+        Some(prod == "firefox")
+    }
 }
 
 fn get_db_version(con: &Connection) -> i64 {
@@ -188,7 +230,19 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
     let mut seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
 
-    if let Some(db_path) = find_cookie_db(&user_data_dir) {
+    let prefers_ff = profile_prefers_firefox(profile_dir);
+    let use_chrome_db = match prefers_ff {
+        Some(true) => None,
+        Some(false) | None => find_cookie_db(&user_data_dir),
+    };
+    let use_ff_db = match prefers_ff {
+        Some(true) => find_firefox_cookie_db(&user_data_dir),
+        Some(false) => None,
+        None if use_chrome_db.is_none() => find_firefox_cookie_db(&user_data_dir),
+        None => None,
+    };
+
+    if let Some(db_path) = use_chrome_db {
         let key = read_existing_os_crypt_key(&user_data_dir);
         let con = Connection::open(db_path)?;
         con.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -237,6 +291,56 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
                 "httpOnly": http_only != 0,
                 "sameSite": ss_str,
             }));
+        }
+    } else if let Some(ff_db) = use_ff_db {
+        let con = Connection::open(ff_db)?;
+        con.busy_timeout(std::time::Duration::from_secs(3))?;
+        if firefox_table_exists(&con, "moz_cookies") {
+            let expiry_is_ms = firefox_user_version(&con) >= 16;
+            let mut stmt = con.prepare(
+                "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite \
+                 FROM moz_cookies",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let host: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
+                let name: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                let val: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let path: String = row
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/".into());
+                let expiry: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+                let sec: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
+                let http_only: i64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0);
+                let ss: i64 = row.get::<_, Option<i64>>(7)?.unwrap_or(3);
+                let exp_sec: Option<f64> = if expiry > 0 {
+                    if expiry_is_ms {
+                        Some((expiry as f64) / 1000.0)
+                    } else {
+                        Some(expiry as f64)
+                    }
+                } else {
+                    None
+                };
+                let ss_str = match ss {
+                    0 => "no_restriction",
+                    1 => "lax",
+                    2 => "strict",
+                    _ => "unspecified",
+                };
+                seen.insert((host.clone(), name.clone(), path.clone()));
+                out.push(json!({
+                    "domain": host,
+                    "name": name,
+                    "value": val,
+                    "path": path,
+                    "expires": exp_sec,
+                    "secure": sec != 0,
+                    "httpOnly": http_only != 0,
+                    "sameSite": ss_str,
+                }));
+            }
         }
     }
 
@@ -287,9 +391,19 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
 
 pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usize> {
     let user_data_dir = profile_dir.join("browser");
-    let Some(db_path) = find_cookie_db(&user_data_dir) else {
+    let prefers_ff = profile_prefers_firefox(profile_dir);
+    let chrome_db = match prefers_ff {
+        Some(true) => None,
+        Some(false) | None => find_cookie_db(&user_data_dir),
+    };
+    if chrome_db.is_none() && prefers_ff != Some(false) {
+        if let Some(ff_db) = find_firefox_cookie_db(&user_data_dir) {
+            return add_cookies_offline_firefox(profile_dir, &ff_db, cookies);
+        }
+    }
+    let Some(db_path) = chrome_db else {
         // Brand-new profile (never started yet): stage validated cookies into the one-shot sidecar
-        // so `start_profile` injects ALL of them via CDP `Storage.setCookies` before navigating to `startPage`!
+        // so `start_profile` / `start_junglefox_profile` injects ALL of them via CDP/Juggler before navigating to `startPage`!
         let mut staged_new: Vec<Value> = Vec::with_capacity(cookies.len());
         let mut touched_keys: std::collections::HashSet<(String, String, String)> =
             std::collections::HashSet::new();
@@ -324,7 +438,11 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
             touched_keys.insert((host, name.to_string(), path.to_string()));
             staged_new.push(copy);
         }
-        let normalized = normalize_cookies_for_cdp(&staged_new);
+        let normalized = if prefers_ff == Some(true) {
+            normalize_cookies_for_juggler(&staged_new)
+        } else {
+            normalize_cookies_for_cdp(&staged_new)
+        };
         let count = normalized.len();
         fs::create_dir_all(profile_dir)?;
         let sidecar = profile_dir.join(PENDING_SESSION_COOKIES_FILE);
@@ -387,8 +505,12 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
             .or_else(|| c.get("expirationDate"))
             .and_then(Value::as_f64);
         // CDP/Playwright exports session cookies with `expires: -1` or `0`; never turn them into 1969!
+        // Clamp huge values to MAX_COOKIE_EXPIRY_SECS so `* 1_000_000 + EPOCH_DIFF_USEC` never overflows `i64`.
         let exp_utc = match exp {
-            Some(e) if e.is_finite() && e > 0.0 => (e * 1_000_000.0) as i64 + EPOCH_DIFF_USEC,
+            Some(e) if e.is_finite() && e > 0.0 => {
+                let clamped = e.min(MAX_COOKIE_EXPIRY_SECS);
+                ((clamped * 1_000_000.0) as i64).saturating_add(EPOCH_DIFF_USEC)
+            }
             _ => 0,
         };
         let sec: i64 = if c.get("secure").and_then(Value::as_bool).unwrap_or(false) {
@@ -579,7 +701,7 @@ pub fn normalize_cookies_for_cdp(cookies: &[Value]) -> Vec<Value> {
             .and_then(Value::as_f64)
         {
             if exp.is_finite() && exp > 0.0 {
-                obj.insert("expires".into(), json!(exp));
+                obj.insert("expires".into(), json!(exp.min(MAX_COOKIE_EXPIRY_SECS)));
             }
         }
         if let Some(ss) = src.get("sameSite").and_then(Value::as_str) {
@@ -631,28 +753,251 @@ pub fn restore_pending_session_cookies_offline(profile_dir: &Path, cookies: &[Va
     Ok(())
 }
 
-/// Remove offline non-persistent session rows (`is_persistent = 0` / `expires_utc = 0`) so stale
-/// session cookies from prior browser runs do NOT resurrect across subsequent browser restarts.
+fn add_cookies_offline_firefox(profile_dir: &Path, ff_db: &Path, cookies: &[Value]) -> Result<usize> {
+    let mut con = Connection::open(ff_db)?;
+    con.busy_timeout(std::time::Duration::from_secs(3))?;
+    if !firefox_table_exists(&con, "moz_cookies") {
+        con.execute_batch(
+            "CREATE TABLE IF NOT EXISTS moz_cookies (
+                id INTEGER PRIMARY KEY,
+                originAttributes TEXT NOT NULL DEFAULT '',
+                name TEXT,
+                value TEXT,
+                host TEXT,
+                path TEXT,
+                expiry INTEGER,
+                lastAccessed INTEGER,
+                creationTime INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                inBrowserElement INTEGER DEFAULT 0,
+                sameSite INTEGER DEFAULT 3,
+                schemeMap INTEGER DEFAULT 0,
+                isPartitionedAttributeSet INTEGER DEFAULT 0,
+                updateTime INTEGER,
+                CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)
+            );
+            PRAGMA user_version = 17;",
+        )?;
+    }
+
+    let expiry_is_ms = firefox_user_version(&con) >= 16;
+    let now_usec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64;
+    let mut next_creation = now_usec;
+
+    let tx = con.transaction()?;
+    let mut count = 0usize;
+    let mut imported_sessions: Vec<Value> = Vec::new();
+    let mut touched_keys: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+
+    for c in cookies {
+        let host_owned = extract_cookie_domain(c).ok_or_else(|| anyhow!("cookie missing domain"))?;
+        let host = host_owned.as_str();
+        let name = c
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("cookie missing name"))?;
+        let val = c.get("value").and_then(Value::as_str).unwrap_or("");
+        let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
+        let exp = c
+            .get("expires")
+            .or_else(|| c.get("expirationDate"))
+            .and_then(Value::as_f64);
+        let expiry_sec: i64 = match exp {
+            Some(e) if e.is_finite() && e > 0.0 => e.min(MAX_COOKIE_EXPIRY_SECS).floor() as i64,
+            _ => 0,
+        };
+        // Gecko schema v16+ (Firefox 129+/Junglefox 158) stores `moz_cookies.expiry` in milliseconds;
+        // older schemas (< 16) store Unix seconds.
+        let db_expiry: i64 = if expiry_sec > 0 && expiry_is_ms {
+            expiry_sec.saturating_mul(1000)
+        } else {
+            expiry_sec
+        };
+        let sec: i64 = if c.get("secure").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        let http_only: i64 = if c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        let ss_raw = c
+            .get("sameSite")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ss: i64 = match ss_raw.as_str() {
+            "none" | "no_restriction" => 0,
+            "lax" => 1,
+            "strict" => 2,
+            _ => 3, // Ci.nsICookie.SAMESITE_UNSET
+        };
+        let creation_time = next_creation;
+        next_creation += 1;
+
+        tx.execute(
+            "DELETE FROM moz_cookies WHERE host=?1 AND name=?2 AND path=?3 AND originAttributes=''",
+            params![host, name, path],
+        )?;
+        tx.execute(
+            "INSERT INTO moz_cookies (\
+                originAttributes, name, value, host, path, expiry,\
+                lastAccessed, creationTime, isSecure, isHttpOnly, sameSite\
+            ) VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                name,
+                val,
+                host,
+                path,
+                db_expiry,
+                now_usec,
+                creation_time,
+                sec,
+                http_only,
+                ss,
+            ],
+        )?;
+        touched_keys.insert((host.to_string(), name.to_string(), path.to_string()));
+        if expiry_sec == 0 {
+            let mut norm_src = json!({
+                "domain": host,
+                "name": name,
+                "value": val,
+                "path": path,
+                "secure": sec != 0,
+                "httpOnly": http_only != 0,
+            });
+            match ss {
+                0 => {
+                    norm_src["sameSite"] = json!("None");
+                }
+                1 => {
+                    norm_src["sameSite"] = json!("Lax");
+                }
+                2 => {
+                    norm_src["sameSite"] = json!("Strict");
+                }
+                _ => {} // Omit unset sameSite cleanly so Juggler receives SAMESITE_UNSET
+            }
+            imported_sessions.push(norm_src);
+        }
+        count += 1;
+    }
+    tx.commit()?;
+
+    let sidecar = profile_dir.join(PENDING_SESSION_COOKIES_FILE);
+    let mut merged: Vec<Value> = fs::read_to_string(&sidecar)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|existing| {
+            let k = (
+                existing.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+                existing.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                existing.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+            );
+            !touched_keys.contains(&k)
+        })
+        .collect();
+    merged.extend(normalize_cookies_for_juggler(&imported_sessions));
+    if merged.is_empty() {
+        let _ = fs::remove_file(&sidecar);
+    } else {
+        fs::write(&sidecar, serde_json::to_string(&merged)?)?;
+    }
+    Ok(count)
+}
+
+/// Strict cookie serializer for Junglefox (Firefox Juggler) `Browser.setCookies`
+/// matching `browserTypes.CookieOptions` in `omni.ja/chrome/juggler/content/protocol/Protocol.js`
+/// (which rejects unknown Chromium-only fields like `priority`/`sameParty`/`sourceScheme`).
+pub fn normalize_cookies_for_juggler(cookies: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(cookies.len());
+    for c in normalize_cookies_for_cdp(cookies) {
+        let Some(src) = c.as_object() else {
+            continue;
+        };
+        let mut obj = serde_json::Map::new();
+        for key in [
+            "name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires",
+        ] {
+            if let Some(v) = src.get(key) {
+                if !v.is_null() {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+        }
+        out.push(Value::Object(obj));
+    }
+    out
+}
+
+/// Remove offline non-persistent session rows (`is_persistent = 0` / `expires_utc = 0` for Chrome,
+/// `expiry IS NULL OR expiry = 0` for Firefox) so stale session cookies NEVER resurrect across restarts.
 pub fn purge_session_cookies_offline(profile_dir: &Path) -> Result<usize> {
     let user_data_dir = profile_dir.join("browser");
-    let Some(db_path) = find_cookie_db(&user_data_dir) else {
-        return Ok(0);
-    };
-    let con = Connection::open(db_path)?;
-    con.busy_timeout(std::time::Duration::from_secs(3))?;
-    let deleted = con.execute("DELETE FROM cookies WHERE is_persistent = 0 OR expires_utc = 0", [])?;
-    Ok(deleted)
+    let mut total = 0usize;
+    if let Some(db_path) = find_cookie_db(&user_data_dir) {
+        let con = Connection::open(db_path)?;
+        con.busy_timeout(std::time::Duration::from_secs(3))?;
+        total += con.execute("DELETE FROM cookies WHERE is_persistent = 0 OR expires_utc = 0", [])?;
+    }
+    if let Some(ff_db) = find_firefox_cookie_db(&user_data_dir) {
+        let con = Connection::open(ff_db)?;
+        con.busy_timeout(std::time::Duration::from_secs(3))?;
+        if firefox_table_exists(&con, "moz_cookies") {
+            total += con.execute("DELETE FROM moz_cookies WHERE expiry IS NULL OR expiry = 0", [])?;
+        }
+    }
+    // Also strip non-persistent session cookies from the pending sidecar (while keeping any staged persistent cookies)
+    let sidecar = profile_dir.join(PENDING_SESSION_COOKIES_FILE);
+    if let Ok(raw) = fs::read_to_string(&sidecar) {
+        if let Ok(staged) = serde_json::from_str::<Vec<Value>>(&raw) {
+            let persistent: Vec<Value> = staged
+                .into_iter()
+                .filter(|c| {
+                    c.get("expires")
+                        .and_then(Value::as_f64)
+                        .map(|e| e.is_finite() && e > 0.0)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if persistent.is_empty() {
+                let _ = fs::remove_file(&sidecar);
+            } else {
+                let _ = fs::write(&sidecar, serde_json::to_string(&persistent).unwrap_or_default());
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub fn delete_cookies_offline(profile_dir: &Path) -> Result<()> {
     let _ = fs::remove_file(profile_dir.join(PENDING_SESSION_COOKIES_FILE));
     let user_data_dir = profile_dir.join("browser");
-    let Some(db_path) = find_cookie_db(&user_data_dir) else {
-        return Ok(());
-    };
-    let con = Connection::open(db_path)?;
-    con.busy_timeout(std::time::Duration::from_secs(3))?;
-    con.execute("DELETE FROM cookies", [])?;
+    if let Some(db_path) = find_cookie_db(&user_data_dir) {
+        let con = Connection::open(db_path)?;
+        con.busy_timeout(std::time::Duration::from_secs(3))?;
+        con.execute("DELETE FROM cookies", [])?;
+    }
+    if let Some(ff_db) = find_firefox_cookie_db(&user_data_dir) {
+        let con = Connection::open(ff_db)?;
+        con.busy_timeout(std::time::Duration::from_secs(3))?;
+        if firefox_table_exists(&con, "moz_cookies") {
+            con.execute("DELETE FROM moz_cookies", [])?;
+        }
+    }
     Ok(())
 }
 
@@ -797,6 +1142,147 @@ mod tests {
         let pending = take_pending_session_cookies_offline(&tmp).unwrap();
         assert_eq!(pending.len(), 2);
         assert!(list_cookies_offline(&tmp).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_firefox_moz_cookies_offline_and_juggler_normalization() {
+        let tmp = std::env::temp_dir().join(format!("km_ck_ff_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("browser")).unwrap();
+        // Create an empty Firefox cookies.sqlite to signal Firefox profile directory
+        let ff_db = tmp.join("browser").join("cookies.sqlite");
+        let con = Connection::open(&ff_db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE moz_cookies (
+                id INTEGER PRIMARY KEY,
+                originAttributes TEXT NOT NULL DEFAULT '',
+                name TEXT,
+                value TEXT,
+                host TEXT,
+                path TEXT,
+                expiry INTEGER,
+                lastAccessed INTEGER,
+                creationTime INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                sameSite INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        drop(con);
+
+        let batch = vec![
+            json!({"domain": ".mozilla.org", "name": "persist_ff", "value": "p1", "path": "/", "expires": 1950000000, "secure": true, "httpOnly": true, "sameSite": "Lax", "priority": "High", "sameParty": true, "sourceScheme": "Secure"}),
+            json!({"domain": "example.com", "name": "sess_ff", "value": "s1", "path": "/", "expires": -1, "sameSite": "Strict"}),
+        ];
+        assert_eq!(add_cookies_offline(&tmp, &batch).unwrap(), 2);
+        let listed = list_cookies_offline(&tmp).unwrap();
+        assert_eq!(listed.len(), 2);
+        let p = listed.iter().find(|c| c["name"] == "persist_ff").unwrap();
+        assert_eq!(p["domain"], ".mozilla.org");
+        assert_eq!(p["sameSite"], "lax");
+        assert_eq!(p["secure"], true);
+        let s = listed.iter().find(|c| c["name"] == "sess_ff").unwrap();
+        assert!(s["expires"].is_null());
+        assert_eq!(s["sameSite"], "strict");
+
+        // Juggler schema strips Chromium-only fields and formats sameSite strictly
+        let jug = normalize_cookies_for_juggler(&batch);
+        assert_eq!(jug.len(), 2);
+        for c in &jug {
+            assert!(c.get("priority").is_none());
+            assert!(c.get("sameParty").is_none());
+            assert!(c.get("sourceScheme").is_none());
+        }
+        assert_eq!(jug[0]["sameSite"], "Lax");
+        assert!(jug[1].get("expires").is_none());
+
+        // Purge session cookies leaves only persistent cookie
+        assert_eq!(purge_session_cookies_offline(&tmp).unwrap(), 1);
+        let after_purge = list_cookies_offline(&tmp).unwrap();
+        assert_eq!(after_purge.len(), 1);
+        assert_eq!(after_purge[0]["name"], "persist_ff");
+
+        // Delete all clears moz_cookies cleanly
+        delete_cookies_offline(&tmp).unwrap();
+        assert!(list_cookies_offline(&tmp).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_b1_firefox_v17_ms_expiry_overflow_clamp_unset_samesite_and_browser_switch() {
+        let tmp = std::env::temp_dir().join(format!("km_ck_ff17_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("browser/Default/Network")).unwrap();
+
+        // Plant a stale Chromium Cookies DB AND a Firefox profile.json + empty cookies.sqlite:
+        // switching Chrome -> Firefox MUST ignore the stale Chromium DB!
+        fs::write(
+            tmp.join("profile.json"),
+            serde_json::to_string(&json!({"fingerprint": {"browser": {"product": "firefox"}}})).unwrap(),
+        )
+        .unwrap();
+        let chrome_db = tmp.join("browser/Default/Network/Cookies");
+        let ccon = Connection::open(&chrome_db).unwrap();
+        ccon.execute_batch(
+            "CREATE TABLE cookies (creation_utc INTEGER PRIMARY KEY, host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, last_access_utc INTEGER, has_expires INTEGER, is_persistent INTEGER, priority INTEGER, samesite INTEGER, source_scheme INTEGER, source_port INTEGER, last_update_utc INTEGER, source_type INTEGER, has_cross_site_ancestor INTEGER);
+             INSERT INTO cookies VALUES (1, '.stale.com', '', 'stale_chrome', 'bad', X'', '/', 14000000000000000, 0, 0, 1, 1, 1, 1, 1, 1, 80, 1, 0, 0);",
+        )
+        .unwrap();
+        drop(ccon);
+
+        // Create empty Firefox cookies.sqlite (no moz_cookies table yet -> must auto-create with PRAGMA user_version = 17)
+        let ff_db = tmp.join("browser/cookies.sqlite");
+        drop(Connection::open(&ff_db).unwrap());
+
+        let batch = vec![
+            json!({"domain": ".mozilla.org", "name": "v17_ms", "value": "ok", "path": "/", "expires": 1950000000}),
+            json!({"domain": ".mozilla.org", "name": "huge_exp", "value": "clamped", "path": "/", "expires": 1e30}),
+            json!({"domain": ".mozilla.org", "name": "sess_unset", "value": "s", "path": "/", "expires": -1}),
+        ];
+        assert_eq!(add_cookies_offline(&tmp, &batch).unwrap(), 3);
+
+        // Verify PRAGMA user_version == 17 and raw DB expiry is stored in milliseconds!
+        let fcon = Connection::open(&ff_db).unwrap();
+        assert_eq!(firefox_user_version(&fcon), 17);
+        let raw_ms: i64 = fcon
+            .query_row("SELECT expiry FROM moz_cookies WHERE name='v17_ms'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_ms, 1_950_000_000_000i64, "v17 moz_cookies.expiry must be stored in ms");
+        let raw_huge: i64 = fcon
+            .query_row("SELECT expiry FROM moz_cookies WHERE name='huge_exp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_huge, (MAX_COOKIE_EXPIRY_SECS as i64) * 1000);
+        let raw_ss: i64 = fcon
+            .query_row("SELECT sameSite FROM moz_cookies WHERE name='v17_ms'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_ss, 3, "unset sameSite must store SAMESITE_UNSET=3");
+        drop(fcon);
+
+        // Reading back via list_cookies_offline returns Unix seconds (NOT ms!) and ignores stale_chrome!
+        let listed = list_cookies_offline(&tmp).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|c| c["name"] != "stale_chrome"), "stale Chromium DB must not shadow Firefox");
+        let v17 = listed.iter().find(|c| c["name"] == "v17_ms").unwrap();
+        assert!((v17["expires"].as_f64().unwrap() - 1_950_000_000.0).abs() < 1.0);
+        assert_eq!(v17["sameSite"], "unspecified");
+
+        // Pending session cookie should NOT force sameSite="None" when unset
+        let pending = take_pending_session_cookies_offline(&tmp).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["name"], "sess_unset");
+        assert!(pending[0].get("sameSite").is_none());
+
+        // Staged/live CDP & Juggler normalizers MUST also clamp huge `expires` (e.g. 1e30) to MAX_COOKIE_EXPIRY_SECS
+        let norm_huge = normalize_cookies_for_juggler(&[json!({
+            "domain": ".example.com",
+            "name": "staged_huge",
+            "value": "v",
+            "expires": 1e30
+        })]);
+        assert_eq!(norm_huge.len(), 1);
+        assert_eq!(norm_huge[0]["expires"].as_f64(), Some(MAX_COOKIE_EXPIRY_SECS));
 
         let _ = fs::remove_dir_all(&tmp);
     }

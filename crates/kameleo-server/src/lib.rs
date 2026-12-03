@@ -22,16 +22,31 @@ use uuid::Uuid;
 use kameleo_core::config::EngineConfig;
 use kameleo_core::cookies::{
     add_cookies_offline, delete_cookies_offline, list_cookies_offline, normalize_cookies_for_cdp,
+    normalize_cookies_for_juggler,
 };
 use kameleo_core::fingerprint::{
     generate_fingerprint, search_c_db_fingerprints_with_version, GenerateFpParams,
 };
 use kameleo_core::kernel_mgr::{
-    detect_active_kernel_version, install_kernel_archive, list_installed_kernels,
+    detect_active_kernel_version_for_product, install_kernel_archive, list_installed_kernels,
+    list_installed_kernels_fast,
 };
-use kameleo_core::runtime::BrowserRuntimeManager;
-use kameleo_core::store::ProfileStore;
+use kameleo_core::runtime::{is_valid_proxy_scheme, BrowserRuntimeManager};
+use kameleo_core::store::{ProfileStore, TableSearchRequest};
 use kameleo_proxy::test_proxy_connection_full;
+
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    if h == "localhost" {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
 
 #[derive(Embed)]
 #[folder = "../../ui"]
@@ -59,7 +74,14 @@ impl AppState {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let strict_token_all = env_token.is_some();
+        let non_loopback = !is_loopback_bind_host(&config.host);
+        let strict_token_all = env_token.is_some() || non_loopback;
+        if non_loopback {
+            tracing::warn!(
+                "Non-loopback bind host ({}) detected: forcing strict_token_all=true; all API/CDP/UI requests require X-Kameleo-Token",
+                config.host
+            );
+        }
         let api_token = env_token.unwrap_or_else(|| {
             format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
         });
@@ -105,6 +127,43 @@ fn is_loopback_host_header(host: &str, expected_port: u16) -> bool {
         return false;
     }
 
+    match port_opt {
+        None => true,
+        Some(p_str) => {
+            !p_str.is_empty()
+                && p_str.bytes().all(|b| b.is_ascii_digit())
+                && p_str == expected_port.to_string()
+        }
+    }
+}
+
+fn is_valid_non_loopback_host_header(host: &str, expected_port: u16) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.contains('@') || h.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return false;
+    }
+    let (hostname, port_opt) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            (ip6, None)
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            (ip6, Some(p_str))
+        } else {
+            return false;
+        }
+    } else if let Some((name, p_str)) = h.split_once(':') {
+        (name, Some(p_str))
+    } else {
+        (h, None)
+    };
+    if !kameleo_proxy::is_valid_host_str(hostname) {
+        return false;
+    }
     match port_opt {
         None => true,
         Some(p_str) => {
@@ -218,28 +277,59 @@ async fn security_guard(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    let is_sensitive = path.starts_with("/api/") || path.starts_with("/cdp/");
+    let is_sensitive =
+        path.starts_with("/api/") || path.starts_with("/cdp/") || path.starts_with("/profiles/");
+    let loopback_bind = is_loopback_bind_host(&st.config.host);
 
-    // 1. Block DNS Rebinding & HTTP/1.0 Host-less bypass: require loopback Host header matching listening port
-    match req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
+    // 1. Block DNS Rebinding & HTTP/1.0 Host-less bypass on ALL routes (including `/`)
+    let validated_host = match req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
         Some(host_val) => {
-            if !is_loopback_host_header(host_val, st.config.port) {
+            let host_ok = if loopback_bind {
+                is_loopback_host_header(host_val, st.config.port)
+            } else {
+                is_valid_non_loopback_host_header(host_val, st.config.port)
+            };
+            if !host_ok {
                 return json_err(
                     StatusCode::FORBIDDEN,
-                    "Forbidden: non-loopback Host header (DNS rebinding blocked)",
+                    "Forbidden: invalid or non-loopback Host header (DNS rebinding blocked)",
                 );
             }
+            host_val.trim().to_ascii_lowercase()
         }
-        None if is_sensitive => {
+        None => {
             return json_err(StatusCode::FORBIDDEN, "Forbidden: missing Host header");
         }
-        None => {}
+    };
+
+    // When bound to a non-loopback interface (e.g. 0.0.0.0), require valid token even on `/`
+    // so remote callers cannot scrape the injected `<meta name="kameleo-token">` unauthenticated.
+    if !loopback_bind && path == "/" {
+        let provided = extract_request_token(&req);
+        let valid = provided
+            .as_deref()
+            .map(|t| constant_time_eq(t, &st.api_token))
+            .unwrap_or(false);
+        if !valid {
+            return json_err(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized: missing or invalid X-Kameleo-Token",
+            );
+        }
     }
 
     if is_sensitive {
         // 2. Reject any foreign Origin header (blocks CORS + CSRF + CSWSH on WebSocket /cdp/{id})
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
-            if !is_allowed_same_origin(origin, st.config.port) {
+            let o_low = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+            let same_origin = if loopback_bind {
+                is_allowed_same_origin(origin, st.config.port)
+            } else {
+                is_allowed_same_origin(origin, st.config.port)
+                    || o_low == format!("http://{validated_host}")
+                    || o_low == format!("https://{validated_host}")
+            };
+            if !same_origin {
                 return json_err(StatusCode::FORBIDDEN, "Forbidden: cross-origin request blocked");
             }
         }
@@ -248,12 +338,21 @@ async fn security_guard(
         if let Some(referer) = req.headers().get(header::REFERER).and_then(|h| h.to_str().ok()) {
             let r_low = referer.trim().to_ascii_lowercase();
             let port = st.config.port;
-            let same_ref = r_low.starts_with(&format!("http://127.0.0.1:{port}/"))
+            let same_loopback_ref = r_low.starts_with(&format!("http://127.0.0.1:{port}/"))
                 || r_low == format!("http://127.0.0.1:{port}")
                 || r_low.starts_with(&format!("http://localhost:{port}/"))
                 || r_low == format!("http://localhost:{port}")
                 || r_low.starts_with(&format!("http://[::1]:{port}/"))
                 || r_low == format!("http://[::1]:{port}");
+            let same_ref = if loopback_bind {
+                same_loopback_ref
+            } else {
+                same_loopback_ref
+                    || r_low.starts_with(&format!("http://{validated_host}/"))
+                    || r_low == format!("http://{validated_host}")
+                    || r_low.starts_with(&format!("https://{validated_host}/"))
+                    || r_low == format!("https://{validated_host}")
+            };
             if !same_ref {
                 return json_err(StatusCode::FORBIDDEN, "Forbidden: cross-origin Referer blocked");
             }
@@ -322,10 +421,11 @@ fn enrich_profile(
     let pid = prof.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     if let Some(rt) = status_map.get(&pid) {
         let mut st = rt.clone();
+        st["lifetimeState"] = json!("running");
         st["proxyWsEndpoint"] = json!(format!("ws://{host}/cdp/{pid}"));
         prof["status"] = st;
     } else {
-        prof["status"] = json!({"state": "Terminated"});
+        prof["status"] = json!({"state": "Terminated", "lifetimeState": "terminated"});
     }
     prof
 }
@@ -338,6 +438,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/fingerprints/search", get(handle_search_fingerprints))
         .route("/api/fingerprints/generate", post(handle_generate_fingerprint))
         .route("/api/profiles", get(handle_list_profiles).post(handle_create_profile))
+        .route("/api/profiles/search", post(handle_search_profiles))
+        .route("/profiles/search", post(handle_search_profiles))
         .route("/api/profiles/stop-all", post(handle_stop_all))
         .route("/api/profiles/import", post(handle_import_zip))
         .route("/api/profiles/import-legacy", post(handle_import_legacy))
@@ -376,11 +478,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let kernels = list_installed_kernels(&st.config);
+    let cfg = st.config.clone();
+    let kernels = tokio::task::spawn_blocking(move || list_installed_kernels_fast(&cfg, false))
+        .await
+        .unwrap_or_default();
+    let chroma_count = kernels.iter().filter(|k| k.engine == "chroma").count();
+    let junglefox_count = kernels.iter().filter(|k| k.engine == "junglefox").count();
+    let active_chroma_ver = kernels
+        .iter()
+        .find(|k| k.engine == "chroma")
+        .map(|k| k.full_version.clone())
+        .unwrap_or_default();
+    let active_junglefox_ver = kernels
+        .iter()
+        .find(|k| k.engine == "junglefox")
+        .map(|k| k.full_version.clone())
+        .unwrap_or_default();
     let running_count = st.runtime.list_status_map().len();
     Json(json!({
         "name": "Kameleo Local Edition (Pure Rust)",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "status": "ok",
         "host": st.config.host,
         "port": st.config.port,
@@ -390,11 +507,18 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "pureRustSsh": true,
         "pureRust7z": true,
         "sqliteWal": true,
+        "quicSocks5Udp": true,
+        "dualEngine": true,
         "embeddedBundle": st.config.is_embedded_bundle,
         "kernelsDir": st.config.kernels_dir.to_string_lossy(),
         "hasLegacyWorkspace": st.config.has_legacy_workspace(),
         "kernelCount": kernels.len(),
+        "chromaKernelCount": chroma_count,
+        "junglefoxKernelCount": junglefox_count,
+        "activeChromaVersion": active_chroma_ver,
+        "activeJunglefoxVersion": active_junglefox_ver,
         "runningCount": running_count,
+        "runningProfiles": { "total": running_count },
     }))
 }
 
@@ -404,7 +528,11 @@ async fn handle_stop_all(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn handle_list_kernels(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(json!({ "kernels": list_installed_kernels(&st.config) }))
+    let cfg = st.config.clone();
+    let kernels = tokio::task::spawn_blocking(move || list_installed_kernels(&cfg))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "kernels": kernels }))
 }
 
 async fn handle_install_kernel(
@@ -434,12 +562,26 @@ struct FpSearchQuery {
 async fn handle_search_fingerprints(
     State(st): State<Arc<AppState>>,
     Query(q): Query<FpSearchQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
-    let (k_major, k_full) = detect_active_kernel_version(&st.config, None);
-    let major = q.major_version.unwrap_or(k_major);
+    let bp = q.browser_product.as_deref().unwrap_or("chrome");
+    let (k_major, k_full) = detect_active_kernel_version_for_product(&st.config, bp, None);
+    let major = match q.major_version {
+        None => k_major,
+        Some(m) if (1..=9999).contains(&m) => m,
+        Some(_) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Invalid majorVersion (must be integer 1..=9999)",
+            );
+        }
+    };
     let full_ver = if major == k_major {
         k_full
+    } else if bp.eq_ignore_ascii_case("firefox") {
+        format!("{major}.0")
+    } else if bp.eq_ignore_ascii_case("safari") {
+        format!("{major}.0.1")
     } else {
         format!("{major}.0.0.0")
     };
@@ -453,20 +595,32 @@ async fn handle_search_fingerprints(
         major,
         &full_ver,
     );
-    Json(json!({ "fingerprints": items }))
+    Json(json!({ "fingerprints": items })).into_response()
 }
 
 async fn handle_generate_fingerprint(
     State(st): State<Arc<AppState>>,
     body: Option<Json<Value>>,
-) -> impl IntoResponse {
+) -> Response {
     let b = body.map(|j| j.0).unwrap_or(json!({}));
-    let (k_major, k_full) = detect_active_kernel_version(&st.config, None);
-    let req_major = b
-        .get("majorVersion")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(k_major);
+    let bp = b.get("browserProduct").and_then(Value::as_str).unwrap_or("chrome");
+    let (k_major, k_full) = detect_active_kernel_version_for_product(&st.config, bp, None);
+    let req_major = match b.get("majorVersion") {
+        None | Some(Value::Null) => k_major,
+        Some(v) => match v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| (1..=9999).contains(&n))
+        {
+            Some(m) => m,
+            None => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid majorVersion (must be integer 1..=9999)",
+                );
+            }
+        },
+    };
     let req_full = b
         .get("fullVersion")
         .and_then(Value::as_str)
@@ -474,6 +628,10 @@ async fn handle_generate_fingerprint(
         .unwrap_or_else(|| {
             if req_major == k_major {
                 k_full
+            } else if bp.eq_ignore_ascii_case("firefox") {
+                format!("{req_major}.0")
+            } else if bp.eq_ignore_ascii_case("safari") {
+                format!("{req_major}.0.1")
             } else {
                 format!("{req_major}.0.0.0")
             }
@@ -483,7 +641,7 @@ async fn handle_generate_fingerprint(
         GenerateFpParams {
             device_type: b.get("deviceType").and_then(Value::as_str).unwrap_or("desktop").into(),
             os_family: b.get("osFamily").and_then(Value::as_str).unwrap_or("windows").into(),
-            browser_product: b.get("browserProduct").and_then(Value::as_str).unwrap_or("chrome").into(),
+            browser_product: bp.into(),
             major_version: req_major,
             full_version: req_full,
             language: b.get("language").and_then(Value::as_str).unwrap_or("en-US").into(),
@@ -492,7 +650,7 @@ async fn handle_generate_fingerprint(
             ..Default::default()
         },
     );
-    Json(fp)
+    Json(fp).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -500,6 +658,8 @@ struct ProfileQuery {
     q: Option<String>,
     folder: Option<String>,
     tag: Option<String>,
+    #[serde(default, alias = "folderExact")]
+    folder_exact: Option<bool>,
 }
 
 async fn handle_list_profiles(
@@ -507,21 +667,27 @@ async fn handle_list_profiles(
     headers: HeaderMap,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
-    let items = match st.store.list_profiles(
-        q.q.as_deref().unwrap_or(""),
-        q.folder.as_deref().unwrap_or(""),
-        q.tag.as_deref().unwrap_or(""),
-    ) {
+    let q_str = q.q.as_deref().unwrap_or("");
+    let f_str = q.folder.as_deref().unwrap_or("");
+    let t_str = q.tag.as_deref().unwrap_or("");
+    let folder_exact = q.folder_exact.unwrap_or(false);
+    let is_unfiltered = q_str.trim().is_empty()
+        && (f_str.trim().is_empty() || (!folder_exact && f_str.trim().eq_ignore_ascii_case("ALL")))
+        && t_str.trim().is_empty();
+    let items = match st.store.list_profiles_with_options(q_str, f_str, t_str, folder_exact) {
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let all_items = st.store.list_profiles("", "", "").unwrap_or_default();
-    let folders: Vec<String> = all_items
-        .iter()
-        .map(|p| p.get("folder").and_then(Value::as_str).unwrap_or("Default").to_string())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let folders: Vec<String> = if is_unfiltered {
+        items
+            .iter()
+            .map(|p| p.get("folder").and_then(Value::as_str).unwrap_or("Default").to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        st.store.list_folders().unwrap_or_default()
+    };
     let smap = st.runtime.list_status_map();
     let host = host_from_headers(&headers, &st.config);
     let enriched: Vec<Value> = items
@@ -529,6 +695,27 @@ async fn handle_list_profiles(
         .map(|p| enrich_profile(p, &smap, &host))
         .collect();
     Json(json!({ "profiles": enriched, "folders": folders })).into_response()
+}
+
+async fn handle_search_profiles(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<TableSearchRequest>>,
+) -> Response {
+    let req = body.map(|j| j.0).unwrap_or_default();
+    let smap = st.runtime.list_status_map();
+    let host = host_from_headers(&headers, &st.config);
+    match st.store.search_profiles(&req, &smap) {
+        Ok(mut page) => {
+            page.items = page
+                .items
+                .into_iter()
+                .map(|p| enrich_profile(p, &smap, &host))
+                .collect();
+            Json(page).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn handle_create_profile(
@@ -568,8 +755,8 @@ async fn handle_update_profile(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if st.runtime.is_running(&id) {
-        return json_err(StatusCode::CONFLICT, "Cannot modify profile while running");
+    if st.runtime.is_busy(&id) {
+        return json_err(StatusCode::CONFLICT, "Cannot modify profile while running or starting");
     }
     match st.store.update_profile(&id, &body) {
         Ok(Some(updated)) => {
@@ -586,6 +773,9 @@ async fn handle_delete_profile(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if st.runtime.is_starting(&id) {
+        return json_err(StatusCode::CONFLICT, "Cannot delete profile while starting");
+    }
     st.runtime.stop_profile(&id).await;
     match st.store.delete_profile(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
@@ -607,19 +797,24 @@ async fn handle_start_profile(
     match st.runtime.start_profile(&id).await {
         Ok(snap) => {
             let host = host_from_headers(&headers, &st.config);
-            Json(json!({
+            let mut resp = json!({
                 "id": id,
                 "state": "Running",
-                "cdpPort": snap.cdp_port,
-                "cdpHttpUrl": snap.cdp_http_url,
-                "cdpWsUrl": snap.cdp_ws_url,
+                "lifetimeState": "running",
+                "automationProtocol": snap.automation_protocol,
                 "proxyWsEndpoint": format!("ws://{host}/cdp/{id}"),
                 "kernelPath": snap.kernel_path,
                 "resolvedGeo": snap.resolved_geo,
                 "effectiveWebRtc": snap.effective_webrtc,
                 "effectiveTimezone": snap.effective_timezone,
-            }))
-            .into_response()
+            });
+            // Never expose raw internal Juggler URL (contains secret token) or raw CDP ports on non-loopback binds.
+            if snap.automation_protocol == "cdp" && is_loopback_bind_host(&st.config.host) {
+                resp["cdpPort"] = json!(snap.cdp_port);
+                resp["cdpHttpUrl"] = json!(snap.cdp_http_url);
+                resp["cdpWsUrl"] = json!(snap.cdp_ws_url);
+            }
+            Json(resp).into_response()
         }
         Err(e) => {
             let msg = e.to_string();
@@ -638,7 +833,7 @@ async fn handle_stop_profile(
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
     st.runtime.stop_profile(&id).await;
-    Json(json!({ "id": id, "state": "Terminated" }))
+    Json(json!({ "id": id, "state": "Terminated", "lifetimeState": "terminated" }))
 }
 
 async fn handle_duplicate_profile(
@@ -647,7 +842,7 @@ async fn handle_duplicate_profile(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if st.runtime.is_running(&id) {
+    if st.runtime.is_busy(&id) {
         return json_err(StatusCode::CONFLICT, "Stop profile before duplicating");
     }
     let new_name = body
@@ -672,7 +867,7 @@ async fn handle_export_zip(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if st.runtime.is_running(&id) {
+    if st.runtime.is_busy(&id) {
         return json_err(StatusCode::CONFLICT, "Stop profile before exporting");
     }
     let prof = match st.store.get_profile(&id) {
@@ -778,10 +973,17 @@ async fn handle_list_cookies(
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
+    if st.runtime.is_starting(&id) {
+        return json_err(StatusCode::CONFLICT, "Profile is currently starting; retry once ready");
+    }
     if let Some(snap) = st.runtime.get_running_snapshot(&id) {
-        let res = match st.runtime.cdp_call_browser(&snap, "Storage.getCookies", json!({})).await {
-            Ok(v) => Ok(v),
-            Err(_) => st.runtime.cdp_call_page(&snap, "Network.getAllCookies", json!({})).await,
+        let res = if snap.automation_protocol == "juggler" {
+            st.runtime.cdp_call_browser(&snap, "Browser.getCookies", json!({})).await
+        } else {
+            match st.runtime.cdp_call_browser(&snap, "Storage.getCookies", json!({})).await {
+                Ok(v) => Ok(v),
+                Err(_) => st.runtime.cdp_call_page(&snap, "Network.getAllCookies", json!({})).await,
+            }
         };
         return match res {
             Ok(v) => Json(json!({ "cookies": v.get("cookies").cloned().unwrap_or(json!([])) })).into_response(),
@@ -806,28 +1008,43 @@ async fn handle_add_cookies(
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
+    if st.runtime.is_starting(&id) {
+        return json_err(StatusCode::CONFLICT, "Profile is currently starting; retry once ready");
+    }
     let cookies: Vec<Value> = if let Some(arr) = body.as_array() {
         arr.clone()
+    } else if let Some(arr) = body.get("cookies").and_then(Value::as_array) {
+        arr.clone()
     } else {
-        body.get("cookies")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid cookie payload: expected a JSON array [...] or {\"cookies\": [...]}",
+        );
     };
     if let Some(snap) = st.runtime.get_running_snapshot(&id) {
-        let normalized = normalize_cookies_for_cdp(&cookies);
+        let normalized = if snap.automation_protocol == "juggler" {
+            normalize_cookies_for_juggler(&cookies)
+        } else {
+            normalize_cookies_for_cdp(&cookies)
+        };
         let len = normalized.len();
         if len == 0 {
             return Json(json!({ "added": 0 })).into_response();
         }
         let payload = json!({ "cookies": normalized });
-        let res = match st
-            .runtime
-            .cdp_call_browser(&snap, "Storage.setCookies", payload.clone())
-            .await
-        {
-            Ok(v) => Ok(v),
-            Err(_) => st.runtime.cdp_call_page(&snap, "Network.setCookies", payload).await,
+        let res = if snap.automation_protocol == "juggler" {
+            st.runtime
+                .cdp_call_browser(&snap, "Browser.setCookies", payload)
+                .await
+        } else {
+            match st
+                .runtime
+                .cdp_call_browser(&snap, "Storage.setCookies", payload.clone())
+                .await
+            {
+                Ok(v) => Ok(v),
+                Err(_) => st.runtime.cdp_call_page(&snap, "Network.setCookies", payload).await,
+            }
         };
         return match res {
             Ok(_) => Json(json!({ "added": len })).into_response(),
@@ -851,19 +1068,32 @@ async fn handle_delete_cookies(
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
+    if st.runtime.is_starting(&id) {
+        return json_err(StatusCode::CONFLICT, "Profile is currently starting; retry once ready");
+    }
     if let Some(snap) = st.runtime.get_running_snapshot(&id) {
-        if st
-            .runtime
-            .cdp_call_browser(&snap, "Storage.clearCookies", json!({}))
-            .await
-            .is_err()
-        {
-            let _ = st
+        let res = if snap.automation_protocol == "juggler" {
+            st.runtime
+                .cdp_call_browser(&snap, "Browser.clearCookies", json!({}))
+                .await
+        } else {
+            match st
                 .runtime
-                .cdp_call_page(&snap, "Network.clearBrowserCookies", json!({}))
-                .await;
-        }
-        return Json(json!({ "cleared": true })).into_response();
+                .cdp_call_browser(&snap, "Storage.clearCookies", json!({}))
+                .await
+            {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    st.runtime
+                        .cdp_call_page(&snap, "Network.clearBrowserCookies", json!({}))
+                        .await
+                }
+            }
+        };
+        return match res {
+            Ok(_) => Json(json!({ "cleared": true })).into_response(),
+            Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
     }
     let Ok(pdir) = st.store.profile_dir(&id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid profile id");
@@ -875,15 +1105,44 @@ async fn handle_delete_cookies(
     }
 }
 
-async fn handle_test_proxy(Json(body): Json<Value>) -> impl IntoResponse {
-    let scheme = body.get("scheme").and_then(Value::as_str).unwrap_or("none");
-    let host = body.get("host").and_then(Value::as_str).unwrap_or("");
-    let port = body.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+async fn handle_test_proxy(Json(body): Json<Value>) -> Response {
+    let scheme_raw = match body.get("scheme") {
+        None | Some(Value::Null) => "none",
+        Some(v) => match v.as_str() {
+            Some(s) => s,
+            None => return json_err(StatusCode::BAD_REQUEST, "Invalid proxy.scheme (must be string)"),
+        },
+    };
+    if !is_valid_proxy_scheme(scheme_raw) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid proxy.scheme '{scheme_raw}' (allowed: none, http, https, socks5, ssh)"),
+        );
+    }
+    let port: u16 = match body.get("port") {
+        None | Some(Value::Null) => 0,
+        Some(v) => match v.as_u64().and_then(|n| u16::try_from(n).ok()) {
+            Some(p) => p,
+            None => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid proxy.port (must be integer 0..=65535)",
+                );
+            }
+        },
+    };
+    let host = match body.get("host") {
+        None | Some(Value::Null) => "",
+        Some(v) => match v.as_str() {
+            Some(s) => s,
+            None => return json_err(StatusCode::BAD_REQUEST, "Invalid proxy.host (must be string)"),
+        },
+    };
     let user = body.get("username").and_then(Value::as_str).unwrap_or("");
     let pass = body.get("password").and_then(Value::as_str).unwrap_or("");
     let check_geoip = body.get("checkGeoip").and_then(Value::as_bool).unwrap_or(true);
-    let res = test_proxy_connection_full(scheme, host, port, user, pass, 5, check_geoip).await;
-    Json(res)
+    let res = test_proxy_connection_full(scheme_raw, host, port, user, pass, 5, check_geoip).await;
+    Json(res).into_response()
 }
 
 async fn handle_cdp_json_version(
@@ -895,15 +1154,26 @@ async fn handle_cdp_json_version(
     let Some(snap) = st.runtime.get_running_snapshot(&id) else {
         return json_err(StatusCode::CONFLICT, "Profile is not running");
     };
+    let host = host_from_headers(&headers, &st.config);
+    let qs = q
+        .get("token")
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
+        .unwrap_or_default();
+    if snap.automation_protocol == "juggler" {
+        let mut data = st
+            .runtime
+            .cdp_call_browser(&snap, "Browser.getVersion", json!({}))
+            .await
+            .unwrap_or_else(|_| json!({"product": "Firefox/Junglefox"}));
+        data["automationProtocol"] = json!("juggler");
+        data["webSocketDebuggerUrl"] = json!(format!("ws://{host}/cdp/{id}{qs}"));
+        return Json(data).into_response();
+    }
     match st.http.get(format!("{}/json/version", snap.cdp_http_url)).send().await {
         Ok(resp) => match resp.json::<Value>().await {
             Ok(mut data) => {
-                let host = host_from_headers(&headers, &st.config);
-                let qs = q
-                    .get("token")
-                    .filter(|t| !t.is_empty())
-                    .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
-                    .unwrap_or_default();
+                data["automationProtocol"] = json!("cdp");
                 data["webSocketDebuggerUrl"] = json!(format!("ws://{host}/cdp/{id}{qs}"));
                 Json(data).into_response()
             }
@@ -974,15 +1244,26 @@ async fn handle_cdp_json_list(
     let Some(snap) = st.runtime.get_running_snapshot(&id) else {
         return json_err(StatusCode::CONFLICT, "Profile is not running");
     };
+    let host = host_from_headers(&headers, &st.config);
+    let qs = q
+        .get("token")
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
+        .unwrap_or_default();
+    if snap.automation_protocol == "juggler" {
+        return Json(json!([{
+            "id": id,
+            "type": "browser",
+            "title": "Junglefox (Juggler)",
+            "url": "",
+            "automationProtocol": "juggler",
+            "webSocketDebuggerUrl": format!("ws://{host}/cdp/{id}{qs}"),
+        }]))
+        .into_response();
+    }
     match st.http.get(format!("{}/json/list", snap.cdp_http_url)).send().await {
         Ok(resp) => match resp.json::<Value>().await {
             Ok(mut data) => {
-                let host = host_from_headers(&headers, &st.config);
-                let qs = q
-                    .get("token")
-                    .filter(|t| !t.is_empty())
-                    .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
-                    .unwrap_or_default();
                 rewrite_cdp_list_json(&mut data, &host, &id, snap.cdp_port, &qs);
                 Json(data).into_response()
             }
@@ -1000,6 +1281,12 @@ async fn handle_cdp_target_ws_proxy(
     let Some(snap) = st.runtime.get_running_snapshot(&id) else {
         return json_err(StatusCode::CONFLICT, "Profile is not running");
     };
+    if snap.automation_protocol == "juggler" {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Junglefox uses Juggler WebSocket RPC at /cdp/{id} (CDP /devtools/* targets are unsupported)",
+        );
+    }
     if !matches!(
         kind.as_str(),
         "page" | "browser" | "worker" | "service_worker" | "shared_worker" | "iframe" | "other"
@@ -1115,10 +1402,7 @@ async fn handle_ui_index(State(st): State<Arc<AppState>>) -> Response {
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
                     (header::CACHE_CONTROL, "no-store".to_string()),
-                    (
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'".to_string(),
-                    ),
+                    (header::CONTENT_SECURITY_POLICY, UI_CSP.to_string()),
                 ],
                 injected,
             )
@@ -1130,6 +1414,11 @@ async fn handle_ui_index(State(st): State<Arc<AppState>>) -> Response {
 
 async fn handle_ui_static(AxumPath(path): AxumPath<String>) -> Response {
     let clean = path.trim_start_matches('/');
+    let low = clean.to_ascii_lowercase();
+    // Never serve index.html (or raw HTML) directly via /static/* bypassing token injection & index headers.
+    if low == "index.html" || low.ends_with(".html") || low.ends_with(".htm") {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
     serve_asset(clean)
 }
 
@@ -1139,7 +1428,10 @@ fn serve_asset(path: &str) -> Response {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CONTENT_SECURITY_POLICY, UI_CSP.to_string()),
+                ],
                 file.data.into_owned(),
             )
                 .into_response()
@@ -1194,5 +1486,114 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("ws=127.0.0.1:5055/cdp/prof-1/devtools/page/PAGE123"));
+    }
+
+    #[test]
+    fn test_v9_and_b5_loopback_detection_and_enrich_lifetime_state() {
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(is_loopback_bind_host("[::1]"));
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("::"));
+        assert!(!is_loopback_bind_host("192.168.1.50"));
+
+        // B5: enrich_profile preserves lifetimeState in both running & terminated states
+        let prof = json!({"id": "p1", "name": "Demo"});
+        let empty = std::collections::HashMap::new();
+        let term = enrich_profile(prof.clone(), &empty, "127.0.0.1:5055");
+        assert_eq!(term["status"]["state"], "Terminated");
+        assert_eq!(term["status"]["lifetimeState"], "terminated");
+
+        let mut running_map = std::collections::HashMap::new();
+        running_map.insert("p1".to_string(), json!({"state": "Running", "automationProtocol": "juggler"}));
+        let run = enrich_profile(prof, &running_map, "127.0.0.1:5055");
+        assert_eq!(run["status"]["state"], "Running");
+        assert_eq!(run["status"]["lifetimeState"], "running");
+        assert!(run["status"].get("cdpWsUrl").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_v9_non_loopback_forces_strict_token_and_blocks_hostless_and_static_index() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let tmp = std::env::temp_dir().join(format!("km_srv_v9_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Configure EngineConfig with host="0.0.0.0" to exercise non-loopback strict_token_all
+        let cfg = EngineConfig::discover(None, Some(tmp.clone()), Some("0.0.0.0".into()), Some(port));
+        let st = AppState::new(cfg).unwrap();
+        assert!(st.strict_token_all, "non-loopback bind must force strict_token_all");
+        let token = st.api_token.clone();
+        let app = build_router(st);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn raw_http(port: u16, req_str: &str) -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req_str.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // HTTP/1.0 Host-less GET / must return 403
+        let r_nohost = raw_http(port, "GET / HTTP/1.0\r\nConnection: close\r\n\r\n").await;
+        assert!(r_nohost.starts_with("HTTP/1.1 403") || r_nohost.starts_with("HTTP/1.0 403"), "expected 403 on hostless /: {r_nohost}");
+
+        // Unauthenticated GET / on non-loopback must return 401 (no token leak)
+        let r_unauth_root = raw_http(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_unauth_root.starts_with("HTTP/1.1 401"), "expected 401 on unauth /: {r_unauth_root}");
+        assert!(!r_unauth_root.contains(&token), "token must not leak on 401");
+
+        // Unauthenticated GET /api/profiles on non-loopback must return 401
+        let r_unauth_api = raw_http(port, &format!("GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_unauth_api.starts_with("HTTP/1.1 401"), "expected 401 on unauth /api/profiles: {r_unauth_api}");
+
+        // Authenticated GET / succeeds with CSP
+        let r_auth_root = raw_http(
+            port,
+            &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_auth_root.starts_with("HTTP/1.1 200"), "expected 200 on auth /: {r_auth_root}");
+        assert!(r_auth_root.to_ascii_lowercase().contains("content-security-policy:"));
+
+        // Direct GET /static/index.html must return 404
+        let r_static_html = raw_http(port, &format!("GET /static/index.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_static_html.starts_with("HTTP/1.1 404"), "expected 404 on /static/index.html: {r_static_html}");
+
+        // Static JS includes CSP header too
+        let r_static_js = raw_http(port, &format!("GET /static/app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_static_js.starts_with("HTTP/1.1 200"), "expected 200 on /static/app.js");
+        assert!(r_static_js.to_ascii_lowercase().contains("content-security-policy:"));
+
+        // Authenticated LAN-host same-origin request succeeds on 0.0.0.0 while foreign Origin is still blocked (403)
+        let r_lan_same = raw_http(
+            port,
+            &format!("GET /api/profiles HTTP/1.1\r\nHost: 192.168.1.50:{port}\r\nOrigin: http://192.168.1.50:{port}\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_lan_same.starts_with("HTTP/1.1 200"), "expected 200 on authenticated same-origin LAN Host: {r_lan_same}");
+        let r_lan_csrf = raw_http(
+            port,
+            &format!("GET /api/profiles HTTP/1.1\r\nHost: 192.168.1.50:{port}\r\nOrigin: http://evil.example\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_lan_csrf.starts_with("HTTP/1.1 403"), "expected 403 on cross-origin LAN request: {r_lan_csrf}");
+
+        // Invalid majorVersion on /api/fingerprints/search returns 400
+        let r_bad_maj = raw_http(
+            port,
+            &format!("GET /api/fingerprints/search?majorVersion=0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_bad_maj.starts_with("HTTP/1.1 400"), "expected 400 on majorVersion=0: {r_bad_maj}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

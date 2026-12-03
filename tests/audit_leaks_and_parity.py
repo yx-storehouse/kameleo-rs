@@ -852,18 +852,29 @@ def run_audit():
               f"hi={and_hi}")
 
         # =====================================================================
-        # TEST E: Exact Kernel Minor Version, Chromium 156 GREASE, PCI IDs & Font Variance
+        # TEST E: Exact Kernel Minor Version, Chromium GREASE, PCI IDs & Font Variance
         # =====================================================================
         print("\n=== [E] Kernel Minor Version Sync, GREASE Brand, WebGPU PCI IDs & Font Variance ===")
+        kernels_resp = req_json(base, "GET", "/api/kernels")["kernels"]
+        active_chroma = next((k for k in kernels_resp if k.get("engine", "chroma") != "junglefox"), kernels_resp[0])
+        exp_major = int(active_chroma["majorVersion"])
+        exp_full = str(active_chroma["fullVersion"])
+        greasy_chars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_']
+        greased_vers = ['8', '99', '24']
+        exp_grease = {
+            "brand": f"Not{greasy_chars[exp_major % len(greasy_chars)]}A{greasy_chars[(exp_major + 1) % len(greasy_chars)]}Brand",
+            "version": greased_vers[exp_major % len(greased_vers)],
+        }
         mac_hi = (data1.get("uaData") or {}).get("highEntropy") or {}
         mac_brands = (data1.get("uaData") or {}).get("brands") or []
-        check("VerSync", "Client Hints uaFullVersion matches actual Chroma binary (156.0.8078.36)",
-              mac_hi.get("uaFullVersion") == "156.0.8078.36" and and_hi.get("uaFullVersion") == "156.0.8078.36",
+        check("VerSync", f"Client Hints uaFullVersion matches actual Chroma binary ({exp_full})",
+              mac_hi.get("uaFullVersion") == exp_full and and_hi.get("uaFullVersion") == exp_full,
               f"mac={mac_hi.get('uaFullVersion')!r}, android={and_hi.get('uaFullVersion')!r}")
-        check("GREASE", "Chromium 156 GREASE brand & permutation exact ('Not:A-Brand', '8')",
+        check("GREASE", f"Chromium {exp_major} GREASE brand & Chromium brand exact ({exp_grease})",
               len(mac_brands) == 3
-              and mac_brands[0] == {"brand": "Not:A-Brand", "version": "8"}
-              and mac_brands[1] == {"brand": "Chromium", "version": "156"},
+              and exp_grease in mac_brands
+              and {"brand": "Chromium", "version": str(exp_major)} in mac_brands
+              and {"brand": "Google Chrome", "version": str(exp_major)} in mac_brands,
               f"brands={mac_brands}")
 
         win_fps = [req_json(base, "POST", "/api/fingerprints/generate", {"osFamily": "windows"}) for _ in range(12)]

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -95,10 +96,15 @@ fn read_trailer(exe_path: &Path) -> Result<Option<(u64, u64, u64)>> {
     }
     let payload_len = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
     let bundle_id = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
-    if payload_len == 0 || payload_len + TRAILER_LEN > total_len {
+    let Some(trailer_plus_payload) = payload_len.checked_add(TRAILER_LEN) else {
+        return Ok(None);
+    };
+    if payload_len == 0 || trailer_plus_payload > total_len {
         return Ok(None);
     }
-    let payload_start = total_len - TRAILER_LEN - payload_len;
+    let Some(payload_start) = total_len.checked_sub(trailer_plus_payload) else {
+        return Ok(None);
+    };
     Ok(Some((payload_start, payload_len, bundle_id)))
 }
 
@@ -138,11 +144,12 @@ pub fn ensure_bundle_from_exe(
             target_dir.display()
         );
         fs::create_dir_all(&cache_root)?;
-        // Atomic staging extraction: extract into a process-unique temp folder, write `.ready`,
+        // Atomic staging extraction: extract into a globally unique temp folder, write `.ready`,
         // then rename into place so crashes/power-loss/concurrent launches NEVER leave partial files.
         let stage_dir = cache_root.join(format!(
-            "b_{bundle_id:016x}.tmp.{}",
-            std::process::id()
+            "b_{bundle_id:016x}.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
         ));
         let _ = fs::remove_dir_all(&stage_dir);
         fs::create_dir_all(&stage_dir)?;
@@ -255,16 +262,33 @@ pub fn pack_all_in_one_exe(
     kernel_dir: &Path,
     zstd_level: i32,
 ) -> Result<(u64, u64)> {
+    pack_all_in_one_exe_kernels(base_exe, out_exe, c_db_path, &[kernel_dir], zstd_level)
+}
+
+/// Pure-Rust multi-kernel packer: embeds `c.db` plus one or more kernel directories (e.g. Chroma + Junglefox)
+/// into a single PE Overlay Zstd-ZIP, hashing full file contents so same-size updates always bust the cache.
+pub fn pack_all_in_one_exe_kernels(
+    base_exe: &Path,
+    out_exe: &Path,
+    c_db_path: Option<&Path>,
+    kernel_dirs: &[&Path],
+    zstd_level: i32,
+) -> Result<(u64, u64)> {
     if !base_exe.exists() {
         bail!("Base executable not found: {}", base_exe.display());
     }
-    if !kernel_dir.exists() {
-        bail!("Kernel directory not found: {}", kernel_dir.display());
+    if kernel_dirs.is_empty() {
+        bail!("At least one kernel directory is required");
     }
-    let kernel_name = kernel_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow::anyhow!("Invalid kernel directory name"))?;
+    for kdir in kernel_dirs {
+        if !kdir.exists() {
+            bail!("Kernel directory not found: {}", kdir.display());
+        }
+        let _ = kdir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid kernel directory name"))?;
+    }
 
     if let Some(parent) = out_exe.parent() {
         fs::create_dir_all(parent)?;
@@ -282,36 +306,66 @@ pub fn pack_all_in_one_exe(
         .large_file(true);
 
     let mut hasher = Sha256::new();
+    let mut chunk_buf = vec![0u8; 64 * 1024];
     {
         let writer = OffsetFileWriter::new(&mut out_file, pe_size)?;
         let mut zw = ZipWriter::new(writer);
 
         if let Some(cdb) = c_db_path.filter(|p| p.exists()) {
             zw.start_file("c.db", opts)?;
-            let bytes = fs::read(cdb)?;
-            hasher.update(&bytes);
-            zw.write_all(&bytes)?;
+            hasher.update(b"c.db\0");
+            let mut src = File::open(cdb)?;
+            loop {
+                let n = src.read(&mut chunk_buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk_buf[..n]);
+                zw.write_all(&chunk_buf[..n])?;
+            }
         }
 
-        for entry in WalkDir::new(kernel_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
+        let mut all_files: Vec<(String, PathBuf)> = Vec::new();
+        for &kernel_dir in kernel_dirs {
+            let kernel_name = kernel_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| anyhow::anyhow!("Invalid kernel directory name"))?;
+            for entry in WalkDir::new(kernel_dir).into_iter().filter_map(|e| e.ok()) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let rel = entry.path().strip_prefix(kernel_dir)?;
+                let arc = format!(
+                    "kernels/{kernel_name}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                );
+                all_files.push((arc, entry.path().to_path_buf()));
             }
-            let rel = entry.path().strip_prefix(kernel_dir)?;
-            let arc = format!("kernels/{kernel_name}/{}", rel.to_string_lossy().replace('\\', "/"));
+        }
+        all_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (arc, fpath) in all_files {
             zw.start_file(&arc, opts)?;
-            let mut src = File::open(entry.path())?;
-            io::copy(&mut src, &mut zw)?;
             hasher.update(arc.as_bytes());
-            if let Ok(meta) = entry.metadata() {
-                hasher.update(meta.len().to_le_bytes());
+            hasher.update(b"\0");
+            let mut src = File::open(&fpath)?;
+            loop {
+                let n = src.read(&mut chunk_buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk_buf[..n]);
+                zw.write_all(&chunk_buf[..n])?;
             }
         }
         zw.finish()?;
     }
 
     let after_zip = out_file.seek(SeekFrom::End(0))?;
-    let payload_len = after_zip - pe_size;
+    let payload_len = after_zip
+        .checked_sub(pe_size)
+        .ok_or_else(|| anyhow::anyhow!("overlay size underflow"))?;
     let digest = hasher.finalize();
     let bundle_id = u64::from_le_bytes(digest[0..8].try_into().unwrap());
 
@@ -323,4 +377,56 @@ pub fn pack_all_in_one_exe(
 
     let total_size = out_file.seek(SeekFrom::End(0))?;
     Ok((payload_len, total_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trailer_checked_overflow_and_content_hashing_multi_kernel() {
+        let tmp = std::env::temp_dir().join(format!("km_bndl_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Crafted trailer with payload_len = u64::MAX must return Ok(None), never overflow!
+        let bad_exe = tmp.join("bad_trailer.exe");
+        let mut raw = b"MZ_FAKE_PE".to_vec();
+        raw.extend_from_slice(&u64::MAX.to_le_bytes());
+        raw.extend_from_slice(&0x1234u64.to_le_bytes());
+        raw.extend_from_slice(MAGIC);
+        fs::write(&bad_exe, &raw).unwrap();
+        assert!(read_trailer(&bad_exe).unwrap().is_none());
+
+        // 2. Content-based bundle_id detects same-size byte modification & supports multi-kernel!
+        let base_exe = tmp.join("base.exe");
+        fs::write(&base_exe, b"MZ_BASE_EXE_BYTES").unwrap();
+        let cdb = tmp.join("c.db");
+        fs::write(&cdb, b"CDB_V1").unwrap();
+        let k1 = tmp.join("chroma-158");
+        let k2 = tmp.join("junglefox-158");
+        fs::create_dir_all(k1.join("browser")).unwrap();
+        fs::create_dir_all(k2.join("browser")).unwrap();
+        fs::write(k1.join("browser/chrome.exe"), b"AAAA").unwrap();
+        fs::write(k2.join("browser/firefox.exe"), b"FFFF").unwrap();
+
+        let out1 = tmp.join("out1.exe");
+        pack_all_in_one_exe_kernels(&base_exe, &out1, Some(&cdb), &[&k1, &k2], 1).unwrap();
+        let (_, _, id1) = read_trailer(&out1).unwrap().unwrap();
+
+        // Mutate chrome.exe with SAME length (4 bytes: AAAA -> BBBB) -> bundle_id MUST change!
+        fs::write(k1.join("browser/chrome.exe"), b"BBBB").unwrap();
+        let out2 = tmp.join("out2.exe");
+        pack_all_in_one_exe_kernels(&base_exe, &out2, Some(&cdb), &[&k1, &k2], 1).unwrap();
+        let (_, _, id2) = read_trailer(&out2).unwrap().unwrap();
+        assert_ne!(id1, id2, "same-size content change must produce distinct bundle_id");
+
+        // Extract and verify both kernels exist
+        let cache = tmp.join("cache");
+        let ext = ensure_bundle_from_exe(&out2, Some(&cache)).unwrap().unwrap();
+        assert!(ext.extracted_now);
+        assert!(ext.root_dir.join("kernels/chroma-158/browser/chrome.exe").exists());
+        assert!(ext.root_dir.join("kernels/junglefox-158/browser/firefox.exe").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

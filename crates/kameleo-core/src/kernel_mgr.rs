@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::config::EngineConfig;
+use crate::config::{kernel_dir_sort_key, EngineConfig};
 
 /// Reject UNC / network / device paths (`\\server\share`, `//server/share`, `\\?\UNC\...`, `\\.\...`)
 /// BEFORE any filesystem syscall (`exists`/`metadata`/`open`) to prevent Windows SMB/NTLM leaks.
@@ -60,47 +60,75 @@ fn sanitize_kernel_stem(raw: &str) -> Result<String> {
     Ok(stem)
 }
 
-fn ensure_chroma_kernel_id(raw_id: &str) -> String {
-    if raw_id.starts_with("chroma-") {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KernelEngine {
+    Chroma,
+    Junglefox,
+}
+
+fn ensure_kernel_id_prefix(raw_id: &str, engine: KernelEngine) -> String {
+    let prefix = match engine {
+        KernelEngine::Chroma => "chroma-",
+        KernelEngine::Junglefox => "junglefox-",
+    };
+    if raw_id.starts_with(prefix) {
         raw_id.to_string()
     } else {
-        format!("chroma-{raw_id}")
+        format!("{prefix}{raw_id}")
+    }
+}
+
+fn detect_dir_engine(dir: &Path) -> Option<KernelEngine> {
+    let bdir = dir.join("browser");
+    if bdir.join("chrome.exe").is_file() {
+        Some(KernelEngine::Chroma)
+    } else if bdir.join("firefox.exe").is_file() {
+        Some(KernelEngine::Junglefox)
+    } else {
+        None
     }
 }
 
 /// Resolve the true kernel root inside a staging directory, unwrapping a top-level folder
-/// when the `.7z` archive itself wraps `chroma-xxx/browser/chrome.exe` (preventing double nesting)
-/// and ensuring the installed folder ID starts with `chroma-` so `list_installed_kernels` discovers it.
+/// when the `.7z` archive itself wraps `chroma-xxx/browser/chrome.exe` or `junglefox-xxx/browser/firefox.exe`
+/// (preventing double nesting) and ensuring the installed folder ID starts with `chroma-` or `junglefox-`.
+/// Strictly requires an actual `browser/chrome.exe` or `browser/firefox.exe` executable.
 fn unwrap_staged_kernel_root(staging_dir: &Path, archive_stem: &str) -> Result<(PathBuf, String)> {
-    if staging_dir.join("browser").join("chrome.exe").exists() {
-        return Ok((staging_dir.to_path_buf(), ensure_chroma_kernel_id(archive_stem)));
+    if let Some(eng) = detect_dir_engine(staging_dir) {
+        return Ok((
+            staging_dir.to_path_buf(),
+            ensure_kernel_id_prefix(archive_stem, eng),
+        ));
     }
     let dir_entries: Vec<PathBuf> = fs::read_dir(staging_dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
-    let kernel_dirs: Vec<&PathBuf> = dir_entries
+    let kernel_dirs: Vec<(&PathBuf, KernelEngine)> = dir_entries
         .iter()
-        .filter(|d| d.join("browser").join("chrome.exe").exists() || d.join("browser").is_dir())
+        .filter_map(|d| detect_dir_engine(d).map(|eng| (d, eng)))
         .collect();
     if kernel_dirs.len() == 1 {
-        let single_dir = kernel_dirs[0];
+        let (single_dir, eng) = kernel_dirs[0];
         let child_name = single_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(archive_stem);
-        let final_id = if child_name.starts_with("chroma-") {
-            sanitize_kernel_stem(child_name).unwrap_or_else(|_| ensure_chroma_kernel_id(archive_stem))
+        let prefix = match eng {
+            KernelEngine::Chroma => "chroma-",
+            KernelEngine::Junglefox => "junglefox-",
+        };
+        let final_id = if child_name.starts_with(prefix) {
+            sanitize_kernel_stem(child_name)
+                .unwrap_or_else(|_| ensure_kernel_id_prefix(archive_stem, eng))
         } else {
-            ensure_chroma_kernel_id(archive_stem)
+            ensure_kernel_id_prefix(archive_stem, eng)
         };
         return Ok((single_dir.clone(), final_id));
     }
-    if staging_dir.join("browser").is_dir() {
-        return Ok((staging_dir.to_path_buf(), ensure_chroma_kernel_id(archive_stem)));
-    }
     bail!(
-        "Archive does not contain a valid Chroma kernel layout (missing browser/chrome.exe)"
+        "Archive does not contain a valid Chroma or Junglefox kernel layout (missing browser/chrome.exe or browser/firefox.exe)"
     );
 }
 
@@ -108,6 +136,7 @@ fn unwrap_staged_kernel_root(staging_dir: &Path, archive_stem: &str) -> Result<(
 #[serde(rename_all = "camelCase")]
 pub struct KernelInfo {
     pub id: String,
+    pub engine: String,
     pub platform: String,
     pub browser_product: String,
     pub major_version: u32,
@@ -142,6 +171,22 @@ pub fn read_kernel_version_from_chrome_exe(chrome_exe: &Path) -> Option<(u32, St
     Some((major, full_ver))
 }
 
+/// Read the exact Junglefox (Firefox) `(major, full_version)` from `browser/application.ini` next to `firefox.exe`.
+pub fn read_kernel_version_from_firefox_exe(firefox_exe: &Path) -> Option<(u32, String)> {
+    let browser_dir = firefox_exe.parent()?;
+    let ini = fs::read_to_string(browser_dir.join("application.ini")).ok()?;
+    for line in ini.lines() {
+        if let Some(ver) = line.trim().strip_prefix("Version=") {
+            let clean = ver.trim();
+            let major = clean.split('.').next()?.parse::<u32>().ok()?;
+            if major > 0 {
+                return Some((major, clean.to_string()));
+            }
+        }
+    }
+    None
+}
+
 /// Detect the active installed Chroma kernel's exact `(major, full_version)` from its manifest.
 pub fn detect_active_kernel_version(config: &EngineConfig, kernel_id: Option<&str>) -> (u32, String) {
     if let Some(exe) = config.find_chrome_exe(kernel_id) {
@@ -149,47 +194,77 @@ pub fn detect_active_kernel_version(config: &EngineConfig, kernel_id: Option<&st
             return ver;
         }
     }
-    (156, "156.0.8078.36".into())
+    (158, "158.0.8127.37".into())
+}
+
+/// Detect the active installed kernel version matching the requested browser product
+/// (`firefox` -> Junglefox `application.ini`, `safari` -> Safari `27.0.1`, `chrome`/`edge` -> Chroma `.manifest`).
+pub fn detect_active_kernel_version_for_product(
+    config: &EngineConfig,
+    browser_product: &str,
+    kernel_id: Option<&str>,
+) -> (u32, String) {
+    match browser_product.trim().to_ascii_lowercase().as_str() {
+        "firefox" => {
+            if let Some(exe) = config.find_firefox_exe(kernel_id) {
+                if let Some(ver) = read_kernel_version_from_firefox_exe(&exe) {
+                    return ver;
+                }
+            }
+            (158, "158.0".into())
+        }
+        "safari" => (27, "27.0.1".into()),
+        _ => detect_active_kernel_version(config, kernel_id),
+    }
 }
 
 pub fn list_installed_kernels(config: &EngineConfig) -> Vec<KernelInfo> {
-    let mut out = Vec::new();
-    if !config.kernels_dir.exists() {
-        return out;
-    }
-    let mut dirs: Vec<_> = fs::read_dir(&config.kernels_dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("chroma-"))
-                    .unwrap_or(false)
-        })
-        .collect();
-    dirs.sort();
-    dirs.reverse();
+    list_installed_kernels_fast(config, true)
+}
 
-    for kdir in dirs {
-        let browser_dir = kdir.join("browser");
-        let exe = browser_dir.join("chrome.exe");
-        if !exe.exists() {
+/// Discover installed Chroma & Junglefox kernels. When `include_size` is false (e.g. `/api/health`),
+/// skips the expensive recursive `WalkDir` size scan to keep health probes sub-millisecond.
+pub fn list_installed_kernels_fast(config: &EngineConfig, include_size: bool) -> Vec<KernelInfo> {
+    let mut chroma_dirs: Vec<PathBuf> = Vec::new();
+    let mut junglefox_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for root in config.kernel_search_roots() {
+        if !root.exists() {
             continue;
         }
-        let full_ver = fs::read_dir(&browser_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("manifest"))
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            .unwrap_or_default();
-        let major = full_ver
-            .split('.')
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("chroma-") && p.join("browser").join("chrome.exe").exists() {
+                if seen_ids.insert(name.to_string()) {
+                    chroma_dirs.push(p);
+                }
+            } else if name.starts_with("junglefox-") && p.join("browser").join("firefox.exe").exists() {
+                if seen_ids.insert(name.to_string()) {
+                    junglefox_dirs.push(p);
+                }
+            }
+        }
+    }
+
+    // Sort each engine by real semantic version descending, with Chroma kernels listed first
+    // so `kernels[0]` stays the active latest Chroma kernel for backward compatibility.
+    chroma_dirs.sort_by_key(|d| kernel_dir_sort_key(d));
+    chroma_dirs.reverse();
+    junglefox_dirs.sort_by_key(|d| kernel_dir_sort_key(d));
+    junglefox_dirs.reverse();
+
+    let mut out = Vec::new();
+    for kdir in chroma_dirs {
+        let exe = kdir.join("browser").join("chrome.exe");
+        let (major, full_ver) =
+            read_kernel_version_from_chrome_exe(&exe).unwrap_or((0, String::new()));
         let id = kdir
             .file_name()
             .and_then(|s| s.to_str())
@@ -197,12 +272,34 @@ pub fn list_installed_kernels(config: &EngineConfig) -> Vec<KernelInfo> {
             .to_string();
         out.push(KernelInfo {
             id,
+            engine: "chroma".into(),
             platform: "windows".into(),
             browser_product: "chrome".into(),
             major_version: major,
             full_version: full_ver,
             exe_path: exe.to_string_lossy().into_owned(),
-            size_mb: dir_size_mb(&kdir),
+            size_mb: if include_size { dir_size_mb(&kdir) } else { 0.0 },
+            is_installed: true,
+        });
+    }
+    for kdir in junglefox_dirs {
+        let exe = kdir.join("browser").join("firefox.exe");
+        let (major, full_ver) =
+            read_kernel_version_from_firefox_exe(&exe).unwrap_or((0, String::new()));
+        let id = kdir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("junglefox")
+            .to_string();
+        out.push(KernelInfo {
+            id,
+            engine: "junglefox".into(),
+            platform: "windows".into(),
+            browser_product: "firefox".into(),
+            major_version: major,
+            full_version: full_ver,
+            exe_path: exe.to_string_lossy().into_owned(),
+            size_mb: if include_size { dir_size_mb(&kdir) } else { 0.0 },
             is_installed: true,
         });
     }
@@ -243,12 +340,20 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
     let canonical_staging = staging.canonicalize()?;
 
     const MAX_KERNEL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB safety cap
+    const MAX_KERNEL_ENTRIES: usize = 50_000;
     let mut total_written: u64 = 0;
+    let mut entry_count: usize = 0;
 
     sevenz_rust::decompress_file_with_extract_fn(
         archive_path,
         &canonical_staging,
         |entry, reader, dest| {
+            entry_count += 1;
+            if entry_count > MAX_KERNEL_ENTRIES {
+                return Err(sevenz_rust::Error::Other(
+                    format!("7z kernel archive exceeded {MAX_KERNEL_ENTRIES} entry count safety cap").into(),
+                ));
+            }
             let rel_name = entry.name();
             let has_unsafe_comp = Path::new(rel_name).components().any(|c| {
                 matches!(
@@ -256,7 +361,58 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
                     Component::ParentDir | Component::RootDir | Component::Prefix(_)
                 )
             });
+            let has_illegal_win_seg = rel_name.split(['/', '\\']).any(|seg| {
+                if seg.is_empty() {
+                    return false;
+                }
+                if seg.ends_with('.')
+                    || seg.ends_with(' ')
+                    || seg.chars().any(|c| {
+                        c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                    })
+                {
+                    return true;
+                }
+                let stem = seg
+                    .trim_end_matches(['.', ' '])
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(' ')
+                    .to_ascii_uppercase();
+                matches!(
+                    stem.as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "CONIN$"
+                        | "CONOUT$"
+                        | "CLOCK$"
+                        | "COM0"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT0"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                )
+            });
             if has_unsafe_comp
+                || has_illegal_win_seg
                 || rel_name.starts_with('/')
                 || rel_name.starts_with('\\')
                 || rel_name.contains(':')
@@ -345,6 +501,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("km_kmgr_{}", Uuid::new_v4()));
         let mut cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
         cfg.kernels_dir = tmp.join("kernels");
+        cfg.fallback_kernels_dir = None;
         fs::create_dir_all(&cfg.kernels_dir).unwrap();
 
         // 1. Corrupt .7z archive must fail cleanly and leave ZERO dirty dirs in kernels_dir
@@ -402,6 +559,20 @@ mod tests {
             assert_eq!(res2["id"], "chroma-my-custom-156");
             assert_eq!(list_installed_kernels(&cfg).len(), 1);
         }
+
+        // 4b. Empty `browser/` directory WITHOUT `chrome.exe` or `firefox.exe` MUST be rejected!
+        let staged_empty = tmp.join("staged_empty");
+        fs::create_dir_all(staged_empty.join("chroma-158").join("browser")).unwrap();
+        assert!(
+            unwrap_staged_kernel_root(&staged_empty, "chroma-158").is_err(),
+            "empty browser/ dir without chrome.exe or firefox.exe must be rejected"
+        );
+        let staged_root_empty = tmp.join("staged_root_empty");
+        fs::create_dir_all(staged_root_empty.join("browser")).unwrap();
+        assert!(
+            unwrap_staged_kernel_root(&staged_root_empty, "chroma-158").is_err(),
+            "root browser/ dir without executable must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -336,12 +336,22 @@ def run_round2():
             req_json(base, "DELETE", f"/api/profiles/{pid_edge}")
 
         expected_wgpu = p_edge["fingerprint"]["webGPUAdapterInfo"]
+        kernels_resp = req_json(base, "GET", "/api/kernels")["kernels"]
+        active_chroma = next((k for k in kernels_resp if k.get("engine", "chroma") != "junglefox"), kernels_resp[0])
+        exp_major = int(active_chroma["majorVersion"])
+        exp_full = str(active_chroma["fullVersion"])
+        greasy_chars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_']
+        greased_vers = ['8', '99', '24']
+        exp_grease = {
+            "brand": f"Not{greasy_chars[exp_major % len(greasy_chars)]}A{greasy_chars[(exp_major + 1) % len(greasy_chars)]}Brand",
+            "version": greased_vers[exp_major % len(greased_vers)],
+        }
         edge_brand_ok = (
-            "Edg/156.0.0.0" in d_edge["ua"]
+            f"Edg/{exp_major}.0.0.0" in d_edge["ua"]
             and hdrs_e.get("user-agent") == d_edge["ua"]
-            and {"brand": "Microsoft Edge", "version": "156"} in d_edge["brands"]
-            and {"brand": "Not:A-Brand", "version": "8"} in d_edge["brands"]
-            and d_edge["hi"]["uaFullVersion"] == "156.0.8078.36"
+            and {"brand": "Microsoft Edge", "version": str(exp_major)} in d_edge["brands"]
+            and exp_grease in d_edge["brands"]
+            and d_edge["hi"]["uaFullVersion"] == exp_full
         )
         wgpu_actual = d_edge.get("wgpu") or {}
         wgpu_ok = (
@@ -351,7 +361,7 @@ def run_round2():
                 and wgpu_actual.get("dev") == expected_wgpu["device"]
             )
         )
-        check("Edge-156", "Live Edge 156 UA + HTTP header + Microsoft Edge Client Hints + GREASE exact",
+        check(f"Edge-{exp_major}", f"Live Edge {exp_major} UA + HTTP header + Microsoft Edge Client Hints + GREASE exact",
               edge_brand_ok, f"ua={d_edge['ua']!r}, brands={d_edge['brands']}, full={d_edge['hi']['uaFullVersion']!r}")
         check("WebGPU-Live", "Live WebGPU adapter.info matches profile PCI device & vendor (or headless null)",
               wgpu_ok, f"actual={wgpu_actual}, expected={{'vendor':{expected_wgpu['vendor']!r}, 'device':{expected_wgpu['device']!r}}}")

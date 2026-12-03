@@ -45,26 +45,46 @@ async fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--pack-bundle") {
-        // Usage: kameleo-engine.exe --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level]
+        // Usage: kameleo-engine.exe --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level] [extra_kernel_dir...]
         if args.len() < 6 {
-            anyhow::bail!("Usage: --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level]");
+            anyhow::bail!(
+                "Usage: --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level] [extra_kernel_dir...]"
+            );
         }
         let base_exe = PathBuf::from(&args[2]);
         let out_exe = PathBuf::from(&args[3]);
         let c_db = PathBuf::from(&args[4]);
-        let kernel_dir = PathBuf::from(&args[5]);
-        let level: i32 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(6);
+        let mut kernel_dirs = vec![PathBuf::from(&args[5])];
+        let mut level: i32 = 6;
+        if let Some(a6) = args.get(6) {
+            if let Ok(parsed) = a6.parse::<i32>() {
+                level = parsed;
+                for extra in args.iter().skip(7) {
+                    if !extra.trim().is_empty() {
+                        kernel_dirs.push(PathBuf::from(extra));
+                    }
+                }
+            } else {
+                for extra in args.iter().skip(6) {
+                    if !extra.trim().is_empty() {
+                        kernel_dirs.push(PathBuf::from(extra));
+                    }
+                }
+            }
+        }
+        let kernel_refs: Vec<&std::path::Path> = kernel_dirs.iter().map(|p| p.as_path()).collect();
         let t0 = std::time::Instant::now();
-        let (payload_len, total_len) = kameleo_core::bundle::pack_all_in_one_exe(
+        let (payload_len, total_len) = kameleo_core::bundle::pack_all_in_one_exe_kernels(
             &base_exe,
             &out_exe,
             Some(c_db.as_path()),
-            &kernel_dir,
+            &kernel_refs,
             level,
         )?;
         println!(
-            "Packed {} in {:.2}s (embedded payload={:.2} MB, total exe={:.2} MB)",
+            "Packed {} ({} kernel(s)) in {:.2}s (embedded payload={:.2} MB, total exe={:.2} MB)",
             out_exe.display(),
+            kernel_refs.len(),
             t0.elapsed().as_secs_f64(),
             payload_len as f64 / (1024.0 * 1024.0),
             total_len as f64 / (1024.0 * 1024.0),

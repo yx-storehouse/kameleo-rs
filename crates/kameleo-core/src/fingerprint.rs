@@ -1082,10 +1082,55 @@ fn curated_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str)] 
     }
 }
 
+fn curated_firefox_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str)] {
+    match os_family {
+        "macos" => &[
+            ("Apple", "Apple M3, or similar"),
+            ("Apple", "Apple M2, or similar"),
+            ("Apple", "Apple M1, or similar"),
+            ("Apple", "Apple M1 Pro, or similar"),
+            ("Intel Inc.", "Intel(R) Iris(TM) Plus Graphics, or similar"),
+        ],
+        "linux" => &[
+            ("Intel", "Mesa Intel(R) Iris(R) Xe Graphics (ADL GT2), or similar"),
+            ("Intel", "Mesa Intel(R) UHD Graphics 630 (CML GT2), or similar"),
+            ("AMD", "AMD Radeon RX 6700 XT (radeonsi, navi22), or similar"),
+            ("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"),
+        ],
+        _ => &[
+            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
+        ],
+    }
+}
+
 fn fallback_gpu(os_family: &str, rng: &mut StdRng) -> (String, String) {
     let pool = curated_gpu_pool(os_family);
     let (v, r) = pool[rng.gen_range(0..pool.len())];
     (v.to_string(), r.to_string())
+}
+
+fn pick_gpu_for_browser(
+    c_db_path: Option<&Path>,
+    os_family: &str,
+    browser_product: &str,
+    rng: &mut StdRng,
+) -> (String, String) {
+    if browser_product == "safari" {
+        return ("Apple Inc.".to_string(), "Apple GPU".to_string());
+    }
+    if browser_product == "firefox" {
+        let pool = curated_firefox_gpu_pool(os_family);
+        let (v, r) = pool[rng.gen_range(0..pool.len())];
+        return (v.to_string(), r.to_string());
+    }
+    pick_gpu(c_db_path, os_family, rng)
 }
 
 fn pick_gpu(c_db_path: Option<&Path>, os_family: &str, rng: &mut StdRng) -> (String, String) {
@@ -1131,8 +1176,8 @@ impl Default for GenerateFpParams {
             device_type: "desktop".into(),
             os_family: "windows".into(),
             browser_product: "chrome".into(),
-            major_version: 156,
-            full_version: "156.0.8078.36".into(),
+            major_version: 158,
+            full_version: "158.0.8127.37".into(),
             language: "en-US".into(),
             languages: None,
             timezone: "America/New_York".into(),
@@ -1160,18 +1205,32 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
     if browser_product.is_empty() {
         browser_product = "chrome".into();
     }
-    if device_type == "mobile" && os_family != "android" && os_family != "ios" {
+    // Enforce browser-OS coherence matching official Kameleo v5.5.0
+    if browser_product == "safari" {
+        os_family = "macos".into();
+        device_type = "desktop".into();
+    } else if browser_product == "firefox" {
+        device_type = "desktop".into();
+        if os_family == "android" || os_family == "ios" {
+            os_family = "windows".into();
+        }
+    } else if device_type == "mobile" && os_family != "android" && os_family != "ios" {
         os_family = "android".into();
     }
 
-    let (gpu_vendor, gpu_renderer) = pick_gpu(c_db_path, &os_family, &mut rng);
+    let (gpu_vendor, gpu_renderer) =
+        pick_gpu_for_browser(c_db_path, &os_family, &browser_product, &mut rng);
     let webgpu = infer_webgpu_from_webgl(&gpu_vendor, &gpu_renderer);
 
-    let (platform_str, os_ver, ua_os, ch_platform, ch_arch, ch_model, mobile, dpr, w, h, aw, ah, cd, hw, mem, touch, dev_name): (
+    let (platform_str, os_ver, ua_os, ch_platform, ch_arch, ch_model, mobile, dpr, w, h, aw, ah, cd, hw, mem, touch, mut dev_name): (
         &str, String, String, &str, &str, String, bool, f64, u32, u32, u32, u32, u32, u32, f64, u32, String
     ) = match os_family.as_str() {
         "macos" => {
-            let ver = ["14.5.0", "14.6.1", "15.1.0", "15.3.1"][rng.gen_range(0..4)].to_string();
+            let ver = if browser_product == "safari" {
+                "10.15.7.0".to_string()
+            } else {
+                ["14.5.0", "14.6.1", "15.1.0", "15.3.1"][rng.gen_range(0..4)].to_string()
+            };
             let arch = if gpu_renderer.contains("Apple M") || gpu_renderer.contains("Apple GPU") {
                 "arm"
             } else {
@@ -1219,38 +1278,124 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
             )
         }
     };
+    if browser_product == "safari" && dev_name.is_empty() {
+        dev_name = "Mac".into();
+    }
 
     let fonts = sample_os_fonts(&os_family, &os_ver, &mut rng);
 
-    let major_s = p.major_version.to_string();
-    let full_v = if p.full_version.trim().is_empty() {
-        format!("{major_s}.0.0.0")
-    } else {
-        p.full_version.clone()
-    };
-    let ua_reduced_os = if mobile && os_family == "android" {
-        "Linux; Android 10; K".to_string()
-    } else {
-        ua_os.clone()
-    };
-    let mobile_tok = if mobile { " Mobile" } else { "" };
-    let (brand_list, brand_full_list) =
-        build_chromium_brand_lists(p.major_version, &full_v, &browser_product);
-    let (ua_full, ua_reduced) = if browser_product == "edge" {
-        let edg_tok = if mobile && os_family == "android" { "EdgA" } else { "Edg" };
-        (
-            format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36 {edg_tok}/{full_v}"),
-            format!("Mozilla/5.0 ({ua_reduced_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_s}.0.0.0{mobile_tok} Safari/537.36 {edg_tok}/{major_s}.0.0.0"),
-        )
-    } else {
-        (
-            format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36"),
-            format!("Mozilla/5.0 ({ua_reduced_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_s}.0.0.0{mobile_tok} Safari/537.36"),
-        )
+    let os_cpu = match os_family.as_str() {
+        "macos" => "Intel Mac OS X 10.15",
+        "linux" => "Linux x86_64",
+        _ => "Windows NT 10.0; Win64; x64",
     };
 
+    let (eff_major, full_v, ua_full, ua_reduced, ua_metadata, has_screen_details, nav_caps, dev_mem_val) =
+        if browser_product == "firefox" {
+            let ff_major = if p.major_version == 0 { 158 } else { p.major_version };
+            let ff_full = format!("{ff_major}.0");
+            let ff_os_tok = match os_family.as_str() {
+                "macos" => "Macintosh; Intel Mac OS X 10.15",
+                "linux" => "X11; Linux x86_64",
+                _ => "Windows NT 10.0; Win64; x64",
+            };
+            let ua = format!("Mozilla/5.0 ({ff_os_tok}; rv:{ff_major}.0) Gecko/20100101 Firefox/{ff_major}.0");
+            (
+                ff_major,
+                ff_full,
+                ua.clone(),
+                ua,
+                Value::Null,
+                false,
+                json!({"hasConnection": false, "hasGetBattery": false, "devicePosture": false, "bluetooth": "no-api"}),
+                Value::Null,
+            )
+        } else if browser_product == "safari" {
+            let saf_major = if p.major_version == 0 || p.major_version >= 100 {
+                27
+            } else {
+                p.major_version
+            };
+            let full_major = p
+                .full_version
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok());
+            let saf_full = if p.major_version == 0
+                || p.major_version >= 100
+                || p.full_version.trim().is_empty()
+                || full_major != Some(saf_major)
+            {
+                format!("{saf_major}.0.1")
+            } else {
+                p.full_version.clone()
+            };
+            let ua = format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Safari/605.1.15");
+            (
+                saf_major,
+                saf_full,
+                ua.clone(),
+                ua,
+                Value::Null,
+                false,
+                json!({"hasConnection": false, "hasGetBattery": false, "devicePosture": false, "bluetooth": "no-api"}),
+                Value::Null,
+            )
+        } else {
+            let major_s = p.major_version.to_string();
+            let full_v = if p.full_version.trim().is_empty() {
+                format!("{major_s}.0.0.0")
+            } else {
+                p.full_version.clone()
+            };
+            let ua_reduced_os = if mobile && os_family == "android" {
+                "Linux; Android 10; K".to_string()
+            } else {
+                ua_os.clone()
+            };
+            let mobile_tok = if mobile { " Mobile" } else { "" };
+            let (brand_list, brand_full_list) =
+                build_chromium_brand_lists(p.major_version, &full_v, &browser_product);
+            let (ua_full, ua_reduced) = if browser_product == "edge" {
+                let edg_tok = if mobile && os_family == "android" { "EdgA" } else { "Edg" };
+                (
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36 {edg_tok}/{full_v}"),
+                    format!("Mozilla/5.0 ({ua_reduced_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_s}.0.0.0{mobile_tok} Safari/537.36 {edg_tok}/{major_s}.0.0.0"),
+                )
+            } else {
+                (
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36"),
+                    format!("Mozilla/5.0 ({ua_reduced_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_s}.0.0.0{mobile_tok} Safari/537.36"),
+                )
+            };
+            let meta = json!({
+                "brandVersionList": brand_list,
+                "brandFullVersionList": brand_full_list,
+                "formFactors": if mobile { json!(["Mobile"]) } else { json!(["Desktop"]) },
+                "fullVersion": full_v,
+                "platform": ch_platform,
+                "platformVersion": os_ver,
+                "architecture": ch_arch,
+                "model": ch_model,
+                "mobile": mobile,
+                "bitness": "64",
+                "wow64": false
+            });
+            (
+                p.major_version,
+                full_v,
+                ua_full,
+                ua_reduced,
+                meta,
+                true,
+                json!({"hasConnection": true, "hasGetBattery": true, "devicePosture": true, "bluetooth": "available"}),
+                json!(mem),
+            )
+        };
+
     let fp_hash = Sha256::digest(
-        format!("{ua_os}|{gpu_renderer}|{w}x{h}|{}", rng.gen::<u64>()).as_bytes(),
+        format!("{ua_os}|{browser_product}|{gpu_renderer}|{w}x{h}|{}", rng.gen::<u64>()).as_bytes(),
     );
     let fp_id = fp_hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let lang = if p.language.is_empty() {
@@ -1272,25 +1417,14 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
         "id": fp_id,
         "version": "1.0",
         "device": {"type": device_type, "name": dev_name},
-        "os": {"family": os_family, "version": os_ver, "platform": platform_str},
-        "browser": {"product": browser_product, "major": p.major_version, "version": full_v},
+        "os": {"family": os_family, "version": os_ver, "platform": platform_str, "osCpu": os_cpu},
+        "browser": {"product": browser_product, "major": eff_major, "version": full_v},
         "userAgent": {
             "full": ua_full,
             "reduced": ua_reduced,
-            "metadata": {
-                "brandVersionList": brand_list,
-                "brandFullVersionList": brand_full_list,
-                "formFactors": if mobile { json!(["Mobile"]) } else { json!(["Desktop"]) },
-                "fullVersion": full_v,
-                "platform": ch_platform,
-                "platformVersion": os_ver,
-                "architecture": ch_arch,
-                "model": ch_model,
-                "mobile": mobile,
-                "bitness": "64",
-                "wow64": false
-            }
+            "metadata": ua_metadata
         },
+        "navigator": nav_caps,
         "webglMeta": {"vendor": gpu_vendor, "renderer": gpu_renderer},
         "webGPUAdapterInfo": webgpu,
         "screen": {
@@ -1301,10 +1435,10 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
             "colorDepth": cd,
             "isExtended": false,
             "devicePixelRatio": dpr,
-            "hasScreenDetails": true
+            "hasScreenDetails": has_screen_details
         },
         "hardwareConcurrency": hw,
-        "deviceMemory": mem,
+        "deviceMemory": dev_mem_val,
         "maxTouchPoints": touch,
         "fonts": fonts,
         "language": lang,
@@ -1323,6 +1457,24 @@ pub fn search_c_db_fingerprints(
     limit: usize,
     major_version: u32,
 ) -> Vec<Value> {
+    let default_full = if browser_product
+        .map(|b| b.eq_ignore_ascii_case("firefox"))
+        .unwrap_or(false)
+    {
+        format!("{major_version}.0")
+    } else if browser_product
+        .map(|b| b.eq_ignore_ascii_case("safari"))
+        .unwrap_or(false)
+    {
+        let saf_major = if major_version == 0 || major_version >= 100 {
+            27
+        } else {
+            major_version
+        };
+        format!("{saf_major}.0.1")
+    } else {
+        format!("{major_version}.0.8127.37")
+    };
     search_c_db_fingerprints_with_version(
         c_db_path,
         device_type,
@@ -1331,7 +1483,7 @@ pub fn search_c_db_fingerprints(
         query,
         limit,
         major_version,
-        &format!("{major_version}.0.8078.36"),
+        &default_full,
     )
 }
 
@@ -1345,11 +1497,92 @@ pub fn search_c_db_fingerprints_with_version(
     major_version: u32,
     full_version: &str,
 ) -> Vec<Value> {
-    let catalog = c_db_path.map(load_visitor_catalog).unwrap_or_default();
     let q = query.unwrap_or("").trim().to_ascii_lowercase();
     let dt = device_type.unwrap_or("").trim().to_ascii_lowercase();
     let osf = os_family.unwrap_or("").trim().to_ascii_lowercase();
     let bp = browser_product.unwrap_or("").trim().to_ascii_lowercase();
+
+    // Dedicated Firefox & Safari search branches so default Chrome/Edge search never leaks non-Chromium rows
+    if bp == "firefox" {
+        let mut results = Vec::new();
+        let os_list: Vec<&str> = if !osf.is_empty() && matches!(osf.as_str(), "windows" | "macos" | "linux") {
+            vec![osf.as_str()]
+        } else {
+            vec!["windows", "macos", "linux"]
+        };
+        let mut idx = 0usize;
+        for &c_os in &os_list {
+            for &(v, r) in curated_firefox_gpu_pool(c_os) {
+                if !q.is_empty() && !format!("firefox {c_os} {v} {r}").to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                let mut fp = generate_fingerprint(
+                    None,
+                    GenerateFpParams {
+                        device_type: "desktop".into(),
+                        os_family: c_os.into(),
+                        browser_product: "firefox".into(),
+                        major_version,
+                        full_version: full_version.to_string(),
+                        seed: Some(format!("firefox|{c_os}|{r}|{idx}")),
+                        ..Default::default()
+                    },
+                );
+                fp["webglMeta"] = json!({"vendor": v, "renderer": r});
+                results.push(fp);
+                idx += 1;
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+        return results;
+    }
+    if bp == "safari" {
+        if (!osf.is_empty() && osf != "macos") || dt == "mobile" {
+            return Vec::new();
+        }
+        let saf_major = if major_version == 0 || major_version >= 100 {
+            27
+        } else {
+            major_version
+        };
+        let full_major = full_version
+            .trim()
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
+        let saf_full = if major_version == 0
+            || major_version >= 100
+            || full_version.trim().is_empty()
+            || full_major != Some(saf_major)
+        {
+            format!("{saf_major}.0.1")
+        } else {
+            full_version.to_string()
+        };
+        let mut results = Vec::new();
+        for idx in 0..limit.min(8) {
+            if !q.is_empty() && !"safari macos apple gpu".contains(&q) {
+                break;
+            }
+            results.push(generate_fingerprint(
+                None,
+                GenerateFpParams {
+                    device_type: "desktop".into(),
+                    os_family: "macos".into(),
+                    browser_product: "safari".into(),
+                    major_version: saf_major,
+                    full_version: saf_full.clone(),
+                    seed: Some(format!("safari|macos|{saf_major}|{idx}")),
+                    ..Default::default()
+                },
+            ));
+        }
+        return results;
+    }
+
+    let catalog = c_db_path.map(load_visitor_catalog).unwrap_or_default();
 
     let mut candidates: Vec<VisitorEntry> = catalog
         .into_iter()
@@ -1606,5 +1839,35 @@ mod tests {
         assert_eq!(build_default_languages("fr"), "fr");
         assert_eq!(build_default_languages("fr-FR"), "fr-FR,fr");
         assert_eq!(build_default_languages("en-US"), "en-US,en");
+
+        // Safari search honors caller-specified major/full version (including Safari 15.x!) instead of hardcoding 27/27.0.1
+        let saf18 = search_c_db_fingerprints_with_version(
+            None,
+            None,
+            Some("macos"),
+            Some("safari"),
+            None,
+            2,
+            18,
+            "18.3",
+        );
+        assert_eq!(saf18.len(), 2);
+        assert_eq!(saf18[0].pointer("/browser/major").and_then(Value::as_u64), Some(18));
+        assert_eq!(saf18[0].pointer("/browser/version").and_then(Value::as_str), Some("18.3"));
+        assert!(saf18[0].pointer("/userAgent/full").and_then(Value::as_str).unwrap().contains("Version/18.3 Safari/605.1.15"));
+
+        let saf15 = search_c_db_fingerprints_with_version(
+            None,
+            None,
+            Some("macos"),
+            Some("safari"),
+            None,
+            1,
+            15,
+            "15.6",
+        );
+        assert_eq!(saf15[0].pointer("/browser/major").and_then(Value::as_u64), Some(15));
+        assert_eq!(saf15[0].pointer("/browser/version").and_then(Value::as_str), Some("15.6"));
+        assert!(saf15[0].pointer("/userAgent/full").and_then(Value::as_str).unwrap().contains("Version/15.6 Safari/605.1.15"));
     }
 }

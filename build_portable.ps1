@@ -40,8 +40,63 @@ $cdbPath = Join-Path $RuntimeDir "c.db"
 $kernelsRoot = Join-Path $RuntimeDir "kernels"
 if (-not (Test-Path $cdbPath)) { throw "未在 $RuntimeDir 找到 c.db" }
 if (-not (Test-Path $kernelsRoot)) { throw "未在 $RuntimeDir 找到 kernels 目录" }
-$kernelDir = Get-ChildItem $kernelsRoot -Directory | Where-Object { $_.Name -like "chroma-*" } | Sort-Object Name -Descending | Select-Object -First 1
+
+function Get-KernelSortKey {
+    param([System.IO.DirectoryInfo]$Dir)
+    $ver = $null
+    $browserDir = Join-Path $Dir.FullName "browser"
+    $isJunglefox = $Dir.Name -like "junglefox-*"
+    if ($isJunglefox) {
+        foreach ($appIni in @((Join-Path $browserDir "application.ini"), (Join-Path $Dir.FullName "application.ini"))) {
+            if (Test-Path $appIni) {
+                $m = Select-String -Path $appIni -Pattern '^\s*Version\s*=\s*(.+)$' | Select-Object -First 1
+                if ($m) {
+                    $ver = $m.Matches[0].Groups[1].Value.Trim()
+                    break
+                }
+            }
+        }
+    }
+    if (-not $ver -and (Test-Path $browserDir)) {
+        $manifest = Get-ChildItem $browserDir -Filter "*.manifest" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($manifest) {
+            $ver = [System.IO.Path]::GetFileNameWithoutExtension($manifest.Name)
+        }
+    }
+    if (-not $ver -and -not $isJunglefox) {
+        foreach ($appIni in @((Join-Path $browserDir "application.ini"), (Join-Path $Dir.FullName "application.ini"))) {
+            if (Test-Path $appIni) {
+                $m = Select-String -Path $appIni -Pattern '^\s*Version\s*=\s*(.+)$' | Select-Object -First 1
+                if ($m) {
+                    $ver = $m.Matches[0].Groups[1].Value.Trim()
+                    break
+                }
+            }
+        }
+    }
+    if (-not $ver -and $Dir.Name -match '(?:chroma|junglefox)-([0-9]+(?:\.[0-9]+)*)') {
+        $ver = $Matches[1]
+    }
+    $parts = @()
+    if ($ver) {
+        foreach ($tok in ($ver -split '[^0-9]+')) {
+            if ($tok -match '^\d+$') { $parts += [int]$tok }
+        }
+    }
+    while ($parts.Count -lt 4) { $parts += 0 }
+    return ("{0:D6}.{1:D6}.{2:D6}.{3:D6}|{4}" -f $parts[0], $parts[1], $parts[2], $parts[3], $Dir.Name)
+}
+
+$kernelDir = Get-ChildItem $kernelsRoot -Directory |
+    Where-Object { $_.Name -like "chroma-*" } |
+    Sort-Object { Get-KernelSortKey $_ } -Descending |
+    Select-Object -First 1
 if (-not $kernelDir) { throw "未在 $kernelsRoot 找到 chroma-* 内核目录" }
+
+$junglefoxDir = Get-ChildItem $kernelsRoot -Directory |
+    Where-Object { $_.Name -like "junglefox-*" } |
+    Sort-Object { Get-KernelSortKey $_ } -Descending |
+    Select-Object -First 1
 
 Write-Host "`n=== [2/3] 组装干净便携目录 dist\Kameleo-Portable-Win64 ===" -ForegroundColor Cyan
 $stage = "dist\Kameleo-Portable-Win64"
@@ -66,6 +121,10 @@ if ($inPlace) {
     Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
     Copy-Item $cdbPath "$stage\c.db" -Force
     Copy-Item $kernelDir.FullName "$stage\kernels\$($kernelDir.Name)" -Recurse -Force
+    if ($junglefoxDir) {
+        Write-Host "[INFO] 同时打包 Junglefox 内核：$($junglefoxDir.Name)" -ForegroundColor Cyan
+        Copy-Item $junglefoxDir.FullName "$stage\kernels\$($junglefoxDir.Name)" -Recurse -Force
+    }
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
 
     $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
@@ -76,7 +135,12 @@ if ($inPlace) {
 
 if ($PackAllInOne) {
     Write-Host "`n=== [3a] 打包单文件内嵌版 dist\Kameleo-AllInOne.exe ===" -ForegroundColor Cyan
-    & "target\release\kameleo-engine.exe" --pack-bundle "target\release\Kameleo.exe" "dist\Kameleo-AllInOne.exe" $cdbPath $kernelDir.FullName 6
+    $packArgs = @("--pack-bundle", "target\release\Kameleo.exe", "dist\Kameleo-AllInOne.exe", $cdbPath, $kernelDir.FullName, "6")
+    if ($junglefoxDir) {
+        Write-Host "[INFO] 单文件版同时内嵌 Junglefox 内核：$($junglefoxDir.Name)" -ForegroundColor Cyan
+        $packArgs += $junglefoxDir.FullName
+    }
+    & "target\release\kameleo-engine.exe" @packArgs
 }
 
 if ($PackZip) {

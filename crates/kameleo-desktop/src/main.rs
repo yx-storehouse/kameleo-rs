@@ -350,7 +350,7 @@ fn main() {
         })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let running = !state_for_events.runtime.list_status_map().is_empty();
+                let running = state_for_events.runtime.has_active_or_starting();
                 if running && tray_avail_events.load(Ordering::Relaxed) {
                     api.prevent_close();
                     let _ = window.hide();
