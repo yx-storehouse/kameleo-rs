@@ -157,18 +157,44 @@ fn dir_size_mb(path: &Path) -> f64 {
 }
 
 /// Read the exact Chromium `(major, full_version)` from `browser/<ver>.manifest` next to `chrome.exe`.
+/// Filters strictly to numeric dotted version manifests (ignoring arbitrary manifests like `app.manifest`
+/// or `chrome.exe.manifest`) and picks the highest parsed version tuple.
 pub fn read_kernel_version_from_chrome_exe(chrome_exe: &Path) -> Option<(u32, String)> {
     let browser_dir = chrome_exe.parent()?;
-    let full_ver = fs::read_dir(browser_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("manifest"))
-        .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))?;
-    let major = full_ver.split('.').next()?.parse::<u32>().ok()?;
-    if major == 0 {
-        return None;
+    let mut best: Option<(Vec<u32>, u32, String)> = None;
+    for entry in fs::read_dir(browser_dir).ok()?.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_manifest = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("manifest"))
+            .unwrap_or(false);
+        if !is_manifest {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let parts: Option<Vec<u32>> = stem.split('.').map(|tok| tok.parse::<u32>().ok()).collect();
+        let Some(parts) = parts else {
+            continue;
+        };
+        if parts.is_empty() || parts[0] == 0 {
+            continue;
+        }
+        let major = parts[0];
+        let take = match &best {
+            None => true,
+            Some((prev_parts, _, _)) => &parts > prev_parts,
+        };
+        if take {
+            best = Some((parts, major, stem.to_string()));
+        }
     }
-    Some((major, full_ver))
+    best.map(|(_, major, full_ver)| (major, full_ver))
 }
 
 /// Read the exact Junglefox (Firefox) `(major, full_version)` from `browser/application.ini` next to `firefox.exe`.
@@ -331,10 +357,9 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
         .ok_or_else(|| anyhow::anyhow!("Invalid archive filename"))?;
     let stem = sanitize_kernel_stem(raw_stem)?;
 
-    fs::create_dir_all(&config.kernels_dir)?;
-    let staging = config
-        .kernels_dir
-        .join(format!(".staging-{}", Uuid::new_v4().simple()));
+    let target_kernels_dir = config.install_kernels_dir();
+    fs::create_dir_all(&target_kernels_dir)?;
+    let staging = target_kernels_dir.join(format!(".staging-{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&staging)?;
     let mut staging_guard = DirCleanupGuard(Some(staging.clone()));
     let canonical_staging = staging.canonicalize()?;
@@ -352,6 +377,19 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
             if entry_count > MAX_KERNEL_ENTRIES {
                 return Err(sevenz_rust::Error::Other(
                     format!("7z kernel archive exceeded {MAX_KERNEL_ENTRIES} entry count safety cap").into(),
+                ));
+            }
+            if entry.is_anti_item {
+                return Ok(true);
+            }
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            let unix_mode = (entry.windows_attributes >> 16) & 0o170000;
+            if entry.has_windows_attributes
+                && ((entry.windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || unix_mode == 0o120000)
+            {
+                return Err(sevenz_rust::Error::Other(
+                    format!("Blocked symlink/reparse entry in 7z archive: {}", entry.name()).into(),
                 ));
             }
             let rel_name = entry.name();
@@ -449,12 +487,10 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
     .with_context(|| format!("Pure-Rust 7z decompression failed for {}", archive_path.display()))?;
 
     let (source_root, final_id) = unwrap_staged_kernel_root(&canonical_staging, &stem)?;
-    let final_target = config.kernels_dir.join(&final_id);
+    let final_target = target_kernels_dir.join(&final_id);
     // Atomic backup/swap when replacing an existing kernel so a failed rename never destroys it
     let backup_target = if final_target.exists() {
-        let bk = config
-            .kernels_dir
-            .join(format!(".backup-{}", Uuid::new_v4().simple()));
+        let bk = target_kernels_dir.join(format!(".backup-{}", Uuid::new_v4().simple()));
         fs::rename(&final_target, &bk)?;
         Some(bk)
     } else {
@@ -573,6 +609,30 @@ mod tests {
             unwrap_staged_kernel_root(&staged_root_empty, "chroma-158").is_err(),
             "root browser/ dir without executable must be rejected"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_round3_manifest_version_filters_non_numeric() {
+        let tmp = std::env::temp_dir().join(format!(
+            "km_r3_manifest_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let browser = tmp.join("browser");
+        fs::create_dir_all(&browser).unwrap();
+        let chrome_exe = browser.join("chrome.exe");
+        fs::write(&chrome_exe, b"MZ").unwrap();
+        // Non-version manifests sorting alphabetically BEFORE numeric versions must be ignored!
+        fs::write(browser.join("0.0.0.0.manifest"), b"<assembly/>").unwrap();
+        fs::write(browser.join("app.manifest"), b"<assembly/>").unwrap();
+        fs::write(browser.join("chrome.exe.manifest"), b"<assembly/>").unwrap();
+        fs::write(browser.join("156.0.8078.36.manifest"), b"<assembly/>").unwrap();
+        fs::write(browser.join("158.0.8127.37.manifest"), b"<assembly/>").unwrap();
+
+        let ver = read_kernel_version_from_chrome_exe(&chrome_exe);
+        assert_eq!(ver, Some((158, "158.0.8127.37".to_string())));
 
         let _ = fs::remove_dir_all(&tmp);
     }

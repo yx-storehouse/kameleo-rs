@@ -1,23 +1,23 @@
-# Kameleo Local Rust Edition (`kameleo-rs`)
+# Kameleo Local Rust Edition (`kameleo-rs`) v2.1.1
 
-**100% Pure Rust** 本地离线防指纹浏览器桌面客户端与控制面（零外部 `proxy.exe`、零 `7z.exe`、零云端账号校验、无并发上限、不依赖原版 Kameleo 安装目录），内置 `c.db` 777 真实硬件指纹库解析与 Chroma 156（`156.0.8078.36`）防指纹内核编排，采用 **Roxy 01 冰川蓝 / 护眼暗色** 原生 Web UI 与静态链接 CRT（`+crt-static`，零 `VCRUNTIME140.dll` 依赖）。
+**100% Pure Rust** 本地离线防指纹浏览器桌面客户端与控制面（零外部 `proxy.exe`、零 `7z.exe`、零云端账号校验、无并发上限、不依赖原版 Kameleo 安装目录），内置 `c.db` 777 真实硬件指纹库解析与 **Chroma 158 + Junglefox 158** 双引擎防指纹内核编排，采用 **Roxy 01 浅色 / 护眼柔暗 / 深邃极夜** 三主题原生 Web UI 与静态链接 CRT（`+crt-static`，零 `VCRUNTIME140.dll` 依赖）。
 
-> 仓库仅包含干净源码与自动化测试套件，不含约 580 MB 的 `c.db` 与 `Chroma` 内核二进制文件。配合已解压的便携目录（含 `c.db` 与 `kernels/`）即可一键编译与重打包，详见 [源码二次开发说明.md](源码二次开发说明.md)。
+> 仓库仅包含干净源码与自动化测试套件，不含 `c.db` 与浏览器内核二进制文件。完整双内核便携版请直接前往 GitHub Releases 下载，或配合已解压的便携目录使用 `build_portable.ps1` 一键重打包，详见 [源码二次开发说明.md](源码二次开发说明.md)。
 
 ---
 
 ## 核心特性
 
-- **100% 纯 Rust 4-Crate 工作区**：静态 CRT 编译（无 VC++ 运行库依赖），无命令行黑框（`WINDOWS_GUI`），原生系统托盘、单实例防多开唤起（保持最大化状态）、Windows JobObject 随退出自动回收子进程。
-- **深度防指纹一致性**：
-  - 支持 Windows 10/11、macOS（含 Retina DPR=2.0 / 30-bit 色深 / Apple Silicon & Intel 架构联动）、Linux、Android Mobile（UA-Reduction + Client Hints + Touch）。
-  - 完整对齐 Chromium 156 GREASE 算法、真实 GPU/WebGPU PCI 设备 ID、按 OS 与系统版本隔离的字体与语音列表、Canvas / Audio / WebGL 跨重载确定性噪声，覆盖 Window / Worker / SharedWorker / ServiceWorker / Iframe 全上下文。
+- **100% 纯 Rust 4-Crate 工作区**：静态 CRT 编译（无 VC++ 运行库依赖），无命令行黑框（`WINDOWS_GUI`），原生系统托盘、单实例防多开唤起（保持最大化状态）、Windows JobObject 随退出自动回收子进程，全流程原子锁序防护（`starting -> mutating -> stopping -> running`）。
+- **双引擎深度防指纹一致性（Chroma 158 + Junglefox 158）**：
+  - 支持 Windows 10/11、macOS（含 Safari 27、Retina DPR=2.0 / 30-bit 色深 / Apple Silicon & Intel 架构联动）、Linux、Android Mobile 与 iOS 指纹一致性（UA-Reduction + Client Hints + Touch）。
+  - 完整对齐 Chromium 158 GREASE 算法、HTTP/3 QUIC over SOCKS5 UDP、真实 GPU/WebGPU PCI 设备 ID、按 OS 与系统版本隔离的字体与语音列表、Canvas / Audio / WebGL 跨重载确定性噪声，覆盖 Window / Worker / SharedWorker / ServiceWorker / Iframe 全上下文；Junglefox 强制启用 `file://` SOP 与扩展签名校验。
 - **纯 Rust 异步代理与防泄露**：
-  - 原生支持 HTTP / HTTPS / SOCKS5（TCP + RFC 1928 UDP Associate，含账号密码认证）与 SSH 隧道（`russh`），支持代理出口 GeoIP 自动同步时区 / 语言 / 经纬度 / WebRTC。
-  - 硬锁远程 DNS（`--host-resolver-rules` + `--disable-quic`）、WebRTC 无法通过代理 UDP 时自动回环黑洞隔离（零直连 STUN 泄露），GeoIP 不可达时自动 fail-closed 拦截。
+  - 原生支持 HTTP / HTTPS / SOCKS5（TCP + RFC 1928 UDP Associate，含账号/密码及纯密码认证）与 SSH 隧道（`russh` + `known_hosts` TOFU/严格模式防 MITM），支持 HTTPS-only 代理出口 GeoIP 自动同步时区 / 语言 / 经纬度 / WebRTC。
+  - 硬锁远程 DNS（`--host-resolver-rules`）、按安全真值表控制 QUIC、WebRTC 无法通过代理 UDP 时自动回环黑洞隔离（零直连 STUN 泄露），代理配置不全或 GeoIP 不可达时自动 fail-closed 拦截。
 - **日常管理与自动化**：
-  - SQLite WAL 高并发持久化、Windows DPAPI + AES-256-GCM (v24) 离线/在线 Cookie 双向读写（支持全新未启动窗口离线预导入并在首次打开即生效）、`.kprofile.zip` 瘦身导入导出（自动剔除 Chromium 一次性缓存与危险扩展/参数）。
-  - 完整本地 HTTP REST API 与 WebSocket `/cdp/{id}` 反向代理（零 CORS + Host/Origin/Referer 严格校验 + 256-bit 会话 Token 防护），原生对接 Playwright / Puppeteer。
+  - SQLite WAL 高并发持久化、Windows DPAPI + AES-256-GCM (v24) 与 Firefox `moz_cookies` 离线/在线 Cookie 双向读写（支持全新未启动窗口离线预导入并在首次打开即生效）、`.kprofile.zip` 瘦身导入导出（自动剔除一次性缓存、危险启动参数、浏览器敏感状态文件并防 Zip Slip）。
+  - 完整本地 HTTP REST API 与 WebSocket `/cdp/{id}` 反向代理（严格 CSP `script-src 'self'` + Host/Origin/Referer 校验 + `KAMELEO_API_TOKEN` 强鉴权），原生对接 Playwright / Puppeteer / Juggler。
 
 ---
 
@@ -27,16 +27,16 @@
 kameleo-rs/
 ├── Cargo.toml / Cargo.lock      # 4-Crate Cargo Workspace (opt-level=3, LTO, strip)
 ├── .cargo/config.toml           # +crt-static 静态链接配置
-├── build_portable.ps1           # 一键编译 & 组装便携版 ZIP / 单文件 AllInOne 脚本
+├── build_portable.ps1           # 一键编译 & 组装干净便携版 ZIP / 单文件 AllInOne 脚本
 ├── start_kameleo_rust.bat       # 本地绿色目录快捷启动脚本
 ├── 源码二次开发说明.md           # 二次开发、改 UI 与重新打包指南
 ├── ui/                          # Roxy 01 原生零依赖前端（rust-embed 编译期直嵌）
 ├── crates/
-│   ├── kameleo-core/            # 核心引擎：c.db 解密、指纹池、SQLite、DPAPI Cookie、Chroma 生命周期、单文件 Overlay 打包
-│   ├── kameleo-proxy/           # 纯 Rust 异步中继：SOCKS5 (TCP+UDP) / HTTP+TLS / SSH (russh) 与 GeoIP 探针
+│   ├── kameleo-core/            # 核心引擎：c.db 解密、指纹池、SQLite、DPAPI/Firefox Cookie、Chroma+Junglefox 生命周期、单文件 Overlay 打包
+│   ├── kameleo-proxy/           # 纯 Rust 异步中继：SOCKS5 (TCP+UDP) / HTTP+TLS / SSH (russh+TOFU) 与 HTTPS GeoIP 探针
 │   ├── kameleo-server/          # Axum REST + WebSocket /cdp/{id} 反向代理 + 前端静态资源托管
 │   └── kameleo-desktop/         # Tauri v2 + WebView2 原生 Windows 桌面壳
-└── tests/                       # 端到端回归、零泄露审计、红队对抗与洁净电脑便携验证套件
+└── tests/                       # 端到端回归、零泄露审计、红队对抗、UI Playwright 对抗与洁净电脑便携验证套件
 ```
 
 ---
@@ -46,21 +46,25 @@ kameleo-rs/
 需安装 Visual Studio 2022 Build Tools（C++ 桌面开发）与 Rust 1.85+（`stable-x86_64-pc-windows-msvc`）：
 
 ```powershell
-# 1. 运行全部 Rust 单元测试（31 项）
+# 1. 运行全部 Rust 单元测试（59 项）
 cargo test --workspace
 
 # 2. 编译静态 CRT Release（产出 target\release\Kameleo.exe 与 kameleo-engine.exe）
 cargo build --release --workspace
 
-# 3. 结合已有便携目录（含 c.db 和 kernels\）一键刷新并重新打包便携 ZIP
+# 3. 结合已有便携目录（含 c.db 和 kernels\）一键刷新并重新打包洁净便携 ZIP
 .\build_portable.ps1 -RuntimeDir "D:\path\to\Kameleo-Portable-Win64" -PackZip
 
-# 4. 运行端到端与安全对抗测试套件（需 Python 3.10+ 及 Playwright）
+# 4. 运行端到端、UI 对抗与红队安全测试套件（需 Python 3.10+ 及 Playwright）
+python tests\test_v211_full_audit_fixes.py
+python tests\test_ui_adversarial.py
+python tests\test_p0_p1_audit_fixes.py
 python tests\regression_audit_fixes.py
 python tests\audit_leaks_and_parity.py
 python tests\redteam_adversarial.py
 python tests\redteam_round2.py
-python tests\verify_portable_zip.py
+python tests\test_v550_upgrade.py
+python tests\e2e_rust_server.py
 ```
 
 ---

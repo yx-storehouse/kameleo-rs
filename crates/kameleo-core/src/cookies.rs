@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 const EPOCH_DIFF_USEC: i64 = 11_644_473_600 * 1_000_000;
 /// Cap cookie expiry at 9999-12-31T23:59:59Z so `* 1000` (Firefox ms) and `* 1_000_000 + EPOCH_DIFF_USEC` (Chrome) can never overflow `i64`.
 const MAX_COOKIE_EXPIRY_SECS: f64 = 253_402_300_799.0;
-const PENDING_SESSION_COOKIES_FILE: &str = "pending_session_cookies.json";
+pub const PENDING_SESSION_COOKIES_FILE: &str = "pending_session_cookies.json";
 
 #[cfg(windows)]
 fn dpapi_unprotect(raw: &[u8]) -> Result<Vec<u8>> {
@@ -215,13 +215,24 @@ fn extract_cookie_domain(c: &Value) -> Option<String> {
         .get("domain")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
     {
         return Some(d.to_string());
     }
     c.get("url")
         .and_then(Value::as_str)
+        .filter(|u| !u.chars().any(|ch| ch.is_control()))
         .and_then(extract_host_from_url)
+        .filter(|h| !h.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+}
+
+fn normalize_cookie_path(c: &Value) -> Result<&str> {
+    let raw = c.get("path").and_then(Value::as_str).unwrap_or("/");
+    if raw.chars().any(|ch| ch.is_control()) {
+        bail!("cookie path contains invalid control characters");
+    }
+    let trimmed = raw.trim();
+    Ok(if trimmed.is_empty() { "/" } else { trimmed })
 }
 
 pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
@@ -280,7 +291,8 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
                 2 => "strict",
                 _ => "lax",
             };
-            seen.insert((host.clone(), name.clone(), path.clone()));
+            let path = if path.trim().is_empty() { "/".to_string() } else { path };
+            seen.insert((host.to_ascii_lowercase(), name.clone(), path.clone()));
             out.push(json!({
                 "domain": host,
                 "name": name,
@@ -329,7 +341,7 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
                     2 => "strict",
                     _ => "unspecified",
                 };
-                seen.insert((host.clone(), name.clone(), path.clone()));
+                seen.insert((host.to_ascii_lowercase(), name.clone(), path.clone()));
                 out.push(json!({
                     "domain": host,
                     "name": name,
@@ -351,11 +363,17 @@ pub fn list_cookies_offline(profile_dir: &Path) -> Result<Vec<Value>> {
             for ck in staged {
                 let dom = extract_cookie_domain(&ck).unwrap_or_default();
                 let name = ck.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let path = ck.get("path").and_then(Value::as_str).unwrap_or("/").to_string();
+                let path = ck
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+                    .to_string();
                 if dom.is_empty() || name.is_empty() {
                     continue;
                 }
-                if seen.insert((dom.clone(), name.clone(), path.clone())) {
+                if seen.insert((dom.to_ascii_lowercase(), name.clone(), path.clone())) {
                     let ss_str = match ck
                         .get("sameSite")
                         .and_then(Value::as_str)
@@ -403,8 +421,11 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
     }
     let Some(db_path) = chrome_db else {
         // Brand-new profile (never started yet): stage validated cookies into the one-shot sidecar
-        // so `start_profile` / `start_junglefox_profile` injects ALL of them via CDP/Juggler before navigating to `startPage`!
-        let mut staged_new: Vec<Value> = Vec::with_capacity(cookies.len());
+        // with last-write-wins deduplication within the batch so `start_profile` / `start_junglefox_profile`
+        // injects the exact final state via CDP/Juggler before navigating to `startPage`!
+        let mut dedup_order: Vec<(String, String, String)> = Vec::with_capacity(cookies.len());
+        let mut dedup_map: std::collections::HashMap<(String, String, String), Value> =
+            std::collections::HashMap::new();
         let mut touched_keys: std::collections::HashSet<(String, String, String)> =
             std::collections::HashSet::new();
         for c in cookies {
@@ -413,9 +434,9 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control()))
                 .ok_or_else(|| anyhow!("cookie missing name"))?;
-            let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
+            let path = normalize_cookie_path(c)?;
             let mut copy = c.clone();
             if let Some(m) = copy.as_object_mut() {
                 if !m
@@ -426,18 +447,19 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
                 {
                     m.insert("domain".into(), json!(host));
                 }
-                if !m
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false)
-                {
-                    m.insert("path".into(), json!(path));
-                }
+                m.insert("path".into(), json!(path));
             }
-            touched_keys.insert((host, name.to_string(), path.to_string()));
-            staged_new.push(copy);
+            let key_tuple = (host.to_ascii_lowercase(), name.to_string(), path.to_string());
+            if !dedup_map.contains_key(&key_tuple) {
+                dedup_order.push(key_tuple.clone());
+            }
+            dedup_map.insert(key_tuple.clone(), copy);
+            touched_keys.insert(key_tuple);
         }
+        let staged_new: Vec<Value> = dedup_order
+            .into_iter()
+            .filter_map(|k| dedup_map.remove(&k))
+            .collect();
         let normalized = if prefers_ff == Some(true) {
             normalize_cookies_for_juggler(&staged_new)
         } else {
@@ -453,7 +475,7 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
             .into_iter()
             .filter(|existing| {
                 let k = (
-                    extract_cookie_domain(existing).unwrap_or_default(),
+                    extract_cookie_domain(existing).unwrap_or_default().to_ascii_lowercase(),
                     existing.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                     existing.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
                 );
@@ -496,10 +518,10 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control()))
             .ok_or_else(|| anyhow!("cookie missing name"))?;
         let val = c.get("value").and_then(Value::as_str).unwrap_or("");
-        let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
+        let path = normalize_cookie_path(c)?;
         let exp = c
             .get("expires")
             .or_else(|| c.get("expirationDate"))
@@ -574,7 +596,18 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
                 now_usec,
             ],
         )?;
-        touched_keys.insert((host.to_string(), name.to_string(), path.to_string()));
+        let key_tuple = (host.to_ascii_lowercase(), name.to_string(), path.to_string());
+        touched_keys.insert(key_tuple.clone());
+        // Last-write-wins within batch: remove any earlier session entry for the same key
+        // so a later persistent cookie in the same batch is NEVER shadowed by an earlier session cookie!
+        imported_sessions.retain(|s| {
+            let sk = (
+                s.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
+                s.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                s.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+            );
+            sk != key_tuple
+        });
         if exp_utc == 0 {
             let mut norm_src = json!({
                 "domain": host,
@@ -611,7 +644,7 @@ pub fn add_cookies_offline(profile_dir: &Path, cookies: &[Value]) -> Result<usiz
         .into_iter()
         .filter(|existing| {
             let k = (
-                existing.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+                existing.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
                 existing.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 existing.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
             );
@@ -642,21 +675,25 @@ pub fn normalize_cookies_for_cdp(cookies: &[Value]) -> Vec<Value> {
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control()))
         else {
             continue;
         };
-        let has_domain = src
+        let clean_domain = src
             .get("domain")
             .and_then(Value::as_str)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let has_url = src
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control() || ch.is_whitespace()));
+        let clean_url = src
             .get("url")
             .and_then(Value::as_str)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if !has_domain && !has_url {
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.chars().any(|ch| ch.is_control())
+                    && extract_host_from_url(s).is_some()
+            });
+        if clean_domain.is_none() && clean_url.is_none() {
             continue;
         }
 
@@ -666,28 +703,21 @@ pub fn normalize_cookies_for_cdp(cookies: &[Value]) -> Vec<Value> {
             "value".into(),
             json!(src.get("value").and_then(Value::as_str).unwrap_or("")),
         );
-        if let Some(d) = src
-            .get("domain")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(d) = clean_domain {
             obj.insert("domain".into(), json!(d));
         }
-        if let Some(u) = src
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(u) = clean_url {
             obj.insert("url".into(), json!(u));
         }
         if let Some(p) = src
             .get("path")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control()))
         {
             obj.insert("path".into(), json!(p));
+        } else {
+            obj.insert("path".into(), json!("/"));
         }
         if let Some(sec) = src.get("secure").and_then(Value::as_bool) {
             obj.insert("secure".into(), json!(sec));
@@ -801,10 +831,10 @@ fn add_cookies_offline_firefox(profile_dir: &Path, ff_db: &Path, cookies: &[Valu
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.chars().any(|ch| ch.is_control()))
             .ok_or_else(|| anyhow!("cookie missing name"))?;
         let val = c.get("value").and_then(Value::as_str).unwrap_or("");
-        let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
+        let path = normalize_cookie_path(c)?;
         let exp = c
             .get("expires")
             .or_else(|| c.get("expirationDate"))
@@ -867,7 +897,16 @@ fn add_cookies_offline_firefox(profile_dir: &Path, ff_db: &Path, cookies: &[Valu
                 ss,
             ],
         )?;
-        touched_keys.insert((host.to_string(), name.to_string(), path.to_string()));
+        let key_tuple = (host.to_ascii_lowercase(), name.to_string(), path.to_string());
+        touched_keys.insert(key_tuple.clone());
+        imported_sessions.retain(|s| {
+            let sk = (
+                s.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
+                s.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                s.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+            );
+            sk != key_tuple
+        });
         if expiry_sec == 0 {
             let mut norm_src = json!({
                 "domain": host,
@@ -903,7 +942,7 @@ fn add_cookies_offline_firefox(profile_dir: &Path, ff_db: &Path, cookies: &[Valu
         .into_iter()
         .filter(|existing| {
             let k = (
-                existing.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+                existing.get("domain").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
                 existing.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 existing.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
             );
@@ -1283,6 +1322,18 @@ mod tests {
         })]);
         assert_eq!(norm_huge.len(), 1);
         assert_eq!(norm_huge[0]["expires"].as_f64(), Some(MAX_COOKIE_EXPIRY_SECS));
+
+        // Round 2: empty path normalizes to "/" in SQLite, control chars in domain/name/path are rejected
+        assert_eq!(
+            add_cookies_offline(&tmp, &[json!({"domain": ".mozilla.org", "name": "empty_p", "value": "1", "path": ""})]).unwrap(),
+            1
+        );
+        let listed2 = list_cookies_offline(&tmp).unwrap();
+        let ep = listed2.iter().find(|c| c["name"] == "empty_p").unwrap();
+        assert_eq!(ep["path"], "/");
+        assert!(add_cookies_offline(&tmp, &[json!({"domain": "a.com\r\nb", "name": "x", "value": "1"})]).is_err());
+        assert!(add_cookies_offline(&tmp, &[json!({"domain": "a.com", "name": "x\nb", "value": "1"})]).is_err());
+        assert!(add_cookies_offline(&tmp, &[json!({"domain": "a.com", "name": "x", "value": "1", "path": "/\r\n"})]).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

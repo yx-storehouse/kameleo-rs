@@ -24,6 +24,9 @@ Set-Location $PSScriptRoot
 
 Write-Host "=== [1/3] 编译纯 Rust Release 工作区（静态 CRT，零 VCRUNTIME140.dll 依赖）===" -ForegroundColor Cyan
 cargo build --release --workspace
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build --release --workspace 失败（退出码：$LASTEXITCODE）"
+}
 
 New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 Copy-Item "target\release\Kameleo.exe" "dist\Kameleo.exe" -Force
@@ -58,7 +61,14 @@ function Get-KernelSortKey {
         }
     }
     if (-not $ver -and (Test-Path $browserDir)) {
-        $manifest = Get-ChildItem $browserDir -Filter "*.manifest" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $manifest = Get-ChildItem $browserDir -Filter "*.manifest" -File -ErrorAction SilentlyContinue |
+            Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -match '^[1-9]\d*(?:\.\d+)*$' } |
+            Sort-Object {
+                $p = @([System.IO.Path]::GetFileNameWithoutExtension($_.Name) -split '\.' | ForEach-Object { [int]$_ })
+                while ($p.Count -lt 4) { $p += 0 }
+                "{0:D6}.{1:D6}.{2:D6}.{3:D6}" -f $p[0], $p[1], $p[2], $p[3]
+            } -Descending |
+            Select-Object -First 1
         if ($manifest) {
             $ver = [System.IO.Path]::GetFileNameWithoutExtension($manifest.Name)
         }
@@ -141,13 +151,42 @@ if ($PackAllInOne) {
         $packArgs += $junglefoxDir.FullName
     }
     & "target\release\kameleo-engine.exe" @packArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "kameleo-engine.exe --pack-bundle 失败（退出码：$LASTEXITCODE）"
+    }
 }
 
 if ($PackZip) {
     Write-Host "`n=== [3b] 打包标准 Windows 兼容便携压缩包 dist\Kameleo-Portable-Win64.zip ===" -ForegroundColor Cyan
     $zipOut = Join-Path (Resolve-Path "dist").Path "Kameleo-Portable-Win64.zip"
     if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
-    Compress-Archive -Path $stage -DestinationPath $zipOut -CompressionLevel Optimal
+    if ($inPlace) {
+        # In-place mode keeps operator's live private `data/` in `$stage\data`; build a clean
+        # temporary staging copy WITHOUT private `data/` so secrets/profiles NEVER leak into the release ZIP!
+        $cleanZipRoot = Join-Path (Resolve-Path "dist").Path "_clean_zip_stage"
+        $cleanZipDir = Join-Path $cleanZipRoot "Kameleo-Portable-Win64"
+        try {
+            if (Test-Path $cleanZipRoot) { Remove-Item -Recurse -Force $cleanZipRoot }
+            New-Item -ItemType Directory -Force -Path "$cleanZipDir\data", "$cleanZipDir\kernels" | Out-Null
+            Copy-Item "target\release\Kameleo.exe" "$cleanZipDir\Kameleo.exe" -Force
+            Copy-Item "target\release\kameleo-engine.exe" "$cleanZipDir\kameleo-engine.exe" -Force
+            Copy-Item $cdbPath "$cleanZipDir\c.db" -Force
+            Copy-Item $kernelDir.FullName "$cleanZipDir\kernels\$($kernelDir.Name)" -Recurse -Force
+            if ($junglefoxDir) {
+                Copy-Item $junglefoxDir.FullName "$cleanZipDir\kernels\$($junglefoxDir.Name)" -Recurse -Force
+            }
+            Set-Content -Path "$cleanZipDir\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
+            $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
+            if (Test-Path $readmeSrc) {
+                Copy-Item $readmeSrc "$cleanZipDir\使用说明.txt" -Force
+            }
+            Compress-Archive -Path $cleanZipDir -DestinationPath $zipOut -CompressionLevel Optimal
+        } finally {
+            if (Test-Path $cleanZipRoot) { Remove-Item -Recurse -Force $cleanZipRoot }
+        }
+    } else {
+        Compress-Archive -Path $stage -DestinationPath $zipOut -CompressionLevel Optimal
+    }
     Write-Host "[OK] 已生成 $zipOut" -ForegroundColor Green
 }
 

@@ -22,6 +22,62 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const MAGIC: &[u8; 8] = b"KMLOBNDL";
 const TRAILER_LEN: u64 = 24;
 
+fn has_illegal_windows_bundle_segment(raw_name: &str) -> bool {
+    for seg in raw_name.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.chars().any(|c| {
+                c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
+        {
+            return true;
+        }
+        let stem = seg
+            .trim_end_matches(['.', ' '])
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+                | "CLOCK$"
+                | "COM0"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT0"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedBundle {
     pub root_dir: PathBuf,
@@ -155,16 +211,37 @@ pub fn ensure_bundle_from_exe(
         fs::create_dir_all(&stage_dir)?;
 
         let extract_res: Result<()> = (|| {
+            const MAX_BUNDLE_ENTRIES: usize = 100_000;
+            const MAX_BUNDLE_UNCOMPRESSED: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB safety cap
+
             let f = File::open(exe_path)?;
             let slice = FileSlice::new(f, payload_start, payload_len)?;
             let mut archive = ZipArchive::new(slice).context("open embedded Zstd-ZIP overlay")?;
+            if archive.len() > MAX_BUNDLE_ENTRIES {
+                bail!(
+                    "Embedded bundle exceeds entry count safety cap ({} > {MAX_BUNDLE_ENTRIES})",
+                    archive.len()
+                );
+            }
+            let canonical_stage = stage_dir.canonicalize().unwrap_or_else(|_| stage_dir.clone());
+            let mut total_written: u64 = 0;
 
             for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
+                let entry = archive.by_index(i)?;
+                let raw_name = entry.name().to_string();
+                if entry.is_symlink() {
+                    bail!("Symlink entries are not permitted in embedded bundle: {raw_name}");
+                }
+                if has_illegal_windows_bundle_segment(&raw_name) {
+                    bail!("Blocked illegal Windows filename/ADS/DOS segment in embedded bundle: {raw_name}");
+                }
                 let Some(rel) = entry.enclosed_name() else {
-                    continue;
+                    bail!("Unsafe path in embedded bundle: {raw_name}");
                 };
-                let out_path = stage_dir.join(rel);
+                let out_path = canonical_stage.join(rel);
+                if !out_path.starts_with(&canonical_stage) {
+                    bail!("Embedded bundle path escape blocked: {raw_name}");
+                }
                 if entry.is_dir() {
                     fs::create_dir_all(&out_path)?;
                 } else {
@@ -172,7 +249,13 @@ pub fn ensure_bundle_from_exe(
                         fs::create_dir_all(parent)?;
                     }
                     let mut out_file = File::create(&out_path)?;
-                    io::copy(&mut entry, &mut out_file)?;
+                    let remaining = MAX_BUNDLE_UNCOMPRESSED.saturating_sub(total_written);
+                    let mut limited = entry.take(remaining + 1);
+                    let copied = io::copy(&mut limited, &mut out_file)?;
+                    if copied > remaining {
+                        bail!("Embedded bundle exceeded 4 GiB decompressed safety limit");
+                    }
+                    total_written += copied;
                 }
             }
             fs::write(stage_dir.join(".ready"), format!("bundle_id={bundle_id:016x}\n"))?;
@@ -277,17 +360,45 @@ pub fn pack_all_in_one_exe_kernels(
     if !base_exe.exists() {
         bail!("Base executable not found: {}", base_exe.display());
     }
+    if let Some(cdb) = c_db_path {
+        if !cdb.is_file() {
+            bail!("c.db file not found: {}", cdb.display());
+        }
+    }
     if kernel_dirs.is_empty() {
         bail!("At least one kernel directory is required");
     }
-    for kdir in kernel_dirs {
-        if !kdir.exists() {
+    let mut seen_kernel_names = std::collections::HashSet::new();
+    let mut all_files: Vec<(String, PathBuf)> = Vec::new();
+    for &kdir in kernel_dirs {
+        if !kdir.is_dir() {
             bail!("Kernel directory not found: {}", kdir.display());
         }
-        let _ = kdir
+        let kernel_name = kdir
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("Invalid kernel directory name"))?;
+        if !seen_kernel_names.insert(kernel_name.to_ascii_lowercase()) {
+            bail!("Duplicate kernel directory name in bundle inputs: {kernel_name}");
+        }
+        let before = all_files.len();
+        for entry in WalkDir::new(kdir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(kdir)?;
+            let arc = format!(
+                "kernels/{kernel_name}/{}",
+                rel.to_string_lossy().replace('\\', "/")
+            );
+            all_files.push((arc, entry.path().to_path_buf()));
+        }
+        if all_files.len() == before {
+            bail!("Kernel directory contains no files: {}", kdir.display());
+        }
+    }
+    if all_files.is_empty() {
+        bail!("No kernel files found to pack into bundle");
     }
 
     if let Some(parent) = out_exe.parent() {
@@ -311,7 +422,7 @@ pub fn pack_all_in_one_exe_kernels(
         let writer = OffsetFileWriter::new(&mut out_file, pe_size)?;
         let mut zw = ZipWriter::new(writer);
 
-        if let Some(cdb) = c_db_path.filter(|p| p.exists()) {
+        if let Some(cdb) = c_db_path {
             zw.start_file("c.db", opts)?;
             hasher.update(b"c.db\0");
             let mut src = File::open(cdb)?;
@@ -322,25 +433,6 @@ pub fn pack_all_in_one_exe_kernels(
                 }
                 hasher.update(&chunk_buf[..n]);
                 zw.write_all(&chunk_buf[..n])?;
-            }
-        }
-
-        let mut all_files: Vec<(String, PathBuf)> = Vec::new();
-        for &kernel_dir in kernel_dirs {
-            let kernel_name = kernel_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| anyhow::anyhow!("Invalid kernel directory name"))?;
-            for entry in WalkDir::new(kernel_dir).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let rel = entry.path().strip_prefix(kernel_dir)?;
-                let arc = format!(
-                    "kernels/{kernel_name}/{}",
-                    rel.to_string_lossy().replace('\\', "/")
-                );
-                all_files.push((arc, entry.path().to_path_buf()));
             }
         }
         all_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -426,6 +518,13 @@ mod tests {
         assert!(ext.extracted_now);
         assert!(ext.root_dir.join("kernels/chroma-158/browser/chrome.exe").exists());
         assert!(ext.root_dir.join("kernels/junglefox-158/browser/firefox.exe").exists());
+
+        // 3. Round 2: illegal Windows bundle segments (ADS, DOS device names, trailing dot/space) blocked
+        assert!(has_illegal_windows_bundle_segment("kernels/file.txt:ads"));
+        assert!(has_illegal_windows_bundle_segment("kernels/NUL.txt"));
+        assert!(has_illegal_windows_bundle_segment("kernels/CON"));
+        assert!(has_illegal_windows_bundle_segment("kernels/trailing."));
+        assert!(!has_illegal_windows_bundle_segment("kernels/chroma-158/browser/chrome.exe"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

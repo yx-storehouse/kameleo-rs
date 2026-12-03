@@ -271,6 +271,7 @@
               <option value="">全部代理</option>
               <option value="has">已绑定代理</option><option value="none">无代理直连</option>
               <option value="socks5">SOCKS5</option><option value="http">HTTP/HTTPS</option>
+              <option value="ssh">SSH</option>
             </select>
             <select class="f-select" id="flt-tag"><option value="">全部标签</option></select>
             <button class="btn sm ghost" id="btn-flt-reset">重置筛选</button>
@@ -384,7 +385,11 @@
 
         <!-- VIEW 5: Extensions & Bookmarks -->
         <section class="page-view" id="pv-extensions">
-          <div class="tabs-bar"><div class="tabs-scroll"><button class="tab-btn active">书签快捷库与本地扩展目录预设</button></div></div>
+          <div class="tabs-bar">
+            <div class="tabs-scroll"><button class="tab-btn active">书签快捷库与本地扩展目录预设</button></div>
+            <div class="tabs-spacer"></div>
+            <button class="btn sm soft" id="btn-ext-sync-profiles" title="将当前书签与已启用扩展路径写入全部已停止窗口的 browserSettings">🔄 同步到全部已停止窗口</button>
+          </div>
           <div class="subview-body">
             <div class="f-grid-2">
               <div class="sec-card">
@@ -799,7 +804,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
         <div class="field">
           <label>代理 IP 密码</label>
           <div class="input-with-btn">
-            <input id="ep-pass" type="text" class="input mono" placeholder="可选" />
+            <input id="ep-pass" type="password" class="input mono" placeholder="可选" autocomplete="off" />
             <button type="button" class="in-suffix-btn" id="btn-ep-toggle-pass" title="显示 / 隐藏密码">👁</button>
           </div>
         </div>
@@ -937,7 +942,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
               </div>
               <div class="f-grid-2">
                 <div class="field"><label>用户名 Username</label><input id="f-px-user" class="input mono" /></div>
-                <div class="field"><label>密码 Password</label><input id="f-px-pass" type="text" class="input mono" /></div>
+                <div class="field">
+                  <label>密码 Password</label>
+                  <div class="input-with-btn">
+                    <input id="f-px-pass" type="password" class="input mono" autocomplete="off" />
+                    <button type="button" class="in-suffix-btn" id="btn-f-px-toggle-pass" title="显示 / 隐藏密码">👁</button>
+                  </div>
+                </div>
                 <div class="field"><label>动态刷新 URL（可选）</label><input id="f-px-refresh-url" class="input mono" placeholder="静态代理留空" /></div>
                 <div class="field"><label>从代理池快选</label><select id="f-px-pool-pick" class="input"><option value="">-- 选用已有代理 --</option></select></div>
               </div>

@@ -5,8 +5,10 @@
 //! - Strict proxy-routed GeoIP exit-IP resolver (0 local DNS / 0 direct leaks)
 //! - Multi-step protocol handshake & exit-location diagnostics (1:1 Kameleo parity)
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
@@ -225,9 +227,10 @@ pub fn find_free_port() -> Result<u16> {
 }
 
 /// Handle to an active pure-Rust Tokio local SOCKS5 relay (SOCKS5 / HTTP / SSH).
+/// Stopping or dropping this handle terminates BOTH the accept loop AND every active relayed connection.
 pub struct ProxyTunnelHandle {
     local_port: u16,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl ProxyTunnelHandle {
@@ -237,7 +240,7 @@ impl ProxyTunnelHandle {
 
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
 }
@@ -386,7 +389,7 @@ async fn socks5_upstream_handshake(
     username: &str,
     password: &str,
 ) -> Result<()> {
-    if username.is_empty() {
+    if username.is_empty() && password.is_empty() {
         upstream.write_all(&[5, 1, 0]).await?;
     } else {
         upstream.write_all(&[5, 2, 0, 2]).await?;
@@ -493,27 +496,44 @@ async fn serve_blackhole_udp_associate(mut client: TcpStream) -> Result<()> {
 pub async fn start_webrtc_udp_blackhole_relay() -> Result<ProxyTunnelHandle> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = oneshot::channel::<()>();
+    let (tx, mut rx) = watch::channel(false);
 
     tokio::spawn(async move {
         loop {
+            if *rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = &mut rx => break,
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
+                    let mut conn_rx = rx.clone();
                     tokio::spawn(async move {
-                        let Ok(Ok(req)) = timeout(
-                            Duration::from_secs(15),
-                            accept_local_socks5_request(&mut client),
-                        )
-                        .await
-                        else {
+                        if *conn_rx.borrow() {
                             return;
+                        }
+                        let fut = async move {
+                            let Ok(Ok(req)) = timeout(
+                                Duration::from_secs(15),
+                                accept_local_socks5_request(&mut client),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if req.cmd == 3 {
+                                let _ = serve_blackhole_udp_associate(client).await;
+                            } else {
+                                let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                            }
                         };
-                        if req.cmd == 3 {
-                            let _ = serve_blackhole_udp_associate(client).await;
-                        } else {
-                            let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        tokio::select! {
+                            _ = conn_rx.changed() => {}
+                            _ = fut => {}
                         }
                     });
                 }
@@ -587,21 +607,36 @@ pub async fn start_native_socks5_relay_with_udp(
     password: String,
     allow_udp: bool,
 ) -> Result<ProxyTunnelHandle> {
+    validate_host_str(&upstream_host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = oneshot::channel::<()>();
+    let (tx, mut rx) = watch::channel(false);
 
     tokio::spawn(async move {
         loop {
+            if *rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = &mut rx => break,
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((client, _)) = accepted else { break };
                     let u_host = upstream_host.clone();
                     let u_user = username.clone();
                     let u_pass = password.clone();
+                    let mut conn_rx = rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_socks5_upstream(client, &u_host, upstream_port, &u_user, &u_pass, allow_udp).await;
+                        if *conn_rx.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = conn_rx.changed() => {}
+                            _ = handle_socks5_upstream(client, &u_host, upstream_port, &u_user, &u_pass, allow_udp) => {}
+                        }
                     });
                 }
             }
@@ -812,21 +847,36 @@ async fn start_native_http_relay_with_tls(
     password: String,
     use_tls: bool,
 ) -> Result<ProxyTunnelHandle> {
+    validate_host_str(&upstream_host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = oneshot::channel::<()>();
+    let (tx, mut rx) = watch::channel(false);
 
     tokio::spawn(async move {
         loop {
+            if *rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = &mut rx => break,
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((client, _)) = accepted else { break };
                     let u_host = upstream_host.clone();
                     let u_user = username.clone();
                     let u_pass = password.clone();
+                    let mut conn_rx = rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_upstream(client, &u_host, upstream_port, &u_user, &u_pass, use_tls).await;
+                        if *conn_rx.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = conn_rx.changed() => {}
+                            _ = handle_http_upstream(client, &u_host, upstream_port, &u_user, &u_pass, use_tls) => {}
+                        }
                     });
                 }
             }
@@ -863,9 +913,104 @@ fn looks_like_http_method_prefix(buf: &[u8]) -> bool {
     })
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// Strictly parse an HTTP/1.1 header field line per RFC 9112 §5.1:
+/// rejects obs-fold (leading SP/HTAB), whitespace before `:`, bare CR/LF, and non-token field names.
+fn parse_strict_http_header_line(line: &str) -> Option<(&str, &str)> {
+    if line.is_empty()
+        || line.starts_with(' ')
+        || line.starts_with('\t')
+        || line.contains('\r')
+        || line.contains('\n')
+    {
+        return None;
+    }
+    let (name, val) = line.split_once(':')?;
+    if name.is_empty() || !name.bytes().all(is_http_tchar) {
+        return None;
+    }
+    if val.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F) {
+        return None;
+    }
+    Some((name, val))
+}
+
+fn header_has_any_transfer_encoding(head_raw: &str) -> bool {
+    for line in head_raw.split("\r\n").skip(1) {
+        if let Some((name, _)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strictly validate `Transfer-Encoding` headers on HTTP requests per RFC 9112 §6.3:
+/// - Returns `Ok(false)` when no `Transfer-Encoding` header is present.
+/// - Returns `Ok(true)` ONLY when `chunked` appears ONCE and is the FINAL transfer-coding.
+/// - Returns `Err(...)` for duplicate `chunked`, non-final `chunked` (e.g. `chunked, gzip`),
+///   malformed header names (`Transfer-Encoding : chunked`), or non-chunked TE.
+fn header_validate_request_te(head_raw: &str) -> Result<bool> {
+    let mut codings: Vec<String> = Vec::new();
+    for line in head_raw.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = parse_strict_http_header_line(line) else {
+            bail!("malformed HTTP header line");
+        };
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            let mut saw_any = false;
+            for tok in val.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    bail!("empty Transfer-Encoding token");
+                }
+                codings.push(t);
+                saw_any = true;
+            }
+            if !saw_any {
+                bail!("empty Transfer-Encoding header");
+            }
+        }
+    }
+    if codings.is_empty() {
+        return Ok(false);
+    }
+    let chunked_count = codings.iter().filter(|c| c.as_str() == "chunked").count();
+    if chunked_count != 1 || codings.last().map(String::as_str) != Some("chunked") {
+        bail!("Transfer-Encoding must end with a single final 'chunked' coding");
+    }
+    Ok(true)
+}
+
+fn header_has_expect_100(head_raw: &str) -> bool {
+    for line in head_raw.split("\r\n").skip(1) {
+        if let Some((name, val)) = parse_strict_http_header_line(line) {
+            if name.eq_ignore_ascii_case("expect")
+                && val.trim().eq_ignore_ascii_case("100-continue")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Rewrite a plain HTTP/1.x request head from origin-form (`GET /path HTTP/1.1`) to proxy
 /// absolute-URI form (`GET http://host/path HTTP/1.1`) for standard HTTP proxies (e.g. Squid
 /// when `CONNECT host:80` is denied with `403 Forbidden`).
+/// Strictly enforces RFC 9112 §5.1 & §6.3: rejects obs-fold, whitespace-before-colon,
+/// CL+TE smuggling, conflicting Content-Length, non-final/non-chunked Transfer-Encoding,
+/// duplicate Host headers, absolute-URI target-host mismatch, or bare CR/LF characters.
 fn rewrite_plain_http_for_proxy(
     raw_head: &[u8],
     target_host: &str,
@@ -875,6 +1020,9 @@ fn rewrite_plain_http_for_proxy(
     let head_str = std::str::from_utf8(raw_head).ok()?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next()?;
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return None;
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?;
     let uri = parts.next()?;
@@ -889,8 +1037,22 @@ fn rewrite_plain_http_for_proxy(
     if !valid_method || !version.starts_with("HTTP/") {
         return None;
     }
+
+    // RFC 9112 §5.1 & §6.3: validate all header field lines strictly and reject CL+TE / malformed TE/CL
+    let has_chunked_te = header_validate_request_te(head_str).ok()?;
+    let cl_parsed = header_content_length_strict(head_str).ok()?;
+    if has_chunked_te && cl_parsed.is_some() {
+        return None;
+    }
+
+    let clean_target = strip_host_brackets(target_host);
     let host_hdr = format_http_host_hdr(target_host, target_port, false);
     let abs_uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        let (is_https, u_host, u_port, _u_path) = parse_http_url(uri).ok()?;
+        // Block proxy target-host confusion / SSRF: absolute URI MUST match SOCKS5 CONNECT target!
+        if is_https || !u_host.eq_ignore_ascii_case(clean_target) || u_port != target_port {
+            return None;
+        }
         uri.to_string()
     } else if uri.starts_with('/') {
         format!("http://{host_hdr}{uri}")
@@ -898,26 +1060,51 @@ fn rewrite_plain_http_for_proxy(
         return None;
     };
 
-    let mut out = format!("{method} {abs_uri} {version}\r\n");
-    let mut has_host = false;
+    // Collect any extra hop-by-hop header names declared via `Connection: ...`
+    let mut parsed_headers: Vec<(&str, &str)> = Vec::new();
+    let mut hop_by_hop: Vec<String> = Vec::new();
+    let mut host_count = 0usize;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-authorization:")
-            || lower.starts_with("proxy-connection:")
-            || lower.starts_with("connection:")
+        let (name, val) = parse_strict_http_header_line(line)?;
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return None;
+            }
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            for tok in val.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    hop_by_hop.push(t);
+                }
+            }
+        }
+        parsed_headers.push((name, val));
+    }
+
+    let mut out = format!("{method} {abs_uri} {version}\r\n");
+    for (name, val) in parsed_headers {
+        let low = name.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
+        ) || (low != "host"
+            && low != "content-length"
+            && low != "transfer-encoding"
+            && hop_by_hop.iter().any(|h| h == &low))
         {
             continue;
         }
-        if lower.starts_with("host:") {
-            has_host = true;
-        }
-        out.push_str(line);
+        out.push_str(name);
+        out.push(':');
+        out.push_str(val);
         out.push_str("\r\n");
     }
-    if !has_host {
+    if host_count == 0 {
         out.push_str(&format!("Host: {host_hdr}\r\n"));
     }
     if !auth_hdr.is_empty() {
@@ -979,6 +1166,9 @@ where
         };
         let len_str = std::str::from_utf8(&buf[..rn]).context("invalid UTF-8 in chunk size")?;
         let hex_tok = len_str.split(';').next().unwrap_or("").trim();
+        if hex_tok.is_empty() || !hex_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid hex chunk size: {hex_tok}");
+        }
         let size = usize::from_str_radix(hex_tok, 16).context("invalid hex chunk size")?;
         dst.write_all(&buf[..rn + 2]).await?;
         buf.drain(..rn + 2);
@@ -1053,11 +1243,37 @@ where
     Ok(())
 }
 
+async fn read_next_http_head_from_buf(
+    upstream: &mut BoxedStream,
+    resp_buf: &mut Vec<u8>,
+    wait: Duration,
+) -> Result<Option<usize>> {
+    if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Ok(Some(pos));
+    }
+    let mut tmp = [0u8; 4096];
+    timeout(wait, async {
+        while resp_buf.len() < 65536 {
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, anyhow::Error>(None);
+            }
+            resp_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .context("upstream plain HTTP response head timeout")?
+}
+
 /// Perform a single-request/single-response HTTP exchange over a 403-rejected HTTP proxy:
-/// forwards ONLY this single request body to upstream, forces `Connection: close` on the
-/// response head back to the client, forwards the single response body cleanly, and closes
-/// the socket so keep-alive clients open a fresh connection (and never send unrewritten
-/// origin-form / unauthenticated follow-up requests over the raw socket).
+/// enforces RFC 9112 §6.3 framing rules, transparently relays `1xx` interim responses (e.g.
+/// `100 Continue`) without tearing down the connection, forces `Connection: close` on the
+/// final response head back to the client, forwards the single response body cleanly, and
+/// closes the socket so keep-alive clients open a fresh connection.
 async fn forward_single_plain_http_exchange(
     client: &mut TcpStream,
     upstream: &mut BoxedStream,
@@ -1072,44 +1288,98 @@ async fn forward_single_plain_http_exchange(
         .and_then(|l| l.split_whitespace().next())
         .unwrap_or("GET")
         .to_ascii_uppercase();
-    let req_chunked = header_has_chunked_te(&orig_head_str);
+    let req_chunked = match header_validate_request_te(&orig_head_str) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = client.shutdown().await;
+            return Err(err);
+        }
+    };
     let req_cl = header_content_length_strict(&orig_head_str)?;
+    if req_chunked && req_cl.is_some() {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = client.shutdown().await;
+        bail!("rejected conflicting Transfer-Encoding and Content-Length headers");
+    }
+    let _ = header_has_any_transfer_encoding;
+
+    let expect_100 = header_has_expect_100(&orig_head_str);
+    let has_req_body = req_chunked || req_cl.unwrap_or(0) > 0;
+    let mut resp_buf = Vec::with_capacity(4096);
+    let mut skip_req_body = false;
 
     upstream.write_all(rewritten_req_head).await?;
-    if req_chunked {
-        forward_chunked_stream(client, upstream, leftover_req_body).await?;
-    } else if let Some(cl) = req_cl {
-        if cl > 0 {
-            forward_exact_bytes(client, upstream, leftover_req_body, cl).await?;
-        }
-    }
     upstream.flush().await?;
 
-    // Read response head from upstream (preserving any body bytes read alongside headers)
-    let mut resp_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let sep = timeout(Duration::from_secs(30), async {
-        while resp_buf.len() < 65536 {
-            let n = upstream.read(&mut tmp).await?;
-            if n == 0 {
-                return Ok::<Option<usize>, anyhow::Error>(None);
-            }
-            resp_buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok(Some(pos));
+    // If client requested `Expect: 100-continue` and has not yet pipelined body bytes,
+    // wait briefly for upstream `100 Continue` (or early final error like 417/401) first.
+    if expect_100 && has_req_body && leftover_req_body.is_empty() {
+        if let Ok(Some(pos)) =
+            read_next_http_head_from_buf(upstream, &mut resp_buf, Duration::from_secs(2)).await
+        {
+            let first_line = String::from_utf8_lossy(&resp_buf[..pos])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let code = parse_http_status_code(&first_line);
+            if matches!(code, Some(100..=199)) && code != Some(101) {
+                client.write_all(&resp_buf[..pos + 4]).await?;
+                client.flush().await?;
+                resp_buf.drain(..pos + 4);
+            } else {
+                // Upstream returned a final response (e.g. 401/417) without asking for the body.
+                skip_req_body = true;
             }
         }
-        Ok(None)
-    })
-    .await
-    .context("upstream plain HTTP response head timeout")??;
+    }
 
-    let Some(pos) = sep else {
-        if !resp_buf.is_empty() {
-            let _ = client.write_all(&resp_buf).await;
+    if !skip_req_body {
+        if req_chunked {
+            forward_chunked_stream(client, upstream, leftover_req_body).await?;
+        } else if let Some(cl) = req_cl {
+            if cl > 0 {
+                forward_exact_bytes(client, upstream, leftover_req_body, cl).await?;
+            }
         }
-        let _ = client.shutdown().await;
-        return Ok(());
+        upstream.flush().await?;
+    }
+
+    // Read response heads, forwarding any 1xx interim responses (100 Continue, 102, 103)
+    // verbatim without injecting `Connection: close` or closing the socket prematurely.
+    let mut interim_count = 0usize;
+    let pos = loop {
+        let sep = read_next_http_head_from_buf(upstream, &mut resp_buf, Duration::from_secs(30))
+            .await?;
+        let Some(p) = sep else {
+            if !resp_buf.is_empty() {
+                let _ = client.write_all(&resp_buf).await;
+            }
+            let _ = client.shutdown().await;
+            return Ok(());
+        };
+        let first_line = String::from_utf8_lossy(&resp_buf[..p])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let code = parse_http_status_code(&first_line);
+        if matches!(code, Some(100..=199)) && code != Some(101) {
+            interim_count += 1;
+            if interim_count > 8 {
+                bail!("too many 1xx interim responses from upstream proxy");
+            }
+            client.write_all(&resp_buf[..p + 4]).await?;
+            client.flush().await?;
+            resp_buf.drain(..p + 4);
+            continue;
+        }
+        break p;
     };
 
     let raw_resp_head = &resp_buf[..pos];
@@ -1118,8 +1388,7 @@ async fn forward_single_plain_http_exchange(
     client.write_all(&rewritten_resp_head).await?;
 
     let leftover_resp_body = &resp_buf[pos + 4..];
-    let no_body = req_method == "HEAD"
-        || matches!(status_code, Some(100..=199 | 204 | 304));
+    let no_body = req_method == "HEAD" || matches!(status_code, Some(100..=199 | 204 | 304));
     if !no_body {
         if header_has_chunked_te(&resp_head_str) {
             let _ = forward_chunked_stream(upstream, client, leftover_resp_body).await;
@@ -1166,7 +1435,7 @@ async fn handle_http_upstream(
     .await
     .context("upstream http(s) proxy connect timeout")??;
 
-    let auth_hdr = if !username.is_empty() {
+    let auth_hdr = if !username.is_empty() || !password.is_empty() {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
         format!("Proxy-Authorization: Basic {token}\r\n")
     } else {
@@ -1226,7 +1495,11 @@ async fn handle_http_upstream(
         let Some(rewritten) =
             rewrite_plain_http_for_proxy(&req_buf[..pos], &req.host, req.port, &auth_hdr)
         else {
-            bail!("CONNECT rejected ({first_line}) for non-HTTP protocol");
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = client.shutdown().await;
+            bail!("CONNECT rejected ({first_line}) for malformed or non-HTTP request");
         };
 
         let mut fresh_upstream = timeout(
@@ -1256,8 +1529,239 @@ async fn handle_http_upstream(
     bail!("HTTP CONNECT failed: {first_line}");
 }
 
-/// 3. 100% Pure-Rust SSH v2 Dynamic SOCKS5 Tunnel via `russh` (`direct-tcpip`) with auto-reconnect.
-struct KameleoSshHandler;
+/// 3. 100% Pure-Rust SSH v2 Dynamic SOCKS5 Tunnel via `russh` (`direct-tcpip`) with auto-reconnect
+/// and SSH host key verification (known_hosts + TOFU pinning + optional strict mode / explicit fingerprints).
+static SSH_KNOWN_HOSTS_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static SSH_KNOWN_HOSTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SSH_PINNED_KEYS_MEM: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// Configure the persistent `ssh_known_hosts` file path used by Kameleo's SSH proxy verifier.
+pub fn set_ssh_known_hosts_path(path: PathBuf) {
+    let cell = SSH_KNOWN_HOSTS_OVERRIDE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(path);
+    }
+}
+
+fn canonical_ssh_host_token(host: &str, port: u16) -> String {
+    let clean = strip_host_brackets(host).trim().to_ascii_lowercase();
+    if port == 22 {
+        clean
+    } else {
+        format!("[{clean}]:{port}")
+    }
+}
+
+fn default_kameleo_ssh_known_hosts_path() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("KAMELEO_SSH_KNOWN_HOSTS") {
+        let t = env_p.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    if let Some(cell) = SSH_KNOWN_HOSTS_OVERRIDE.get() {
+        if let Ok(g) = cell.lock() {
+            if let Some(ref p) = *g {
+                return Some(p.clone());
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join("KameleoLocalRust").join("ssh_known_hosts"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return Some(PathBuf::from(home).join(".kameleo_ssh_known_hosts"));
+        }
+        None
+    }
+}
+
+fn user_openssh_known_hosts_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".ssh").join("known_hosts"))
+        .filter(|p| p.is_file())
+}
+
+fn ssh_known_hosts_line_matches_host(hosts_field: &str, canonical: &str, clean_host: &str, port: u16) -> bool {
+    let bracketed_with_port = format!("[{clean_host}]:{port}");
+    for pat in hosts_field.split(',') {
+        let p = pat.trim().to_ascii_lowercase();
+        if p.is_empty() || p.starts_with("|1|") {
+            continue;
+        }
+        if p == canonical || p == bracketed_with_port || (port == 22 && p == clean_host) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect a `known_hosts` file for entries matching `(host, port)`.
+/// Returns:
+/// - `Some(true)` if an entry matches both host and key fingerprint
+/// - `Some(false)` if an entry exists for this host with a DIFFERENT key (MITM / key rotation!)
+/// - `None` if this host has no entry in the file
+fn lookup_host_in_known_hosts_file(path: &Path, host: &str, port: u16, presented_fp: &str) -> Option<bool> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let canonical = canonical_ssh_host_token(host, port);
+    let clean_host = strip_host_brackets(host).trim().to_ascii_lowercase();
+    let mut saw_host = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hosts_field) = parts.next() else { continue };
+        let Some(key_type) = parts.next() else { continue };
+        let Some(key_data) = parts.next() else { continue };
+        if !ssh_known_hosts_line_matches_host(hosts_field, &canonical, &clean_host, port) {
+            continue;
+        }
+        saw_host = true;
+        if key_data == presented_fp {
+            return Some(true);
+        }
+        // Standard OpenSSH known_hosts stores base64 public key blob; parse and compute SHA256 fingerprint
+        let openssh_str = format!("{key_type} {key_data}");
+        if let Ok(pk) = russh::keys::ssh_key::PublicKey::from_openssh(&openssh_str) {
+            let stored_fp = pk
+                .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+                .to_string();
+            if stored_fp == presented_fp {
+                return Some(true);
+            }
+        }
+    }
+    if saw_host {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Verify an SSH server host key against explicit trusted fingerprints, OpenSSH `~/.ssh/known_hosts`,
+/// Kameleo's persisted `ssh_known_hosts`, and in-memory TOFU pin table.
+/// - Mismatched key for any previously known host is ALWAYS rejected (`Ok(false)`), blocking MITM.
+/// - Unknown hosts are rejected in strict mode (`strict=true` or `KAMELEO_SSH_STRICT_HOST_KEY=1`),
+///   or pinned via TOFU (memory + disk) in default interactive mode so subsequent connections enforce exact match.
+pub fn verify_or_pin_ssh_host_key(
+    host: &str,
+    port: u16,
+    key_type: &str,
+    fingerprint: &str,
+    strict: bool,
+    known_hosts_override: Option<&Path>,
+) -> Result<bool> {
+    let host_t = host.trim();
+    let fp = fingerprint.trim();
+    let clean_kt = key_type.trim();
+    if host_t.is_empty()
+        || fp.is_empty()
+        || !is_valid_host_str(host_t)
+        || fp.chars().any(|c| c.is_control() || c.is_whitespace())
+        || clean_kt.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Ok(false);
+    }
+
+    // 1. Optional explicit pinned fingerprint allowlist (`KAMELEO_SSH_TRUSTED_FINGERPRINTS=SHA256:...,SHA256:...`)
+    if let Ok(allow) = std::env::var("KAMELEO_SSH_TRUSTED_FINGERPRINTS") {
+        let items: Vec<&str> = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return Ok(items.iter().any(|allowed| *allowed == fp));
+        }
+    }
+
+    let _io_guard = SSH_KNOWN_HOSTS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 2. Check user's OpenSSH ~/.ssh/known_hosts first when no explicit override file was given
+    if known_hosts_override.is_none() {
+        if let Some(openssh_kh) = user_openssh_known_hosts_path() {
+            if let Some(matched) = lookup_host_in_known_hosts_file(&openssh_kh, host, port, fp) {
+                return Ok(matched);
+            }
+        }
+    }
+
+    // 3. Check Kameleo's persistent ssh_known_hosts file
+    let kh_path_owned = known_hosts_override
+        .map(Path::to_path_buf)
+        .or_else(default_kameleo_ssh_known_hosts_path);
+    if let Some(ref kh_path) = kh_path_owned {
+        if let Some(matched) = lookup_host_in_known_hosts_file(kh_path, host, port, fp) {
+            return Ok(matched);
+        }
+    }
+
+    // 4. Check in-memory TOFU pin table (only when using default store, not an isolated override path)
+    let canonical = canonical_ssh_host_token(host, port);
+    if known_hosts_override.is_none() {
+        let mem = SSH_PINNED_KEYS_MEM.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = mem.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_fp) = guard.get(&canonical) {
+            return Ok(existing_fp == fp);
+        }
+    }
+
+    // 5. Host never seen before: enforce strict mode or perform TOFU pin
+    let env_strict = std::env::var("KAMELEO_SSH_STRICT_HOST_KEY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if strict || env_strict {
+        return Ok(false);
+    }
+
+    if let Some(ref kh_path) = kh_path_owned {
+        if let Some(parent) = kh_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(kh_path)
+        {
+            use std::io::Write;
+            let clean_kt = key_type.trim();
+            let kt = if clean_kt.is_empty() { "ssh-key" } else { clean_kt };
+            let _ = writeln!(f, "{canonical} {kt} {fp}");
+        }
+    }
+    if known_hosts_override.is_none() {
+        let mem = SSH_PINNED_KEYS_MEM.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = mem.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(canonical, fp.to_string());
+    }
+    Ok(true)
+}
+
+struct KameleoSshHandler {
+    host: String,
+    port: u16,
+}
+
+impl KameleoSshHandler {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: strip_host_brackets(host).trim().to_string(),
+            port,
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl russh::client::Handler for KameleoSshHandler {
@@ -1265,9 +1769,13 @@ impl russh::client::Handler for KameleoSshHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::ssh_key::PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+        let fp = server_public_key
+            .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+            .to_string();
+        let kt = server_public_key.algorithm().as_str().to_string();
+        Ok(verify_or_pin_ssh_host_key(&self.host, self.port, &kt, &fp, false, None).unwrap_or(false))
     }
 }
 
@@ -1287,7 +1795,11 @@ async fn connect_ssh_session(
     let clean_host = strip_host_brackets(ssh_host);
     let mut session = timeout(
         timeout_dur,
-        russh::client::connect(config, (clean_host, ssh_port), KameleoSshHandler),
+        russh::client::connect(
+            config,
+            (clean_host, ssh_port),
+            KameleoSshHandler::new(clean_host, ssh_port),
+        ),
     )
     .await
     .context("SSH TCP/handshake timed out")??;
@@ -1386,6 +1898,7 @@ pub async fn start_native_ssh_socks5_relay(
     username: String,
     password: String,
 ) -> Result<ProxyTunnelHandle> {
+    validate_host_str(&ssh_host)?;
     let initial = connect_ssh_session(
         &ssh_host,
         ssh_port,
@@ -1404,20 +1917,33 @@ pub async fn start_native_ssh_socks5_relay(
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = oneshot::channel::<()>();
+    let (tx, mut rx) = watch::channel(false);
 
     tokio::spawn(async move {
         loop {
+            if *rx.borrow() {
+                pool.disconnect().await;
+                break;
+            }
             tokio::select! {
-                _ = &mut rx => {
-                    pool.disconnect().await;
-                    break;
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        pool.disconnect().await;
+                        break;
+                    }
                 }
                 accepted = listener.accept() => {
                     let Ok((client, _)) = accepted else { break };
                     let pool_c = pool.clone();
+                    let mut conn_rx = rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_ssh_socks5_client(client, pool_c).await;
+                        if *conn_rx.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = conn_rx.changed() => {}
+                            _ = handle_ssh_socks5_client(client, pool_c) => {}
+                        }
                     });
                 }
             }
@@ -1632,8 +2158,8 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
         let len_str = std::str::from_utf8(&raw[i..i + rn])
             .map_err(|_| anyhow!("invalid UTF-8 in chunk size"))?;
         let hex_tok = len_str.split(';').next().unwrap_or("").trim();
-        if hex_tok.is_empty() {
-            bail!("empty chunk size");
+        if hex_tok.is_empty() || !hex_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid hex chunk size: {hex_tok}");
         }
         let size = usize::from_str_radix(hex_tok, 16)
             .map_err(|_| anyhow!("invalid hex chunk size: {hex_tok}"))?;
@@ -1673,6 +2199,9 @@ fn chunked_body_is_complete(raw: &[u8]) -> bool {
             return true; // malformed -> stop waiting
         };
         let hex_tok = len_str.split(';').next().unwrap_or("").trim();
+        if hex_tok.is_empty() || !hex_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true; // malformed -> stop waiting
+        }
         let Ok(size) = usize::from_str_radix(hex_tok, 16) else {
             return true; // malformed -> stop waiting
         };
@@ -1803,7 +2332,7 @@ async fn http_get_json_via_proxy(
     // If a CONNECT-only proxy rejects/closes absolute-URI without 407, fall back to CONNECT.
     if (scheme_l == "http" || scheme_l == "https") && !is_https {
         let use_tls = scheme_l == "https";
-        let auth_hdr = if !username.is_empty() {
+        let auth_hdr = if !username.is_empty() || !password.is_empty() {
             let tok = base64::engine::general_purpose::STANDARD
                 .encode(format!("{username}:{password}"));
             format!("Proxy-Authorization: Basic {tok}\r\n")
@@ -1872,7 +2401,7 @@ async fn http_get_json_via_proxy(
             "http" | "https" => {
                 let use_tls = scheme_l == "https";
                 let mut s = connect_upstream_http_stream(proxy_host, proxy_port, use_tls).await?;
-                let auth_hdr = if !username.is_empty() {
+                let auth_hdr = if !username.is_empty() || !password.is_empty() {
                     let tok = base64::engine::general_purpose::STANDARD
                         .encode(format!("{username}:{password}"));
                     format!("Proxy-Authorization: Basic {tok}\r\n")
@@ -1928,69 +2457,168 @@ async fn http_get_json_via_proxy(
     Ok(parsed)
 }
 
+fn sanitize_geo_text(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Strictly validate an IANA timezone identifier (e.g. `America/New_York`, `Europe/London`, `UTC`).
+pub fn is_valid_iana_timezone(tz: &str) -> bool {
+    let t = tz.trim();
+    if t.is_empty() || t.len() > 64 || t.contains("..") {
+        return false;
+    }
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    if t.starts_with('/') || t.ends_with('/') || t.contains("//") {
+        return false;
+    }
+    if matches!(t, "UTC" | "GMT" | "EST" | "CST" | "MST" | "PST" | "CET" | "EET" | "WET" | "HST") {
+        return true;
+    }
+    let parts: Vec<&str> = t.split('/').collect();
+    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    matches!(
+        parts[0],
+        "Africa"
+            | "America"
+            | "Antarctica"
+            | "Arctic"
+            | "Asia"
+            | "Atlantic"
+            | "Australia"
+            | "Brazil"
+            | "Canada"
+            | "Chile"
+            | "Etc"
+            | "Europe"
+            | "Indian"
+            | "Mexico"
+            | "Pacific"
+            | "US"
+    )
+}
+
+fn json_val_to_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
 fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
     if v.get("status").and_then(Value::as_str) == Some("fail")
         || v.get("success").and_then(Value::as_bool) == Some(false)
+        || v.get("error").and_then(Value::as_bool) == Some(true)
     {
-        let msg = v.get("message").and_then(Value::as_str).unwrap_or("fail");
-        bail!("GeoIP lookup failed: {msg}");
+        let msg = v
+            .get("message")
+            .or_else(|| v.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("fail");
+        bail!("GeoIP lookup failed: {}", sanitize_geo_text(msg, 128));
     }
-    let ip = v
+    let ip_raw = v
         .get("query")
         .or_else(|| v.get("ip"))
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
-        .to_string();
-    if ip.is_empty() {
+        .trim();
+    if ip_raw.is_empty() {
         bail!("GeoIP JSON missing IP address");
     }
-    let country_code = v
+    let parsed_ip: IpAddr = ip_raw
+        .parse()
+        .map_err(|_| anyhow!("GeoIP JSON returned invalid IP address"))?;
+    let ip = parsed_ip.to_string();
+
+    let cc_raw = v
         .get("countryCode")
         .or_else(|| v.get("country_code"))
         .and_then(Value::as_str)
-        .unwrap_or("US")
-        .to_string();
-    let country = v
-        .get("country")
-        .and_then(Value::as_str)
-        .unwrap_or(&country_code)
-        .to_string();
-    let region = v
-        .get("regionName")
-        .or_else(|| v.get("region"))
-        .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string();
-    let city = v
-        .get("city")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let timezone = v
+        .trim();
+    let country_code = if cc_raw.is_empty() {
+        "US".to_string()
+    } else if cc_raw.len() == 2 && cc_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        cc_raw.to_ascii_uppercase()
+    } else {
+        bail!("GeoIP JSON returned invalid countryCode");
+    };
+
+    let country = sanitize_geo_text(
+        v.get("country")
+            .or_else(|| v.get("country_name"))
+            .and_then(Value::as_str)
+            .unwrap_or(&country_code),
+        96,
+    );
+    let region = sanitize_geo_text(
+        v.get("regionName")
+            .or_else(|| v.get("region"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        96,
+    );
+    let city = sanitize_geo_text(v.get("city").and_then(Value::as_str).unwrap_or(""), 96);
+
+    let tz_raw = v
         .get("timezone")
         .and_then(|tz| {
             tz.as_str()
                 .map(String::from)
                 .or_else(|| tz.get("id").and_then(Value::as_str).map(String::from))
         })
-        .unwrap_or_else(|| "America/New_York".into());
-    let latitude = v
-        .get("lat")
-        .or_else(|| v.get("latitude"))
-        .and_then(Value::as_f64)
-        .unwrap_or(40.7128);
-    let longitude = v
-        .get("lon")
-        .or_else(|| v.get("longitude"))
-        .and_then(Value::as_f64)
-        .unwrap_or(-74.0060);
-    let isp = v
-        .get("isp")
-        .or_else(|| v.get("org"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or_default();
+    let timezone = if tz_raw.trim().is_empty() {
+        "America/New_York".to_string()
+    } else if is_valid_iana_timezone(&tz_raw) {
+        tz_raw.trim().to_string()
+    } else {
+        bail!("GeoIP JSON returned invalid IANA timezone");
+    };
+
+    let latitude = match v.get("lat").or_else(|| v.get("latitude")) {
+        Some(raw) if !raw.is_null() => {
+            let lat = json_val_to_f64(raw)
+                .ok_or_else(|| anyhow!("GeoIP JSON returned non-numeric latitude"))?;
+            if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+                bail!("GeoIP JSON returned out-of-range latitude");
+            }
+            lat
+        }
+        _ => 40.7128,
+    };
+    let longitude = match v.get("lon").or_else(|| v.get("longitude")) {
+        Some(raw) if !raw.is_null() => {
+            let lon = json_val_to_f64(raw)
+                .ok_or_else(|| anyhow!("GeoIP JSON returned non-numeric longitude"))?;
+            if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+                bail!("GeoIP JSON returned out-of-range longitude");
+            }
+            lon
+        }
+        _ => -74.0060,
+    };
+
+    let isp = sanitize_geo_text(
+        v.get("isp")
+            .or_else(|| v.get("org"))
+            .or_else(|| v.get("organization_name"))
+            .or_else(|| v.pointer("/connection/isp"))
+            .or_else(|| v.pointer("/connection/org"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        128,
+    );
 
     let (lang, langs) = country_to_locale(&country_code);
     Ok(ProxyGeoInfo {
@@ -2010,7 +2638,9 @@ fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
 }
 
 /// Resolve the proxy's real exit IP, timezone, coordinates, and locale strictly THROUGH the proxy.
-/// Supports `KAMELEO_GEOIP_URL` env override for deterministic offline testing or self-hosted GeoIP.
+/// Uses HTTPS-only providers by default so proxies / MITMs cannot tamper with plaintext GeoIP responses.
+/// Supports `KAMELEO_GEOIP_URL` env override for deterministic offline testing or self-hosted GeoIP,
+/// and optional `KAMELEO_ALLOW_PLAINTEXT_GEOIP=1` if legacy plaintext fallback is explicitly desired.
 pub async fn resolve_proxy_geoip(
     scheme: &str,
     host: &str,
@@ -2031,12 +2661,18 @@ pub async fn resolve_proxy_geoip(
         }
     }
     if urls.is_empty() {
-        urls.push(
-            "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,query"
-                .to_string(),
-        );
         urls.push("https://ipwho.is/".to_string());
-        urls.push("http://ipwho.is/".to_string());
+        urls.push("https://ipapi.co/json/".to_string());
+        urls.push("https://get.geojs.io/v1/ip/geo.json".to_string());
+        let allow_plaintext = std::env::var("KAMELEO_ALLOW_PLAINTEXT_GEOIP")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if allow_plaintext {
+            urls.push(
+                "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,query"
+                    .to_string(),
+            );
+        }
     }
 
     // For SSH, spin up an ephemeral local SOCKS5 relay over `russh` for the GeoIP check
@@ -2159,17 +2795,10 @@ pub async fn test_proxy_connection_full(
     let clean_host = strip_host_brackets(host);
     let dur = Duration::from_secs(timeout_secs.max(1));
     let t0 = Instant::now();
-    let resolved: SocketAddr = match timeout(dur, tokio::net::lookup_host((clean_host, port))).await {
-        Ok(Ok(mut iter)) => match iter.next() {
-            Some(addr) => {
-                steps.push(DiagnosticStep {
-                    step: "dns_resolve".into(),
-                    ok: true,
-                    detail: format!("{} -> {}", host, addr.ip()),
-                });
-                addr
-            }
-            None => {
+    let resolved_addrs: Vec<SocketAddr> = match timeout(dur, tokio::net::lookup_host((clean_host, port))).await {
+        Ok(Ok(iter)) => {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            if addrs.is_empty() {
                 steps.push(DiagnosticStep {
                     step: "dns_resolve".into(),
                     ok: false,
@@ -2183,7 +2812,19 @@ pub async fn test_proxy_connection_full(
                     steps,
                 };
             }
-        },
+            let summary = if addrs.len() == 1 {
+                format!("{} -> {}", host, addrs[0].ip())
+            } else {
+                let list: Vec<String> = addrs.iter().take(4).map(|a| a.ip().to_string()).collect();
+                format!("{} -> [{}]", host, list.join(", "))
+            };
+            steps.push(DiagnosticStep {
+                step: "dns_resolve".into(),
+                ok: true,
+                detail: summary,
+            });
+            addrs
+        }
         Ok(Err(err)) => {
             steps.push(DiagnosticStep {
                 step: "dns_resolve".into(),
@@ -2214,35 +2855,51 @@ pub async fn test_proxy_connection_full(
         }
     };
 
-    let mut stream = match timeout(dur, TcpStream::connect(resolved)).await {
-        Ok(Ok(s)) => {
+    // Try every resolved address (handles dual-stack hosts like `localhost` where `::1` resolves before `127.0.0.1`)
+    let mut connected: Option<(SocketAddr, TcpStream)> = None;
+    let mut last_connect_err = String::from("TCP connect failed");
+    let deadline = Instant::now() + dur;
+    for (idx, addr) in resolved_addrs.iter().copied().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            last_connect_err = "TCP connect timed out".into();
+            break;
+        }
+        let left_count = (resolved_addrs.len() - idx) as u32;
+        let slice = if left_count > 1 {
+            (rem / left_count).max(Duration::from_millis(500)).min(rem)
+        } else {
+            rem
+        };
+        match timeout(slice, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                connected = Some((addr, s));
+                break;
+            }
+            Ok(Err(err)) => {
+                last_connect_err = format!("{addr}: {err}");
+            }
+            Err(_) => {
+                last_connect_err = format!("{addr}: TCP connect timed out");
+            }
+        }
+    }
+
+    let (resolved, mut stream) = match connected {
+        Some((addr, s)) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             steps.push(DiagnosticStep {
                 step: "tcp_connect".into(),
                 ok: true,
-                detail: format!("Connected in {:.1} ms", ms),
+                detail: format!("Connected to {} in {:.1} ms", addr.ip(), ms),
             });
-            s
+            (addr, s)
         }
-        Ok(Err(err)) => {
+        None => {
             steps.push(DiagnosticStep {
                 step: "tcp_connect".into(),
                 ok: false,
-                detail: err.to_string(),
-            });
-            return ProxyTestResult {
-                ok: false,
-                status: "failed".into(),
-                scheme: Some(scheme_l),
-                geo: None,
-                steps,
-            };
-        }
-        Err(_) => {
-            steps.push(DiagnosticStep {
-                step: "tcp_connect".into(),
-                ok: false,
-                detail: "TCP connect timed out".into(),
+                detail: last_connect_err,
             });
             return ProxyTestResult {
                 ok: false,
@@ -2257,7 +2914,7 @@ pub async fn test_proxy_connection_full(
     let handshake_res: Result<bool> = timeout(dur, async {
         match scheme_l.as_str() {
             "socks5" => {
-                let greeting: &[u8] = if username.is_empty() {
+                let greeting: &[u8] = if username.is_empty() && password.is_empty() {
                     &[5, 1, 0]
                 } else {
                     &[5, 2, 0, 2]
@@ -2340,7 +2997,7 @@ pub async fn test_proxy_connection_full(
                 } else {
                     Box::new(stream)
                 };
-                let auth_hdr = if !username.is_empty() {
+                let auth_hdr = if !username.is_empty() || !password.is_empty() {
                     let token = base64::engine::general_purpose::STANDARD
                         .encode(format!("{username}:{password}"));
                     format!("Proxy-Authorization: Basic {token}\r\n")
@@ -2353,7 +3010,7 @@ pub async fn test_proxy_connection_full(
                 http_stream.write_all(req.as_bytes()).await?;
                 let rbuf = read_http_response_head(&mut http_stream, 4096).await?;
                 let text = String::from_utf8_lossy(&rbuf);
-                let banner = text.lines().next().unwrap_or("").trim().to_string();
+                let banner = sanitize_geo_text(text.lines().next().unwrap_or(""), 160);
                 // Strictly require exact HTTP 200 (never treat 403 / 407 / "403 Error 2001" as OK!)
                 let ok = is_http_200_status_line(&banner);
                 steps.push(DiagnosticStep {
@@ -2375,7 +3032,13 @@ pub async fn test_proxy_connection_full(
                     inactivity_timeout: Some(dur),
                     ..Default::default()
                 });
-                let mut sess = match russh::client::connect(config, resolved, KameleoSshHandler).await {
+                let mut sess = match russh::client::connect(
+                    config,
+                    resolved,
+                    KameleoSshHandler::new(clean_host, port),
+                )
+                .await
+                {
                     Ok(s) => {
                         steps.push(DiagnosticStep {
                             step: "ssh_handshake".into(),
@@ -2497,6 +3160,7 @@ pub async fn test_proxy_connection_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     #[tokio::test]
     async fn test_mock_socks5_auth_probe_and_relay() {
@@ -3387,5 +4051,427 @@ mod tests {
 
         let no_host = test_proxy_connection_full("http", "", 8080, "", "", 2, false).await;
         assert!(!no_host.ok && no_host.status == "failed", "http empty host must fail closed: {:?}", no_host);
+    }
+
+    #[test]
+    fn test_v211_ssh_host_key_tofu_mitm_and_strict_mode() {
+        let kh = std::env::temp_dir().join(format!(
+            "km_ssh_kh_{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&kh);
+
+        // Strict mode MUST reject unknown host
+        assert!(
+            !verify_or_pin_ssh_host_key("ssh.example.test", 2222, "ssh-ed25519", "SHA256:AAAA1111", true, Some(&kh)).unwrap(),
+            "strict mode must reject unknown SSH host key"
+        );
+        // TOFU mode pins key on first contact
+        assert!(
+            verify_or_pin_ssh_host_key("ssh.example.test", 2222, "ssh-ed25519", "SHA256:AAAA1111", false, Some(&kh)).unwrap(),
+            "TOFU mode must pin first-seen key"
+        );
+        // Repeat contact with identical key passes even in strict mode
+        assert!(
+            verify_or_pin_ssh_host_key("ssh.example.test", 2222, "ssh-ed25519", "SHA256:AAAA1111", true, Some(&kh)).unwrap(),
+            "matching pinned key must pass"
+        );
+        // Active MITM presenting a DIFFERENT key MUST be rejected!
+        assert!(
+            !verify_or_pin_ssh_host_key("ssh.example.test", 2222, "ssh-ed25519", "SHA256:MITM_EVIL", false, Some(&kh)).unwrap(),
+            "mismatched SSH host key must be rejected (MITM blocked)"
+        );
+
+        let _ = std::fs::remove_file(&kh);
+    }
+
+    #[test]
+    fn test_v211_geoip_validation_blocks_spoofed_ip_tz_coords() {
+        // XSS / invalid IP rejected
+        let bad_ip = serde_json::json!({
+            "query": "198.51.100.1\";alert(1);//",
+            "countryCode": "US",
+            "timezone": "America/New_York",
+            "lat": 40.7,
+            "lon": -74.0
+        });
+        assert!(parse_geo_json(&bad_ip, 10.0).is_err(), "malformed IP must be rejected");
+
+        // Bogus timezone rejected
+        let bad_tz = serde_json::json!({
+            "ip": "198.51.100.1",
+            "country_code": "US",
+            "timezone": "Evil/Tampered_TZ",
+            "latitude": 40.7,
+            "longitude": -74.0
+        });
+        assert!(parse_geo_json(&bad_tz, 10.0).is_err(), "invalid IANA timezone must be rejected");
+
+        // Out-of-range latitude/longitude rejected
+        let bad_coord = serde_json::json!({
+            "ip": "198.51.100.1",
+            "country_code": "US",
+            "timezone": "America/New_York",
+            "latitude": 999.123,
+            "longitude": -999.456
+        });
+        assert!(parse_geo_json(&bad_coord, 10.0).is_err(), "out-of-range coords must be rejected");
+
+        // Valid geojs.io string-encoded coordinates & ipapi.co country_name succeed
+        let good = serde_json::json!({
+            "ip": "198.51.100.42",
+            "country_code": "de",
+            "country_name": "Germany",
+            "city": "Frankfurt",
+            "timezone": "Europe/Berlin",
+            "latitude": "50.1109",
+            "longitude": "8.6821",
+            "organization_name": "TestISP"
+        });
+        let info = parse_geo_json(&good, 12.3).unwrap();
+        assert_eq!(info.ip, "198.51.100.42");
+        assert_eq!(info.country_code, "DE");
+        assert_eq!(info.timezone, "Europe/Berlin");
+        assert!((info.latitude - 50.1109).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn test_v211_squid_403_rejects_cl_te_smuggling_and_relays_100_continue() {
+        // 1. Unit check: CL+TE smuggling rejected at rewrite layer
+        let cl_te = b"POST /smuggle HTTP/1.1\r\nHost: target.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked";
+        assert!(
+            rewrite_plain_http_for_proxy(cl_te, "target.local", 80, "").is_none(),
+            "CL+TE request must be rejected per RFC 9112 §6.3"
+        );
+
+        // 2. Live relay check: upstream rejects CONNECT:80 with 403, then replies `100 Continue` + `200 OK`
+        let up_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_srv.local_addr().unwrap().port();
+        let cl_te_reached_upstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cl_te_flag = cl_te_reached_upstream.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = up_srv.accept().await else { break };
+                let flag = cl_te_flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/smuggle") {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if req.starts_with("CONNECT ") {
+                        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if req.starts_with("POST http://") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nSUCCESS",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut relay = start_native_http_relay("127.0.0.1".into(), up_port, "u".into(), "p".into())
+            .await
+            .unwrap();
+
+        // Send Expect: 100-continue POST -> MUST receive BOTH 100 Continue and 200 OK SUCCESS!
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            let mut g = [0u8; 2];
+            c.read_exact(&mut g).await.unwrap();
+            let dom = b"target.local";
+            let mut s5req = vec![5u8, 1, 0, 3, dom.len() as u8];
+            s5req.extend_from_slice(dom);
+            s5req.extend_from_slice(&80u16.to_be_bytes());
+            c.write_all(&s5req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0);
+            c.write_all(b"POST /upload HTTP/1.1\r\nHost: target.local\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            timeout(Duration::from_secs(3), c.read_to_end(&mut resp)).await.unwrap().unwrap();
+            let txt = String::from_utf8_lossy(&resp);
+            assert!(txt.contains("100 Continue"), "missing 100 Continue: {txt}");
+            assert!(txt.contains("200 OK") && txt.ends_with("SUCCESS"), "missing final 200 OK body: {txt}");
+        }
+
+        // Send CL+TE smuggling request -> MUST receive 400 Bad Request and NEVER reach upstream!
+        {
+            let mut c = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            let mut g = [0u8; 2];
+            c.read_exact(&mut g).await.unwrap();
+            let dom = b"target.local";
+            let mut s5req = vec![5u8, 1, 0, 3, dom.len() as u8];
+            s5req.extend_from_slice(dom);
+            s5req.extend_from_slice(&80u16.to_be_bytes());
+            c.write_all(&s5req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            c.write_all(b"POST /smuggle HTTP/1.1\r\nHost: target.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            timeout(Duration::from_secs(3), c.read_to_end(&mut resp)).await.unwrap().unwrap();
+            let txt = String::from_utf8_lossy(&resp);
+            assert!(txt.contains("400 Bad Request"), "expected 400 on CL+TE: {txt}");
+        }
+        assert!(
+            !cl_te_reached_upstream.load(std::sync::atomic::Ordering::SeqCst),
+            "CL+TE smuggled request must never reach upstream proxy"
+        );
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn test_v211_stop_tunnel_aborts_active_tcp_and_dual_stack_localhost_probe() {
+        // 1. Dual-stack localhost probe against IPv4 127.0.0.1-only mock HTTP proxy
+        let echo_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_srv.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let Ok(n) = s.read(&mut buf).await else { break };
+                        if n == 0 { break; }
+                        if s.write_all(&buf[..n]).await.is_err() { break; }
+                    }
+                });
+            }
+        });
+
+        let up_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_http.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = up_http.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("CONNECT ") {
+                        let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                        if let Ok(mut target) = TcpStream::connect(("127.0.0.1", echo_port)).await {
+                            let _ = tokio::io::copy_bidirectional(&mut s, &mut target).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Probe via "localhost" (which may resolve ::1 first on Windows!) -> MUST succeed via IPv4 fallback!
+        let probe = test_proxy_connection_full("http", "localhost", up_port, "", "", 4, false).await;
+        assert!(probe.ok, "dual-stack localhost probe must fall back to IPv4: {:?}", probe);
+
+        // 2. Establish active tunnel, verify echo works, call relay.stop(), verify active connection terminates!
+        let mut relay = start_native_http_relay("127.0.0.1".into(), up_port, "".into(), "".into())
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", relay.local_port())).await.unwrap();
+        c.write_all(&[5, 1, 0]).await.unwrap();
+        let mut g = [0u8; 2];
+        c.read_exact(&mut g).await.unwrap();
+        let mut s5req = vec![5u8, 1, 0, 1, 127, 0, 0, 1];
+        s5req.extend_from_slice(&echo_port.to_be_bytes());
+        c.write_all(&s5req).await.unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0);
+
+        c.write_all(b"BEFORE_STOP").await.unwrap();
+        let mut out = [0u8; 11];
+        c.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"BEFORE_STOP");
+
+        // Stop relay: active TCP tunnel MUST tear down immediately!
+        relay.stop();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = c.write_all(b"AFTER_STOP").await;
+        let mut after = [0u8; 16];
+        let read_res = timeout(Duration::from_millis(500), c.read(&mut after)).await;
+        assert!(
+            matches!(read_res, Ok(Ok(0)) | Ok(Err(_))),
+            "active TCP tunnel must close on relay.stop(), got: {:?}",
+            read_res
+        );
+    }
+
+    #[test]
+    fn test_r2_http_smuggling_ssrf_chunk_plus_and_ssh_known_hosts_hardening() {
+        // 1. Whitespace-before-colon header smuggling MUST be rejected
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection : keep-alive",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        assert!(rewrite_plain_http_for_proxy(
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding : chunked",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        // 2. obs-fold continuation line MUST be rejected
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n X-Fold: bad",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        // 3. Non-final or duplicate chunked TE MUST be rejected
+        assert!(rewrite_plain_http_for_proxy(
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, gzip",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        assert!(rewrite_plain_http_for_proxy(
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, chunked",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        // 4. Duplicate Host header MUST be rejected
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nHost: evil.com",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        // 5. Absolute-URI authority mismatch (proxy SSRF confusion) MUST be rejected; matching authority allowed
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET https://example.com/secret HTTP/1.1\r\nHost: example.com",
+            "example.com",
+            80,
+            ""
+        )
+        .is_none());
+        assert!(rewrite_plain_http_for_proxy(
+            b"GET http://example.com/ok HTTP/1.1\r\nHost: example.com",
+            "example.com",
+            80,
+            ""
+        )
+        .is_some());
+        // 6. Chunked body `+5` sign-prefix smuggling MUST be rejected
+        assert!(decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert_eq!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+
+        // 7. SSH known_hosts rejects newline/whitespace injection and matches `[host]:22` syntax
+        let tmp = std::env::temp_dir().join(format!("km_ssh_r2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let kh = tmp.join("kh");
+        let _ = std::fs::remove_file(&kh);
+        assert!(!verify_or_pin_ssh_host_key("evil.com\n1.2.3.4", 22, "ssh-ed25519", "SHA256:aaa", false, Some(&kh)).unwrap());
+        assert!(!verify_or_pin_ssh_host_key("good.example", 22, "ssh-ed25519\nevil", "SHA256:aaa", false, Some(&kh)).unwrap());
+        assert!(!verify_or_pin_ssh_host_key("good.example", 22, "ssh-ed25519", "SHA256:aaa\nevil", false, Some(&kh)).unwrap());
+        std::fs::write(&kh, "[openssh-p22.example]:22 ssh-ed25519 SHA256:P22KEY\n").unwrap();
+        assert!(verify_or_pin_ssh_host_key("openssh-p22.example", 22, "ssh-ed25519", "SHA256:P22KEY", true, Some(&kh)).unwrap());
+        assert!(!verify_or_pin_ssh_host_key("openssh-p22.example", 22, "ssh-ed25519", "SHA256:MITM", true, Some(&kh)).unwrap());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_round3_password_only_auth_and_host_validation_and_banner_sanitize() {
+        // 1. Invalid upstream_host must be rejected immediately on relay startup
+        assert!(
+            start_native_socks5_relay_with_udp("bad host\r\n".into(), 1080, "".into(), "".into(), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            start_native_http_relay("bad host".into(), 8080, "".into(), "".into())
+                .await
+                .is_err()
+        );
+
+        // 2. Password-only SOCKS5 auth (`username=""`, `password="tok-only"`) MUST negotiate method 2 and authenticate
+        let s5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s5_port = s5.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = s5.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut h = [0u8; 2];
+                    if s.read_exact(&mut h).await.is_err() { return; }
+                    let mut m = vec![0u8; h[1] as usize];
+                    if s.read_exact(&mut m).await.is_err() { return; }
+                    if !m.contains(&2) {
+                        let _ = s.write_all(&[5, 0xFF]).await;
+                        return;
+                    }
+                    let _ = s.write_all(&[5, 2]).await;
+                    let mut ah = [0u8; 2];
+                    if s.read_exact(&mut ah).await.is_err() { return; }
+                    let mut u = vec![0u8; ah[1] as usize];
+                    if s.read_exact(&mut u).await.is_err() { return; }
+                    let mut pl = [0u8; 1];
+                    if s.read_exact(&mut pl).await.is_err() { return; }
+                    let mut p = vec![0u8; pl[0] as usize];
+                    if s.read_exact(&mut p).await.is_err() { return; }
+                    let ok = u.is_empty() && p == b"tok-only";
+                    let _ = s.write_all(&[1, if ok { 0 } else { 1 }]).await;
+                });
+            }
+        });
+        let s5_ok = test_proxy_connection_full("socks5", "127.0.0.1", s5_port, "", "tok-only", 3, false).await;
+        assert!(s5_ok.ok, "password-only SOCKS5 auth must succeed: {:?}", s5_ok);
+        let s5_bad = test_proxy_connection_full("socks5", "127.0.0.1", s5_port, "", "wrong", 3, false).await;
+        assert!(!s5_bad.ok, "wrong password-only SOCKS5 auth must fail");
+
+        // 3. Password-only HTTP proxy auth + control-char sanitization in response banner
+        let hp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hp_port = hp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let expected = format!(
+                "Proxy-Authorization: Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(":http-tok")
+            );
+            if let Ok((mut s, _)) = hp.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains(&expected) {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\x07\x1b[31mBanner\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 407 Auth Required\r\n\r\n").await;
+                }
+            }
+        });
+        let hp_ok = test_proxy_connection_full("http", "127.0.0.1", hp_port, "", "http-tok", 3, false).await;
+        assert!(hp_ok.ok, "password-only HTTP auth must succeed: {:?}", hp_ok);
+        let detail = hp_ok
+            .steps
+            .iter()
+            .find(|s| s.step == "http_connect")
+            .map(|s| s.detail.as_str())
+            .unwrap_or("");
+        assert!(!detail.chars().any(char::is_control), "banner detail must strip control chars: {detail:?}");
     }
 }

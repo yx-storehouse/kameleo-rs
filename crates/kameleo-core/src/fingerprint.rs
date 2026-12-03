@@ -793,7 +793,7 @@ pub fn is_os_coherent_gpu(os_family: &str, vendor: &str, renderer: &str) -> bool
 
 fn sample_os_fonts(os_family: &str, os_ver: &str, rng: &mut StdRng) -> Vec<&'static str> {
     let (core, opt): (&[&str], &[&str]) = match os_family {
-        "macos" => (CORE_FONTS_MACOS, OPTIONAL_FONTS_MACOS),
+        "macos" | "ios" => (CORE_FONTS_MACOS, OPTIONAL_FONTS_MACOS),
         "linux" => (CORE_FONTS_LINUX, OPTIONAL_FONTS_LINUX),
         "android" => (CORE_FONTS_ANDROID, OPTIONAL_FONTS_ANDROID),
         _ => (CORE_FONTS_WINDOWS, OPTIONAL_FONTS_WINDOWS),
@@ -831,7 +831,7 @@ pub fn default_speech_voices_for_os(os_family: &str, language: &str) -> Value {
     let short = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
 
     match os.as_str() {
-        "macos" => match short.as_str() {
+        "macos" | "ios" => match short.as_str() {
             "ja" => json!([
                 {"default": true, "name": "Kyoko", "lang": "ja-JP", "voiceURI": "Kyoko", "localService": true},
                 {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
@@ -1122,7 +1122,7 @@ fn pick_gpu_for_browser(
     browser_product: &str,
     rng: &mut StdRng,
 ) -> (String, String) {
-    if browser_product == "safari" {
+    if browser_product == "safari" || os_family == "ios" {
         return ("Apple Inc.".to_string(), "Apple GPU".to_string());
     }
     if browser_product == "firefox" {
@@ -1207,8 +1207,13 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
     }
     // Enforce browser-OS coherence matching official Kameleo v5.5.0
     if browser_product == "safari" {
-        os_family = "macos".into();
-        device_type = "desktop".into();
+        if os_family == "ios" || device_type == "mobile" {
+            os_family = "ios".into();
+            device_type = "mobile".into();
+        } else {
+            os_family = "macos".into();
+            device_type = "desktop".into();
+        }
     } else if browser_product == "firefox" {
         device_type = "desktop".into();
         if os_family == "android" || os_family == "ios" {
@@ -1266,6 +1271,21 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 dev.into(), true, dpr, w, h, w, h, cd, hw, mem, 5, dev.into(),
             )
         }
+        "ios" => {
+            const IOS_SCREENS: &[(u32, u32, u32, f64)] = &[
+                (390, 844, 24, 3.0),
+                (393, 852, 24, 3.0),
+                (430, 932, 24, 3.0),
+            ];
+            let ver = ["17.6", "18.1", "18.2", "18.3"][rng.gen_range(0..4)].to_string();
+            let ver_us = ver.replace('.', "_");
+            device_type = "mobile".into();
+            let (w, h, cd, dpr) = IOS_SCREENS[rng.gen_range(0..IOS_SCREENS.len())];
+            (
+                "iPhone", ver, format!("iPhone; CPU iPhone OS {ver_us} like Mac OS X"), "iOS", "arm",
+                "iPhone".into(), true, dpr, w, h, w, h, cd, 6, 4.0, 5, "iPhone".into(),
+            )
+        }
         _ => {
             os_family = "windows".into();
             let ver = ["10.0.0", "14.0.0", "15.0.0", "19.0.0"][rng.gen_range(0..4)].to_string();
@@ -1286,8 +1306,24 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
 
     let os_cpu = match os_family.as_str() {
         "macos" => "Intel Mac OS X 10.15",
+        "ios" => "iPhone OS 18_2",
         "linux" => "Linux x86_64",
         _ => "Windows NT 10.0; Win64; x64",
+    };
+
+    let sanitize_dotted_ver = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.len() > 32
+            || t.starts_with('.')
+            || t.ends_with('.')
+            || t.contains("..")
+            || t.split('.').count() > 4
+            || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return None;
+        }
+        Some(t.to_string())
     };
 
     let (eff_major, full_v, ua_full, ua_reduced, ua_metadata, has_screen_details, nav_caps, dev_mem_val) =
@@ -1312,26 +1348,30 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
             )
         } else if browser_product == "safari" {
             let saf_major = if p.major_version == 0 || p.major_version >= 100 {
-                27
+                if os_family == "ios" { 18 } else { 27 }
             } else {
                 p.major_version
             };
-            let full_major = p
-                .full_version
-                .trim()
-                .split('.')
-                .next()
+            let clean_full = sanitize_dotted_ver(&p.full_version);
+            let full_major = clean_full
+                .as_deref()
+                .and_then(|s| s.split('.').next())
                 .and_then(|s| s.parse::<u32>().ok());
-            let saf_full = if p.major_version == 0
-                || p.major_version >= 100
-                || p.full_version.trim().is_empty()
-                || full_major != Some(saf_major)
-            {
-                format!("{saf_major}.0.1")
-            } else {
-                p.full_version.clone()
+            let saf_full = match clean_full {
+                Some(cf) if p.major_version > 0 && p.major_version < 100 && full_major == Some(saf_major) => cf,
+                _ => {
+                    if os_family == "ios" {
+                        os_ver.clone()
+                    } else {
+                        format!("{saf_major}.0.1")
+                    }
+                }
             };
-            let ua = format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Safari/605.1.15");
+            let ua = if os_family == "ios" {
+                format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Mobile/15E148 Safari/604.1")
+            } else {
+                format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Safari/605.1.15")
+            };
             (
                 saf_major,
                 saf_full,
@@ -1343,12 +1383,10 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 Value::Null,
             )
         } else {
-            let major_s = p.major_version.to_string();
-            let full_v = if p.full_version.trim().is_empty() {
-                format!("{major_s}.0.0.0")
-            } else {
-                p.full_version.clone()
-            };
+            let eff_major = if p.major_version == 0 { 158 } else { p.major_version };
+            let major_s = eff_major.to_string();
+            let full_v = sanitize_dotted_ver(&p.full_version)
+                .unwrap_or_else(|| format!("{major_s}.0.0.0"));
             let ua_reduced_os = if mobile && os_family == "android" {
                 "Linux; Android 10; K".to_string()
             } else {
@@ -1356,8 +1394,23 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
             };
             let mobile_tok = if mobile { " Mobile" } else { "" };
             let (brand_list, brand_full_list) =
-                build_chromium_brand_lists(p.major_version, &full_v, &browser_product);
-            let (ua_full, ua_reduced) = if browser_product == "edge" {
+                build_chromium_brand_lists(eff_major, &full_v, &browser_product);
+            let (ua_full, ua_reduced) = if os_family == "ios" {
+                let ios_ver_tok = if browser_product == "edge" {
+                    format!("EdgiOS/{full_v}")
+                } else {
+                    format!("CriOS/{full_v}")
+                };
+                let ios_red_tok = if browser_product == "edge" {
+                    format!("EdgiOS/{major_s}.0.0.0")
+                } else {
+                    format!("CriOS/{major_s}.0.0.0")
+                };
+                (
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) {ios_ver_tok} Mobile/15E148 Safari/604.1"),
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) {ios_red_tok} Mobile/15E148 Safari/604.1"),
+                )
+            } else if browser_product == "edge" {
                 let edg_tok = if mobile && os_family == "android" { "EdgA" } else { "Edg" };
                 (
                     format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36 {edg_tok}/{full_v}"),
@@ -1383,14 +1436,19 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 "wow64": false
             });
             (
-                p.major_version,
+                eff_major,
                 full_v,
                 ua_full,
                 ua_reduced,
-                meta,
-                true,
-                json!({"hasConnection": true, "hasGetBattery": true, "devicePosture": true, "bluetooth": "available"}),
-                json!(mem),
+                if os_family == "ios" { Value::Null } else { meta },
+                os_family != "ios",
+                json!({
+                    "hasConnection": os_family != "ios",
+                    "hasGetBattery": os_family != "ios",
+                    "devicePosture": os_family != "ios",
+                    "bluetooth": if os_family == "ios" { "no-api" } else { "available" }
+                }),
+                if os_family == "ios" { Value::Null } else { json!(mem) },
             )
         };
 
@@ -1504,8 +1562,11 @@ pub fn search_c_db_fingerprints_with_version(
 
     // Dedicated Firefox & Safari search branches so default Chrome/Edge search never leaks non-Chromium rows
     if bp == "firefox" {
+        if dt == "mobile" || (!osf.is_empty() && !matches!(osf.as_str(), "windows" | "macos" | "linux")) {
+            return Vec::new();
+        }
         let mut results = Vec::new();
-        let os_list: Vec<&str> = if !osf.is_empty() && matches!(osf.as_str(), "windows" | "macos" | "linux") {
+        let os_list: Vec<&str> = if !osf.is_empty() {
             vec![osf.as_str()]
         } else {
             vec!["windows", "macos", "linux"]

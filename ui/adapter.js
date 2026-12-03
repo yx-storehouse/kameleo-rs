@@ -10,6 +10,17 @@
   const API_TOKEN = document.querySelector('meta[name="kameleo-token"]')?.content || "";
   const LS_EXTRAS_KEY = "kameleo_roxy_ui_extras_v1";
 
+  // Remove bootstrap `?token=...` from the URL bar / browser history once captured from <meta>
+  try {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has("token")) {
+      u.searchParams.delete("token");
+      window.history.replaceState(null, "", u.pathname + (u.search ? u.search : "") + u.hash);
+    }
+  } catch {
+    // ignore
+  }
+
   const ALLOWED_PROXY_SCHEMES = new Set(["http", "https", "socks5", "ssh"]);
 
   function hasOwn(obj, key) {
@@ -246,10 +257,20 @@
     // 2.5. Unambiguous scheme-less colon-delimited `host:port:user:pass`
     //      Must run BEFORE `@` matching when `parts[0]` is a valid IPv4/FQDN and `parts[1]` is a valid port,
     //      so passwords containing BOTH `@` and `:digits` (e.g. `192.168.1.1:8080:alice:p@ss:2026`)
-    //      are NEVER hijacked as `user:pass@ss:2026`!
+    //      are NEVER hijacked as `user:pass@ss:2026` — while STILL allowing `user.withdot:1234:pass@192.168.1.1:8080`
+    //      (where left side is NOT IPv4 and the `@host:port` suffix IS a valid IP/FQDN host:port) to fall through to Pattern A!
     if (!matched && !hasExplicitScheme) {
       const colonParts = rest.split(":");
+      let preferUserPassAtHost = false;
+      if (rest.includes("@") && !isValidIpv4(colonParts[0])) {
+        const lastAt = rest.lastIndexOf("@");
+        const tailHp = splitHostPortStrict(rest.slice(lastAt + 1));
+        if (tailHp.valid && (isValidIpv4(tailHp.host) || isValidIpv6(tailHp.host) || tailHp.host.includes("."))) {
+          preferUserPassAtHost = true;
+        }
+      }
       if (
+        !preferUserPassAtHost &&
         colonParts.length >= 4 &&
         colonParts[0].includes(".") &&
         isPlausibleProxyHost(colonParts[0]) &&
@@ -707,13 +728,17 @@
     const out = [];
     doc.querySelectorAll("a[href]").forEach((a) => {
       const url = (a.getAttribute("href") || "").trim();
-      if (/^https?:\/\//i.test(url)) {
-        out.push({
-          id: `bm-${Math.random().toString(36).slice(2, 8)}`,
-          title: (a.textContent || url).trim().slice(0, 80),
-          url,
-        });
-      }
+      if (!url || /[\x00-\x1f\s]/.test(url)) return;
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          out.push({
+            id: `bm-${Math.random().toString(36).slice(2, 8)}`,
+            title: (a.textContent || url).trim().slice(0, 80),
+            url,
+          });
+        }
+      } catch {}
     });
     return out;
   }

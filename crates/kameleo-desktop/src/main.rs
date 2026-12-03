@@ -22,20 +22,37 @@ const WINDOW_TITLE: &str = "Kameleo 浏览器 · Rust 离线版";
 
 #[cfg(windows)]
 fn focus_existing_window() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
-    let title_w: Vec<u16> = format!("{WINDOW_TITLE}\0").encode_utf16().collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-        if !hwnd.is_null() {
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                ShowWindow(hwnd, SW_SHOW);
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == WINDOW_TITLE || title.starts_with(&format!("{WINDOW_TITLE} ")) {
+                let target = lparam as *mut HWND;
+                if !target.is_null() {
+                    *target = hwnd;
+                }
+                return 0; // stop enumerating
             }
-            SetForegroundWindow(hwnd);
+        }
+        1
+    }
+
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(enum_proc), (&mut found as *mut HWND) as LPARAM);
+        if !found.is_null() {
+            if IsIconic(found) != 0 {
+                ShowWindow(found, SW_RESTORE);
+            } else {
+                ShowWindow(found, SW_SHOW);
+            }
+            SetForegroundWindow(found);
         }
     }
 }
@@ -172,6 +189,18 @@ fn resolve_webview2_data_dir() -> PathBuf {
     dir
 }
 
+fn percent_encode_query_val(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::runtime::Runtime)> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -180,9 +209,36 @@ fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::
 
     let data_dir = resolve_app_data_dir();
     let (bound_addr, state) = rt.block_on(async move {
-        let listener = match TcpListener::bind((DEFAULT_HOST, DEFAULT_PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind((DEFAULT_HOST, 0)).await?,
+        // Retry DEFAULT_PORT briefly (handles quick restart TIME_WAIT), then deterministic backup
+        // ports 5056..=5060 before falling back to ephemeral port 0 so WebView2 localStorage stays stable.
+        let mut bound_listener = None;
+        for attempt in 0..3 {
+            match TcpListener::bind((DEFAULT_HOST, DEFAULT_PORT)).await {
+                Ok(l) => {
+                    bound_listener = Some(l);
+                    break;
+                }
+                Err(_) if attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                Err(_) => break,
+            }
+        }
+        let listener = match bound_listener {
+            Some(l) => l,
+            None => {
+                let mut fallback = None;
+                for alt_port in (DEFAULT_PORT + 1)..=(DEFAULT_PORT + 5) {
+                    if let Ok(l) = TcpListener::bind((DEFAULT_HOST, alt_port)).await {
+                        fallback = Some(l);
+                        break;
+                    }
+                }
+                match fallback {
+                    Some(l) => l,
+                    None => TcpListener::bind((DEFAULT_HOST, 0)).await?,
+                }
+            }
         };
         let bound = listener.local_addr()?;
         let cfg = EngineConfig::discover(
@@ -232,7 +288,22 @@ fn main() {
         }
     };
 
-    let ui_url = format!("http://{bound_addr}/");
+    let mut q_parts: Vec<String> = Vec::new();
+    if app_state.strict_token_all {
+        q_parts.push(format!("token={}", percent_encode_query_val(&app_state.api_token)));
+    }
+    if bound_addr.port() != DEFAULT_PORT {
+        tracing::warn!(
+            "Default port {DEFAULT_PORT} was occupied; desktop UI fell back to port {} (WebView2 localStorage uses port-scoped origin)",
+            bound_addr.port()
+        );
+        q_parts.push(format!("portFallback=1&defaultPort={DEFAULT_PORT}"));
+    }
+    let ui_url = if q_parts.is_empty() {
+        format!("http://{bound_addr}/")
+    } else {
+        format!("http://{bound_addr}/?{}", q_parts.join("&"))
+    };
     let webview_dir = resolve_webview2_data_dir();
     let state_for_setup = app_state.clone();
     let state_for_events = app_state.clone();
@@ -255,8 +326,13 @@ fn main() {
                     return Ok(());
                 }
             };
+            let win_title = if bound_addr.port() != DEFAULT_PORT {
+                format!("{WINDOW_TITLE} (备用端口 {} · 默认端口 {DEFAULT_PORT} 被占用)", bound_addr.port())
+            } else {
+                WINDOW_TITLE.to_string()
+            };
             let main_win = match WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title(WINDOW_TITLE)
+                .title(&win_title)
                 .inner_size(1400.0, 860.0)
                 .min_inner_size(1080.0, 680.0)
                 .background_color(Color(244, 246, 250, 255))

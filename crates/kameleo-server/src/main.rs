@@ -9,6 +9,18 @@ use kameleo_server::{build_router, AppState};
 use tokio::net::TcpListener;
 use tracing::info;
 
+fn percent_encode_query_val(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn open_desktop_window(url: &str) {
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -99,7 +111,9 @@ async fn main() -> anyhow::Result<()> {
                 i += 2;
             }
             "--port" if i + 1 < args.len() => {
-                port = args[i + 1].parse().unwrap_or(DEFAULT_PORT);
+                port = args[i + 1]
+                    .parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("Invalid --port value: '{}' (expected 0..=65535)", args[i + 1]))?;
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -134,7 +148,27 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if open_app {
-        open_desktop_window(&url);
+        let open_host = if bound.ip().is_unspecified() {
+            if bound.is_ipv6() {
+                "[::1]".to_string()
+            } else {
+                "127.0.0.1".to_string()
+            }
+        } else if bound.is_ipv6() {
+            format!("[{}]", bound.ip())
+        } else {
+            bound.ip().to_string()
+        };
+        let open_url = if state.strict_token_all {
+            format!(
+                "http://{open_host}:{}/?token={}",
+                bound.port(),
+                percent_encode_query_val(&state.api_token)
+            )
+        } else {
+            format!("http://{open_host}:{}/", bound.port())
+        };
+        open_desktop_window(&open_url);
     }
 
     let runtime = state.runtime.clone();

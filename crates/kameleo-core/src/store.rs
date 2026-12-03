@@ -186,13 +186,20 @@ fn unpack_msgpack_depth(data: &[u8], mut pos: usize, depth: usize) -> Result<(Va
             let _ = take_slice(data, &mut pos, ln)?;
             Ok((Value::Null, pos))
         }
-        0xC7 | 0xC8 => {
+        0xC7 | 0xC8 | 0xC9 => {
             let (ln, et) = if b == 0xC7 {
                 let hdr = take_slice(data, &mut pos, 2)?;
                 (hdr[0] as usize, hdr[1] as i8)
-            } else {
+            } else if b == 0xC8 {
                 let hdr = take_slice(data, &mut pos, 3)?;
                 (u16::from_be_bytes([hdr[0], hdr[1]]) as usize, hdr[2] as i8)
+            } else {
+                let hdr = take_slice(data, &mut pos, 5)?;
+                let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                if len > 64 * 1024 * 1024 {
+                    bail!("msgpack ext32 payload exceeds 64 MB safety cap");
+                }
+                (len, hdr[4] as i8)
             };
             let payload = take_slice(data, &mut pos, ln)?;
             if et == 100 {
@@ -382,17 +389,28 @@ fn sanitize_imported_profile(prof: &mut Value) {
         if let Some(bms) = bs.get("bookmarks").and_then(Value::as_array) {
             let safe_bms: Vec<Value> = bms
                 .iter()
-                .filter(|bm| {
-                    bm.get("url")
+                .filter_map(|bm| {
+                    let url = bm.get("url").and_then(Value::as_str)?.trim();
+                    let low = url.to_ascii_lowercase();
+                    if !(low.starts_with("http://") || low.starts_with("https://"))
+                        || url.len() > 4096
+                        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        return None;
+                    }
+                    let name: String = bm
+                        .get("name")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .map(|u| {
-                            let low = u.to_ascii_lowercase();
-                            low.starts_with("http://") || low.starts_with("https://")
-                        })
-                        .unwrap_or(false)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(url)
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect();
+                    Some(json!({"name": name, "url": url}))
                 })
-                .cloned()
+                .take(500)
                 .collect();
             bs.insert("bookmarks".into(), Value::Array(safe_bms));
         }
@@ -500,7 +518,16 @@ fn is_dangerous_browser_zip_path(enclosed: &Path) -> bool {
                     | "pkcs11.txt"
                     | "cert_override.txt"
                     | "sitesecurityservicestate.txt"
+                    | "sitesecurityservicestate.bin"
+                    | "alternateservices.bin"
+                    | "security_state"
+                    | "distribution"
+                    | "policies.json"
+                    | "features"
                     | "transportsecurity"
+                    | "network persistent state"
+                    | "reporting and nel"
+                    | "account web data"
                     | "cert9.db"
                     | "cert8.db"
                     | "key4.db"
@@ -530,6 +557,7 @@ fn is_dangerous_browser_zip_path(enclosed: &Path) -> bool {
                     | "chrome"
                     | "bookmarks"
                     | "bookmarks.bak"
+                    | "kameleo_bookmarks.html"
                     | "web data"
                     | "service worker"
                     | "widevinecdm"
@@ -732,9 +760,14 @@ pub fn normalize_profile_payload_with_version(
     let req_os_top = payload.get("osFamily").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let req_dt_top = payload.get("deviceType").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let req_bp_top = payload.get("browserProduct").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let req_major_top = payload
+        .get("browserMajor")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| (1..=9999).contains(v));
 
-    // On PUT, if caller passed top-level `osFamily` / `browserProduct` / `deviceType` differing
-    // from the existing fingerprint (without supplying a new fingerprint), regenerate a coherent fingerprint!
+    // On PUT, if caller passed top-level `osFamily` / `browserProduct` / `deviceType` / `browserMajor`
+    // differing from the existing fingerprint (without supplying a new fingerprint), regenerate cleanly!
     let top_level_switched = payload_fp_opt.is_none()
         && existing_fp_opt.is_some()
         && ({
@@ -742,9 +775,14 @@ pub fn normalize_profile_payload_with_version(
             let ex_os = ex.pointer("/os/family").and_then(Value::as_str).unwrap_or("");
             let ex_bp = ex.pointer("/browser/product").and_then(Value::as_str).unwrap_or("");
             let ex_dt = ex.pointer("/device/type").and_then(Value::as_str).unwrap_or("");
+            let ex_major = ex
+                .pointer("/browser/major")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
             req_os_top.map(|v| !v.eq_ignore_ascii_case(ex_os)).unwrap_or(false)
                 || req_bp_top.map(|v| !v.eq_ignore_ascii_case(ex_bp)).unwrap_or(false)
                 || req_dt_top.map(|v| !v.eq_ignore_ascii_case(ex_dt)).unwrap_or(false)
+                || req_major_top.map(|m| ex_major != Some(m)).unwrap_or(false)
         });
 
     let fp_in = if top_level_switched {
@@ -768,38 +806,44 @@ pub fn normalize_profile_payload_with_version(
 
     let mut fp = if let Some(raw_fp) = fp_in {
         if let Some(raw_ua) = raw_fp.get("userAgent").and_then(Value::as_str) {
-            let mut gen = generate_fingerprint(
-                None,
-                GenerateFpParams {
-                    device_type: raw_fp.pointer("/device/type").and_then(Value::as_str).unwrap_or(device_type).into(),
-                    os_family: raw_fp.pointer("/os/family").and_then(Value::as_str).unwrap_or(os_family).into(),
-                    browser_product: raw_fp.pointer("/browser/product").and_then(Value::as_str).unwrap_or(browser_product).into(),
-                    major_version: raw_fp
-                        .pointer("/browser/major")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .filter(|v| (1..=9999).contains(v))
-                        .unwrap_or(default_major),
-                    full_version: raw_fp.pointer("/browser/version").and_then(Value::as_str).unwrap_or(default_full_ver).into(),
-                    ..Default::default()
-                },
-            );
-            gen["userAgent"]["full"] = json!(raw_ua);
-            gen["userAgent"]["reduced"] = json!(raw_ua);
+            let clean_ua: String = raw_ua.chars().filter(|c| !c.is_control()).collect();
+            let mut base = existing_fp_opt.cloned().unwrap_or_else(|| {
+                generate_fingerprint(
+                    c_db_path,
+                    GenerateFpParams {
+                        device_type: raw_fp.pointer("/device/type").and_then(Value::as_str).unwrap_or(device_type).into(),
+                        os_family: raw_fp.pointer("/os/family").and_then(Value::as_str).unwrap_or(os_family).into(),
+                        browser_product: raw_fp.pointer("/browser/product").and_then(Value::as_str).unwrap_or(browser_product).into(),
+                        major_version: raw_fp
+                            .pointer("/browser/major")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|v| (1..=9999).contains(v))
+                            .unwrap_or(default_major),
+                        full_version: raw_fp.pointer("/browser/version").and_then(Value::as_str).unwrap_or(default_full_ver).into(),
+                        ..Default::default()
+                    },
+                )
+            });
+            if !base.get("userAgent").map(Value::is_object).unwrap_or(false) {
+                base["userAgent"] = json!({});
+            }
+            base["userAgent"]["full"] = json!(clean_ua);
+            base["userAgent"]["reduced"] = json!(clean_ua);
             for k in ["id", "version"] {
                 if let Some(v) = raw_fp.get(k).filter(|v| v.is_string()) {
-                    gen[k] = v.clone();
+                    base[k] = v.clone();
                 }
             }
-            for k in ["device", "os", "browser", "webglMeta"] {
+            for k in ["device", "os", "browser", "webglMeta", "screen"] {
                 if let Some(v) = raw_fp.get(k).filter(|v| v.is_object()) {
-                    gen[k] = deep_merge_objects(gen[k].clone(), Some(v));
+                    base[k] = deep_merge_objects(base[k].clone(), Some(v));
                 }
             }
             if let Some(v) = raw_fp.get("fonts").filter(|v| v.is_array()) {
-                gen["fonts"] = v.clone();
+                base["fonts"] = v.clone();
             }
-            gen
+            base
         } else if raw_fp.get("os").and_then(Value::as_object).is_some()
             && raw_fp.get("browser").and_then(Value::as_object).is_some()
             && raw_fp.get("userAgent").and_then(Value::as_object).is_some()
@@ -823,12 +867,7 @@ pub fn normalize_profile_payload_with_version(
             deep_merge_objects(baseline, Some(raw_fp))
         }
     } else {
-        let req_major = payload
-            .get("browserMajor")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|v| (1..=9999).contains(v))
-            .unwrap_or(default_major);
+        let req_major = req_major_top.unwrap_or(default_major);
         let req_full = if req_major == default_major {
             default_full_ver.to_string()
         } else if browser_product.eq_ignore_ascii_case("firefox") {
@@ -877,6 +916,14 @@ pub fn normalize_profile_payload_with_version(
         let ua_obj = ensure_obj_field(fp_obj, "userAgent", json!({"full": "", "reduced": ""}));
         enforce_str_field(ua_obj, "full", "");
         enforce_str_field(ua_obj, "reduced", "");
+        for k in ["full", "reduced"] {
+            if let Some(s) = ua_obj.get(k).and_then(Value::as_str) {
+                if s.chars().any(char::is_control) {
+                    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                    ua_obj.insert(k.into(), json!(clean));
+                }
+            }
+        }
 
         ensure_obj_field(fp_obj, "screen", json!({"width": 1920, "height": 1080, "colorDepth": 24, "devicePixelRatio": 1.0}));
         ensure_obj_field(fp_obj, "webglMeta", json!({"vendor": "", "renderer": ""}));
@@ -948,23 +995,89 @@ pub fn normalize_profile_payload_with_version(
 
         let sc_obj = ensure_obj_field(sp_obj, "screen", json!({"mode": "automatic", "width": scr_w, "height": scr_h, "colorDepth": scr_cd, "devicePixelRatio": scr_dpr}));
         enforce_str_field(sc_obj, "mode", "automatic");
+        let w_clean = sc_obj
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|v| (200..=15360).contains(v))
+            .unwrap_or(scr_w);
+        let h_clean = sc_obj
+            .get("height")
+            .and_then(Value::as_u64)
+            .filter(|v| (200..=8640).contains(v))
+            .unwrap_or(scr_h);
+        let cd_clean = sc_obj
+            .get("colorDepth")
+            .and_then(Value::as_u64)
+            .filter(|v| (8..=48).contains(v))
+            .unwrap_or(scr_cd);
+        let dpr_clean = sc_obj
+            .get("devicePixelRatio")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (0.25..=8.0).contains(v))
+            .unwrap_or(scr_dpr);
+        sc_obj.insert("width".into(), json!(w_clean));
+        sc_obj.insert("height".into(), json!(h_clean));
+        sc_obj.insert("colorDepth".into(), json!(cd_clean));
+        sc_obj.insert("devicePixelRatio".into(), json!(dpr_clean));
 
         let geo_obj = ensure_obj_field(sp_obj, "geolocation", json!({"mode": "automatic", "latitude": 40.7128, "longitude": -74.0060, "accuracy": 120.0}));
         enforce_str_field(geo_obj, "mode", "automatic");
+        let lat_clean = geo_obj
+            .get("latitude")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+            .unwrap_or(40.7128);
+        let lng_clean = geo_obj
+            .get("longitude")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+            .unwrap_or(-74.0060);
+        let acc_clean = geo_obj
+            .get("accuracy")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (1.0..=100_000.0).contains(v))
+            .unwrap_or(120.0);
+        geo_obj.insert("latitude".into(), json!(lat_clean));
+        geo_obj.insert("longitude".into(), json!(lng_clean));
+        geo_obj.insert("accuracy".into(), json!(acc_clean));
 
         let hw_obj = ensure_obj_field(sp_obj, "hardwareConcurrency", json!({"mode": "automatic", "value": fp_hw}));
         enforce_str_field(hw_obj, "mode", "automatic");
+        let hw_clean = hw_obj
+            .get("value")
+            .and_then(Value::as_u64)
+            .filter(|v| (1..=256).contains(v))
+            .unwrap_or(fp_hw);
+        hw_obj.insert("value".into(), json!(hw_clean));
 
         let mem_obj = ensure_obj_field(sp_obj, "deviceMemory", json!({"mode": "automatic", "value": fp_mem}));
         enforce_str_field(mem_obj, "mode", "automatic");
+        let mem_clean = mem_obj
+            .get("value")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (0.25..=256.0).contains(v))
+            .unwrap_or(fp_mem);
+        mem_obj.insert("value".into(), json!(mem_clean));
 
         let tch_obj = ensure_obj_field(sp_obj, "maxTouchPoints", json!({"mode": "automatic", "value": fp_touch}));
         enforce_str_field(tch_obj, "mode", "automatic");
+        let tch_clean = tch_obj
+            .get("value")
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= 64)
+            .unwrap_or(fp_touch);
+        tch_obj.insert("value".into(), json!(tch_clean));
 
         let md_obj = ensure_obj_field(sp_obj, "mediaDevices", json!({"audioIn": 1, "audioOut": 1, "videoIn": 1}));
-        for mk in ["audioIn", "audioOut", "videoIn"] {
-            let n = md_obj.get(mk).and_then(Value::as_u64).unwrap_or(1);
-            md_obj.insert(mk.to_string(), json!(n));
+        for (canon, alias) in [
+            ("audioIn", "audioInputs"),
+            ("audioOut", "audioOutputs"),
+            ("videoIn", "videoInputs"),
+        ] {
+            let alias_val = md_obj.remove(alias).and_then(|v| v.as_u64()).filter(|v| *v <= 32);
+            let cur_val = md_obj.get(canon).and_then(Value::as_u64).filter(|v| *v <= 32);
+            let n = alias_val.or(cur_val).unwrap_or(1);
+            md_obj.insert(canon.to_string(), json!(n));
         }
     }
 
@@ -1029,6 +1142,15 @@ pub fn normalize_profile_payload_with_version(
     if let Some(bs_obj) = merged_browser.as_object_mut() {
         enforce_str_field(bs_obj, "kernelId", "");
         enforce_str_field(bs_obj, "startPage", "about:blank");
+        if let Some(sp_str) = bs_obj.get("startPage").and_then(Value::as_str) {
+            let clean_sp: String = sp_str.chars().filter(|c| !c.is_control()).collect();
+            let trimmed = clean_sp.trim();
+            if trimmed.is_empty() {
+                bs_obj.insert("startPage".into(), json!("about:blank"));
+            } else if trimmed != sp_str {
+                bs_obj.insert("startPage".into(), json!(trimmed));
+            }
+        }
         enforce_str_field(bs_obj, "passwordManager", "enabled");
         enforce_bool_field(bs_obj, "headless", false);
         for arr_key in ["arguments", "extensions"] {
@@ -1054,14 +1176,22 @@ pub fn normalize_profile_payload_with_version(
     let name = payload
         .get("name")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| existing.and_then(|e| e.get("name").and_then(Value::as_str)))
+        .or_else(|| {
+            existing
+                .and_then(|e| e.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(String::from)
         .unwrap_or_else(|| format!("Profile-{short_id}"));
     let folder = payload
         .get("folder")
         .and_then(Value::as_str)
-        .or_else(|| existing.and_then(|e| e.get("folder").and_then(Value::as_str)))
+        .map(str::trim)
+        .or_else(|| existing.and_then(|e| e.get("folder").and_then(Value::as_str)).map(str::trim))
+        .filter(|s| !s.is_empty())
         .unwrap_or("Default")
         .to_string();
     let raw_tags = payload
@@ -1178,11 +1308,18 @@ fn extract_profile_col_str(item: &Value, col: &str) -> String {
     match col {
         "id" => item.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
         "name" => item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-        "folderId" | "folder" => item
-            .get("folder")
-            .and_then(Value::as_str)
-            .unwrap_or("Default")
-            .to_string(),
+        "folderId" | "folder" => {
+            let f = item
+                .get("folder")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if f.is_empty() {
+                "Default".to_string()
+            } else {
+                f.to_string()
+            }
+        }
         "storage" => item
             .get("storage")
             .and_then(Value::as_str)
@@ -1191,6 +1328,12 @@ fn extract_profile_col_str(item: &Value, col: &str) -> String {
         "createdAt" => item
             .get("createdAt")
             .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "updatedAt" => item
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("createdAt").and_then(Value::as_str))
             .unwrap_or("")
             .to_string(),
         "status.lifetimeState" | "status.state" | "lifetimeState" => item
@@ -1272,7 +1415,7 @@ fn extract_profile_col_str(item: &Value, col: &str) -> String {
 fn is_range_column(col: &str) -> bool {
     matches!(
         col,
-        "createdAt" | "browser.major" | "browserMajor" | "proxy.extra.port" | "proxy.port" | "proxyPort"
+        "createdAt" | "updatedAt" | "browser.major" | "browserMajor" | "proxy.extra.port" | "proxy.port" | "proxyPort"
     )
 }
 
@@ -1308,8 +1451,8 @@ fn profile_matches_column_filter(item: &Value, col: &str, fval: &Value) -> bool 
 
     // Range filter `[min, max]` for date/numeric columns (supports single-sided `null` open bounds)
     if let Value::Array(arr) = fval {
-        if is_range_column(col) && arr.len() == 2 && (arr[0].is_null() || arr[1].is_null() || arr[0].is_number() || arr[1].is_number() || col == "createdAt") {
-            if col == "createdAt" {
+        if is_range_column(col) && arr.len() == 2 && (arr[0].is_null() || arr[1].is_null() || arr[0].is_number() || arr[1].is_number() || col == "createdAt" || col == "updatedAt") {
+            if col == "createdAt" || col == "updatedAt" {
                 let cur = extract_profile_col_str(item, col);
                 if let Some(min_s) = arr[0].as_str().filter(|s| !s.is_empty()) {
                     if cur.as_str() < min_s {
@@ -1458,12 +1601,17 @@ impl ProfileStore {
         let con = self.connect()?;
         let mut stmt = con.prepare("SELECT DISTINCT folder FROM profiles ORDER BY folder ASC")?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         while let Some(row) = rows.next()? {
             let f: String = row.get(0)?;
-            out.push(if f.is_empty() { "Default".to_string() } else { f });
+            let trimmed = f.trim();
+            seen.insert(if trimmed.is_empty() {
+                "Default".to_string()
+            } else {
+                trimmed.to_string()
+            });
         }
-        Ok(out)
+        Ok(seen.into_iter().collect())
     }
 
     pub fn list_profiles(&self, query: &str, folder: &str, tag: &str) -> Result<Vec<Value>> {
@@ -1490,7 +1638,13 @@ impl ProfileStore {
                 continue;
             };
             if !fl.is_empty() && (folder_exact || !fl.eq_ignore_ascii_case("ALL")) {
-                if item.get("folder").and_then(Value::as_str).unwrap_or("Default") != fl {
+                let raw_f = item
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let eff_f = if raw_f.is_empty() { "Default" } else { raw_f };
+                if eff_f != fl {
                     continue;
                 }
             }
@@ -1789,11 +1943,18 @@ impl ProfileStore {
         clone["updatedAt"] = json!(now);
 
         let created = self.create_profile(&clone)?;
-        let src_browser = self.profile_dir(profile_id)?.join("browser");
-        let dst_browser = self.profile_dir(&new_id)?.join("browser");
+        let src_dir = self.profile_dir(profile_id)?;
+        let dst_dir = self.profile_dir(&new_id)?;
+        let src_browser = src_dir.join("browser");
+        let dst_browser = dst_dir.join("browser");
         if src_browser.exists() {
             let _ = fs::remove_dir_all(&dst_browser);
             copy_dir_recursive(&src_browser, &dst_browser)?;
+        }
+        let src_pending = src_dir.join(crate::cookies::PENDING_SESSION_COOKIES_FILE);
+        if src_pending.is_file() {
+            let _ = fs::create_dir_all(&dst_dir);
+            let _ = fs::copy(&src_pending, dst_dir.join(crate::cookies::PENDING_SESSION_COOKIES_FILE));
         }
         Ok(Some(created))
     }
@@ -1809,6 +1970,14 @@ impl ProfileStore {
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             zw.start_file("profile.json", opts)?;
             zw.write_all(serde_json::to_string_pretty(&prof)?.as_bytes())?;
+
+            let pending_path = pdir.join(crate::cookies::PENDING_SESSION_COOKIES_FILE);
+            if pending_path.is_file() {
+                if let Ok(bytes) = fs::read(&pending_path) {
+                    zw.start_file(crate::cookies::PENDING_SESSION_COOKIES_FILE, opts)?;
+                    zw.write_all(&bytes)?;
+                }
+            }
 
             let browser_dir = pdir.join("browser");
             if browser_dir.exists() {
@@ -1831,8 +2000,8 @@ impl ProfileStore {
                     if let Ok(rel) = entry.path().strip_prefix(&pdir) {
                         let arc = rel.to_string_lossy().replace('\\', "/");
                         if let Ok(bytes) = fs::read(entry.path()) {
-                            let _ = zw.start_file(arc, opts);
-                            let _ = zw.write_all(&bytes);
+                            zw.start_file(arc, opts)?;
+                            zw.write_all(&bytes)?;
                         }
                     }
                 }
@@ -1896,6 +2065,37 @@ impl ProfileStore {
                     bail!("Blocked illegal Windows filename / ADS / DOS device path in profile archive: {name}");
                 }
                 if file.is_dir() || name == "profile.json" {
+                    continue;
+                }
+                if name == crate::cookies::PENDING_SESSION_COOKIES_FILE {
+                    let mut raw_pc = Vec::new();
+                    let mut limited = file.take(4 * 1024 * 1024 + 1);
+                    limited.read_to_end(&mut raw_pc)?;
+                    if raw_pc.len() <= 4 * 1024 * 1024 {
+                        if let Ok(parsed) = serde_json::from_slice::<Vec<Value>>(&raw_pc) {
+                            let is_ff = created
+                                .pointer("/fingerprint/browser/product")
+                                .and_then(Value::as_str)
+                                .map(|s| s.eq_ignore_ascii_case("firefox"))
+                                .unwrap_or(false);
+                            let normalized = if is_ff {
+                                crate::cookies::normalize_cookies_for_juggler(&parsed)
+                            } else {
+                                crate::cookies::normalize_cookies_for_cdp(&parsed)
+                            };
+                            if !normalized.is_empty() {
+                                let safe_bytes = serde_json::to_vec(&normalized)?;
+                                total_written = total_written.saturating_add(safe_bytes.len() as u64);
+                                if total_written > MAX_TOTAL_UNCOMPRESSED {
+                                    bail!("Profile archive exceeds 512 MB uncompressed safety limit");
+                                }
+                                fs::write(
+                                    pdir.join(crate::cookies::PENDING_SESSION_COOKIES_FILE),
+                                    &safe_bytes,
+                                )?;
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(enclosed) = file.enclosed_name() else {
@@ -2015,7 +2215,8 @@ impl ProfileStore {
             // 0 = chrome, 1 = firefox, 2 = safari, 3 = edge
             let br_prod = match br_num { 1 => "firefox", 2 => "safari", 3 => "edge", _ => "chrome" };
             let dev_t = if dt_num == 1 { "mobile" } else { "desktop" };
-            let major = fp_raw.pointer("/Browser/Major").and_then(Value::as_u64).unwrap_or(156) as u32;
+            let major_raw = fp_raw.pointer("/Browser/Major").and_then(Value::as_u64).unwrap_or(158);
+            let major = if (1..=9999).contains(&major_raw) { major_raw as u32 } else { 158 };
             let ver = fp_raw.pointer("/Browser/Version").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("{major}.0.0.0"));
             let lang_full = val.get("Language").and_then(Value::as_str).unwrap_or("en-US,en");
             let lang_primary = lang_full.split(',').next().unwrap_or("en-US").trim();
@@ -2033,9 +2234,11 @@ impl ProfileStore {
                     ..Default::default()
                 },
             );
-            if let Some(ua) = fp_raw.get("UserAgent").and_then(Value::as_str) {
+            if let Some(ua) = fp_raw.get("UserAgent").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control())) {
                 gen_fp["userAgent"]["full"] = json!(ua);
-                gen_fp["userAgent"]["reduced"] = json!(ua);
+                if matches!(br_prod, "firefox" | "safari") {
+                    gen_fp["userAgent"]["reduced"] = json!(ua);
+                }
             }
             if let Some(wmeta) = fp_raw.get("WebglMeta").and_then(Value::as_object) {
                 let v = wmeta.get("Vendor").and_then(Value::as_str).unwrap_or("");
@@ -2104,7 +2307,12 @@ impl ProfileStore {
                     "password": px_extra.get("Secret").and_then(Value::as_str).unwrap_or(""),
                 },
                 "browserSettings": {
-                    "startPage": val.get("StartPage").and_then(Value::as_str).unwrap_or("about:blank"),
+                    "startPage": val
+                        .get("StartPage")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_safe_startup_url(s))
+                        .unwrap_or("about:blank"),
                     "passwordManager": if val.get("PasswordManager").and_then(Value::as_i64).unwrap_or(0) == 1 { "enabled" } else { "disabled" },
                 }
             });
@@ -2781,5 +2989,251 @@ mod tests {
         assert_eq!(wild_all.len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v211_ext32_zip_blocklist_folders_put_spoofing_cookies_fp_and_bundle() {
+        let tmp = std::env::temp_dir().join(format!("km_v211_store_{}", Uuid::new_v4()));
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg).unwrap();
+
+        // 1. MessagePack ext32 (0xC9 > 64KB) unpacks cleanly
+        let big_str = "A".repeat(70_000);
+        let mut inner = Vec::new();
+        // str8 "TestType"
+        inner.push(0xA8);
+        inner.extend_from_slice(b"TestType");
+        // str32 big_str
+        inner.push(0xDB);
+        inner.extend_from_slice(&(big_str.len() as u32).to_be_bytes());
+        inner.extend_from_slice(big_str.as_bytes());
+        let mut ext32 = vec![0xC9];
+        ext32.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        ext32.push(100u8); // ext type 100
+        ext32.extend_from_slice(&inner);
+        let (unpacked, end_pos) = unpack_msgpack(&ext32, 0).expect("0xC9 ext32 must unpack");
+        assert_eq!(end_pos, ext32.len());
+        assert_eq!(unpacked["$ext_type"], "TestType");
+        assert_eq!(unpacked["$val"].as_str().unwrap().len(), 70_000);
+
+        // 2. `.kprofile.zip` blocks Firefox & Chrome security-state files
+        for dangerous in [
+            "browser/SiteSecurityServiceState.bin",
+            "browser/AlternateServices.bin",
+            "browser/security_state/test.bin",
+            "browser/distribution/policies.json",
+            "browser/features/override.json",
+            "browser/Default/Account Web Data",
+            "browser/Default/Network/Network Persistent State",
+            "browser/Default/Network/Reporting and NEL",
+        ] {
+            assert!(
+                is_dangerous_browser_zip_path(Path::new(dangerous)),
+                "zip blocklist must reject {dangerous}"
+            );
+        }
+
+        // 3. Folder normalization ("" -> "Default", " Work " -> "Work") & spoofing numeric clamping
+        let p_empty = store
+            .create_profile(&json!({
+                "name": "EmptyFolder",
+                "folder": "",
+                "spoofing": {
+                    "screen": {"mode": "manual", "width": -100, "height": 0, "devicePixelRatio": -2.5},
+                    "geolocation": {"mode": "manual", "latitude": 999.0, "longitude": -999.0},
+                    "mediaDevices": {"videoInputs": -5, "audioIn": 2}
+                }
+            }))
+            .unwrap();
+        assert_eq!(p_empty["folder"], "Default");
+        assert!(p_empty["spoofing"]["screen"]["width"].as_u64().unwrap() >= 200);
+        assert!(p_empty["spoofing"]["screen"]["height"].as_u64().unwrap() >= 200);
+        assert!(p_empty["spoofing"]["screen"]["devicePixelRatio"].as_f64().unwrap() >= 0.25);
+        assert!((-90.0..=90.0).contains(&p_empty["spoofing"]["geolocation"]["latitude"].as_f64().unwrap()));
+        assert!((-180.0..=180.0).contains(&p_empty["spoofing"]["geolocation"]["longitude"].as_f64().unwrap()));
+        assert!(p_empty["spoofing"]["mediaDevices"].get("videoInputs").is_none());
+        assert_eq!(p_empty["spoofing"]["mediaDevices"]["audioIn"], 2);
+
+        let p_space = store
+            .create_profile(&json!({"name": "SpaceFolder", "folder": " Work "}))
+            .unwrap();
+        assert_eq!(p_space["folder"], "Work");
+        assert_eq!(store.list_profiles("", "Default", "").unwrap().len(), 1);
+        assert_eq!(store.list_profiles("", "Work", "").unwrap().len(), 1);
+
+        // 4. PUT browserMajor updates major; PUT string fingerprint.userAgent preserves screen/hw
+        let pid_s = p_space["id"].as_str().unwrap();
+        let orig_w = p_space["fingerprint"]["screen"]["width"].clone();
+        let orig_hw = p_space["fingerprint"]["hardwareConcurrency"].clone();
+        let p_ua = store
+            .update_profile(pid_s, &json!({"fingerprint": {"userAgent": "Mozilla/5.0 CustomUA"}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_ua["fingerprint"]["userAgent"]["full"], "Mozilla/5.0 CustomUA");
+        assert_eq!(p_ua["fingerprint"]["screen"]["width"], orig_w);
+        assert_eq!(p_ua["fingerprint"]["hardwareConcurrency"], orig_hw);
+
+        let p_m140 = store
+            .update_profile(pid_s, &json!({"browserMajor": 140}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_m140["fingerprint"]["browser"]["major"], 140);
+
+        // 5. TableSearchRequest sorting by updatedAt
+        let search_res = store
+            .search_profiles(
+                &TableSearchRequest {
+                    sorting: vec![TableSort { id: "updatedAt".into(), desc: true }],
+                    ..Default::default()
+                },
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(search_res.items[0]["id"], p_m140["id"], "most recently updated profile must sort first");
+
+        // 6. Pending offline cookies: batch last-write-wins + survive duplicate + export/import
+        let pdir_s = store.profile_dir(pid_s).unwrap();
+        crate::cookies::add_cookies_offline(
+            &pdir_s,
+            &[
+                json!({"domain": "example.com", "name": "dup_test", "value": "sess_v1"}),
+                json!({"domain": "example.com", "name": "dup_test", "value": "persist_v2", "expires": 1999999999.0}),
+                json!({"domain": "example.com", "name": "only_sess", "value": "s_val"}),
+            ],
+        )
+        .unwrap();
+        let c_orig = crate::cookies::list_cookies_offline(&pdir_s).unwrap();
+        let dup_v = c_orig.iter().find(|c| c["name"] == "dup_test").unwrap();
+        assert_eq!(dup_v["value"], "persist_v2", "later persistent cookie must overwrite earlier session cookie in same batch");
+        assert_eq!(c_orig.len(), 2);
+
+        let cloned = store.duplicate_profile(pid_s, Some("ClonedWithCookies")).unwrap().unwrap();
+        let c_dup = crate::cookies::list_cookies_offline(&store.profile_dir(cloned["id"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(c_dup.len(), 2, "pending_session_cookies must survive duplicate");
+
+        let zbytes = store.export_profile_zip_bytes(pid_s).unwrap();
+        let imported = store.import_profile_zip_bytes(&zbytes).unwrap();
+        let c_imp = crate::cookies::list_cookies_offline(&store.profile_dir(imported["id"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(c_imp.len(), 2, "pending_session_cookies must survive export/import");
+
+        // 7. Fingerprint CRLF fullVersion sanitization, iOS coherence, and Firefox mobile/android search empty
+        let fp_crlf = crate::fingerprint::generate_fingerprint(
+            None,
+            crate::fingerprint::GenerateFpParams {
+                browser_product: "chrome".into(),
+                major_version: 158,
+                full_version: "158.0.0.0\r\nX-Injected: 1".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!fp_crlf["userAgent"]["full"].as_str().unwrap().contains('\r'));
+        assert!(!fp_crlf["userAgent"]["full"].as_str().unwrap().contains('\n'));
+
+        let fp_ios = crate::fingerprint::generate_fingerprint(
+            None,
+            crate::fingerprint::GenerateFpParams {
+                device_type: "mobile".into(),
+                os_family: "ios".into(),
+                browser_product: "chrome".into(),
+                major_version: 158,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fp_ios["os"]["family"], "ios");
+        assert_eq!(fp_ios["os"]["platform"], "iPhone");
+        assert!(fp_ios["userAgent"]["full"].as_str().unwrap().contains("iPhone"));
+
+        let ff_mob = crate::fingerprint::search_c_db_fingerprints_with_version(
+            None, Some("mobile"), Some("android"), Some("firefox"), None, 5, 158, "158.0",
+        );
+        assert!(ff_mob.is_empty(), "Firefox search must return empty for mobile/android");
+
+        // 8. Bundle packer rejects missing c.db, empty kernel dir, and duplicate kernel dir names
+        let fake_exe = tmp.join("base.exe");
+        let out_exe = tmp.join("out.exe");
+        let empty_k = tmp.join("chroma-158");
+        fs::write(&fake_exe, b"MZFAKE").unwrap();
+        fs::create_dir_all(&empty_k).unwrap();
+        assert!(
+            crate::bundle::pack_all_in_one_exe_kernels(
+                &fake_exe,
+                &out_exe,
+                Some(&tmp.join("missing_c.db")),
+                &[empty_k.as_path()],
+                1,
+            )
+            .is_err(),
+            "missing c.db must fail"
+        );
+        let cdb_ok = tmp.join("c.db");
+        fs::write(&cdb_ok, b"SQLITE").unwrap();
+        assert!(
+            crate::bundle::pack_all_in_one_exe_kernels(
+                &fake_exe,
+                &out_exe,
+                Some(&cdb_ok),
+                &[empty_k.as_path()],
+                1,
+            )
+            .is_err(),
+            "empty kernel dir must fail"
+        );
+        fs::write(empty_k.join("chrome.exe"), b"BIN").unwrap();
+        let dup_k = tmp.join("sub").join("chroma-158");
+        fs::create_dir_all(&dup_k).unwrap();
+        fs::write(dup_k.join("chrome.exe"), b"BIN2").unwrap();
+        assert!(
+            crate::bundle::pack_all_in_one_exe_kernels(
+                &fake_exe,
+                &out_exe,
+                Some(&cdb_ok),
+                &[empty_k.as_path(), dup_k.as_path()],
+                1,
+            )
+            .is_err(),
+            "duplicate kernel dir names must fail cleanly"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_round3_object_ua_crlf_and_whitespace_name() {
+        let p = normalize_profile_payload_with_version(
+            &json!({
+                "name": "   \t  ",
+                "fingerprint": {
+                    "os": {"family": "windows", "platform": "Win32"},
+                    "browser": {"product": "chrome", "major": 158, "version": "158.0.8127.37"},
+                    "device": {"type": "desktop"},
+                    "userAgent": {
+                        "full": "Mozilla/5.0\r\nX-Inject: 1",
+                        "reduced": "Mozilla/5.0\nEvil"
+                    }
+                },
+                "browserSettings": {
+                    "startPage": "https://example.com/\r\nbad"
+                }
+            }),
+            None,
+            None,
+            158,
+            "158.0.8127.37",
+        );
+        let name = p["name"].as_str().unwrap();
+        assert!(name.starts_with("Profile-"), "whitespace-only name must fall back to Profile-*, got: {name:?}");
+        assert_eq!(p["fingerprint"]["userAgent"]["full"], "Mozilla/5.0X-Inject: 1");
+        assert_eq!(p["fingerprint"]["userAgent"]["reduced"], "Mozilla/5.0Evil");
+        assert_eq!(p["browserSettings"]["startPage"], "https://example.com/bad");
+
+        // On update, whitespace-only name preserves existing valid name
+        let p2 = normalize_profile_payload_with_version(
+            &json!({"name": "   "}),
+            None,
+            Some(&json!({"id": p["id"], "name": "KeepMe", "fingerprint": p["fingerprint"]})),
+            158,
+            "158.0.8127.37",
+        );
+        assert_eq!(p2["name"], "KeepMe");
     }
 }

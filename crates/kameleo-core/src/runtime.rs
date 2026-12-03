@@ -110,11 +110,40 @@ impl Drop for RunningInstance {
     }
 }
 
+#[cfg(windows)]
+fn try_win32_short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(lpszLongPath: *const u16, lpszShortPath: *mut u16, cchBuffer: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || (written as usize) >= buf.len() {
+        return None;
+    }
+    let os = std::ffi::OsString::from_wide(&buf[..written as usize]);
+    Some(PathBuf::from(os))
+}
+
 /// Chroma's C++ `--kpp=` switch reader fails on non-ASCII (e.g., Chinese) Windows paths,
 /// and Firefox's Windows Content Sandbox `read_path_whitelist` requires a clean absolute Win32 path
 /// without commas or `\\?\` prefixes.
-/// When `profile_dir` contains non-ASCII characters or commas, stage `opts`/`ic` in a pure-ASCII
-/// directory and clean it up automatically when the browser exits.
+/// When `profile_dir` contains non-ASCII characters or commas, first try the Win32 8.3 short path
+/// inside the user's own ACL-protected profile directory; otherwise stage `opts`/`ic` in a
+/// random-suffixed user-private temp directory (NEVER world-writable `C:\Users\Public` or `C:\ProgramData`)
+/// and clean it up automatically when the browser exits.
 fn resolve_ascii_kpp_dir(profile_dir: &Path, profile_id: &str) -> (PathBuf, Option<PathBuf>) {
     let clean_profile_dir = to_clean_absolute_dir(profile_dir);
     let raw = clean_profile_dir.to_string_lossy();
@@ -122,16 +151,41 @@ fn resolve_ascii_kpp_dir(profile_dir: &Path, profile_id: &str) -> (PathBuf, Opti
     if raw.is_ascii() && !raw.contains(',') {
         return (clean_profile_dir, None);
     }
+    #[cfg(windows)]
+    {
+        if let Some(short) = try_win32_short_path(&clean_profile_dir) {
+            let short_clean = to_clean_absolute_dir(&short);
+            let ss = short_clean.to_string_lossy();
+            if ss.is_ascii() && !ss.contains(',') && short_clean.exists() {
+                return (short_clean, None);
+            }
+        }
+    }
+    let rand_leaf = format!("{profile_id}_{}", uuid::Uuid::new_v4().simple());
     let mut candidates: Vec<PathBuf> = Vec::new();
     let td = to_clean_absolute_dir(&std::env::temp_dir());
     let td_s = td.to_string_lossy();
     if td_s.is_ascii() && !td_s.contains(',') {
-        candidates.push(td.join("kameleo_kpp").join(profile_id));
+        candidates.push(td.join("kameleo_kpp").join(&rand_leaf));
+    } else {
+        #[cfg(windows)]
+        if let Some(short_td) = try_win32_short_path(&td) {
+            let clean_td = to_clean_absolute_dir(&short_td);
+            let s = clean_td.to_string_lossy();
+            if s.is_ascii() && !s.contains(',') {
+                candidates.push(clean_td.join("kameleo_kpp").join(&rand_leaf));
+            }
+        }
     }
-    #[cfg(windows)]
-    {
-        candidates.push(PathBuf::from(r"C:\Users\Public\AppData\KameleoKpp").join(profile_id));
-        candidates.push(PathBuf::from(r"C:\ProgramData\KameleoKpp").join(profile_id));
+    // Portable installs (e.g. D:\Kameleo) often live on an ASCII path even when %USERPROFILE% is non-ASCII.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let p_clean = to_clean_absolute_dir(parent);
+            let ps = p_clean.to_string_lossy();
+            if ps.is_ascii() && !ps.contains(',') {
+                candidates.push(p_clean.join("data").join(".kpp_tmp").join(&rand_leaf));
+            }
+        }
     }
     for dir in candidates {
         let ds = dir.to_string_lossy();
@@ -285,6 +339,7 @@ pub fn is_blocked_extra_arg(raw_arg: &str) -> bool {
             | "--gpu-launcher"
             | "--renderer-cmd-prefix"
             | "--utility-cmd-prefix"
+            | "--zygote-cmd-prefix"
             | "--nacl-loader-cmd-prefix"
             | "--plugin-launcher"
             | "--ppapi-plugin-launcher"
@@ -304,12 +359,15 @@ pub fn is_blocked_extra_arg(raw_arg: &str) -> bool {
             | "--disable-same-origin-policy"
             | "--disable-site-isolation-trials"
             | "--disable-site-isolation-for-policy"
+            | "--disable-kill-after-bad-ipc"
             | "--allow-file-access-from-files"
             | "--allow-universal-access-from-files"
             | "--allow-running-insecure-content"
             | "--allow-insecure-localhost"
             | "--unsafely-treat-insecure-origin-as-secure"
+            | "--unsafely-disable-devtools-self-xss-warnings"
             | "--reduce-security-for-testing"
+            | "--origin-trial-public-key"
             | "--ignore-certificate-errors"
             | "--ignore-certificate-errors-spki-list"
             | "--ignore-urlfetcher-cert-requests"
@@ -351,7 +409,15 @@ pub fn is_blocked_extra_arg(raw_arg: &str) -> bool {
             | "--flag-switches-begin"
             | "--flag-switches-end"
             | "--load-extension"
+            | "--load-component-extension"
+            | "--load-apps"
+            | "--pack-extension"
+            | "--pack-extension-key"
             | "--disable-extensions-except"
+            | "--disable-extensions-file-access-check"
+            | "--enable-experimental-extension-apis"
+            | "--silent-debugger-extension-api"
+            | "--debug-packed-apps"
             | "--extensions-on-chrome-urls"
             | "--extensions-install-verification"
             | "--allowlisted-extension-id"
@@ -366,6 +432,11 @@ pub fn is_blocked_extra_arg(raw_arg: &str) -> bool {
             | "--devtools-flags"
             | "--use-file-for-fake-video-capture"
             | "--use-file-for-fake-audio-capture"
+            | "--use-fake-ui-for-media-stream"
+            | "--use-fake-device-for-media-stream"
+            | "--allow-http-screen-capture"
+            | "--auto-select-desktop-capture-source"
+            | "--auto-select-tab-capture-source-by-title"
             | "--ssl-key-log-file"
             | "--log-net-log"
             | "--trace-startup-file"
@@ -379,22 +450,33 @@ pub fn is_blocked_extra_arg(raw_arg: &str) -> bool {
             | "--dump-dom"
             | "--screenshot"
             | "--print-to-pdf"
+            | "--save-page-as-mhtml"
+            | "--kiosk"
+            | "--kiosk-printing"
+            | "--enable-benchmarking"
+            | "--enable-gpu-benchmarking"
+            | "--test-type"
             | "--crash-dumps-dir"
             | "--disk-cache-dir"
             | "--media-cache-dir"
             | "--wait-for-debugger"
             | "--gpu-startup-dialog"
             | "--renderer-startup-dialog"
+            | "--utility-startup-dialog"
             | "--auto-open-devtools-for-tabs"
             | "--enable-automation"
     )
 }
 
-/// Validate a local extension directory path (rejects UNC/SMB paths, device paths, flags, and `..` traversal)
+/// Validate a local extension directory path (rejects UNC/SMB paths, device paths, flags, commas, and `..` traversal)
 /// BEFORE touching the filesystem with `.exists()`.
 fn is_safe_local_extension_path(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.starts_with('-') || s.chars().any(|c| c.is_control()) {
+    if s.is_empty()
+        || s.starts_with('-')
+        || s.contains(',')
+        || s.chars().any(|c| c.is_control())
+    {
         return false;
     }
     let p = Path::new(s);
@@ -737,7 +819,9 @@ pub fn build_opts_and_flags_with_webrtc(
     };
     let is_ext = scr_fp.get("isExtended").and_then(Value::as_bool).unwrap_or(false);
     let is_safari = browser_product == "safari";
-    let has_screen_details = !is_safari
+    // On iOS, ALL browsers (Safari, Chrome CriOS, Edge EdgiOS) run WebKit and lack Chromium-only APIs.
+    let is_webkit_mobile_or_safari = is_safari || os_family == "ios";
+    let has_screen_details = !is_webkit_mobile_or_safari
         && scr_fp
             .get("hasScreenDetails")
             .and_then(Value::as_bool)
@@ -754,7 +838,7 @@ pub fn build_opts_and_flags_with_webrtc(
                 .unwrap_or(8),
         )
     };
-    let mem_val: Option<f64> = if is_safari
+    let mem_val: Option<f64> = if is_webkit_mobile_or_safari
         || sp.pointer("/deviceMemory/mode").and_then(Value::as_str) == Some("off")
     {
         None
@@ -918,9 +1002,10 @@ pub fn build_opts_and_flags_with_webrtc(
     let disable_non_proxied_udp =
         has_proxy && wr_mode != "off" && !can_use_socks5_udp && blackhole_udp_port.is_none();
 
+    let has_px_auth = !px_user.is_empty() || !px_pass.is_empty();
     let mut proxy_auth = Value::Null;
     let mut socks5_proxy = Value::Null;
-    if (px_scheme == "http" || px_scheme == "https") && !px_user.is_empty() && local_socks_port.is_none() {
+    if (px_scheme == "http" || px_scheme == "https") && has_px_auth && local_socks_port.is_none() {
         // Only pass credentials in `--kpp/opts` when Chrome connects directly without our local Rust relay
         proxy_auth = json!({"username": px_user, "password": px_pass});
     }
@@ -935,7 +1020,7 @@ pub fn build_opts_and_flags_with_webrtc(
         } else if px_scheme == "socks5" && !px_host.is_empty() && px_port > 0 {
             let clean_px_host = px_host.trim().trim_start_matches('[').trim_end_matches(']');
             socks5_proxy = json!({"scheme": "socks5", "host": clean_px_host, "port": px_port});
-            if !px_user.is_empty() {
+            if has_px_auth {
                 proxy_auth = json!({"username": px_user, "password": px_pass});
             }
         }
@@ -962,16 +1047,16 @@ pub fn build_opts_and_flags_with_webrtc(
         .cloned()
         .unwrap_or_else(|| default_speech_voices_for_os(&os_family, &language));
     let nav_fp = fp.get("navigator");
-    let battery_val = !is_safari
+    let battery_val = !is_webkit_mobile_or_safari
         && nav_fp.and_then(|n| n.get("hasGetBattery")).and_then(Value::as_bool).unwrap_or(true)
         && sp.get("battery").and_then(Value::as_bool).unwrap_or(true);
-    let bluetooth_val = !is_safari
+    let bluetooth_val = !is_webkit_mobile_or_safari
         && nav_fp.and_then(|n| n.get("bluetooth")).and_then(Value::as_str) != Some("no-api")
         && sp.get("bluetooth").and_then(Value::as_bool).unwrap_or(true);
-    let net_info_val = !is_safari
+    let net_info_val = !is_webkit_mobile_or_safari
         && nav_fp.and_then(|n| n.get("hasConnection")).and_then(Value::as_bool).unwrap_or(true)
         && sp.get("networkInformation").and_then(Value::as_bool).unwrap_or(true);
-    let device_posture_val = !is_safari
+    let device_posture_val = !is_webkit_mobile_or_safari
         && nav_fp.and_then(|n| n.get("devicePosture")).and_then(Value::as_bool).unwrap_or(true)
         && sp.get("devicePosture").and_then(Value::as_bool).unwrap_or(true);
 
@@ -998,51 +1083,85 @@ pub fn build_opts_and_flags_with_webrtc(
                 .and_then(|s| s.parse::<u32>().ok())
                 .or_else(|| fp.pointer("/browser/major").and_then(Value::as_u64).map(|v| v as u32));
             let same_major = cur_major == Some(actual_major);
+            let expected_reduced_tok = if os_family == "ios" {
+                if browser_product == "edge" {
+                    format!("EdgiOS/{actual_major}.0.0.0")
+                } else {
+                    format!("CriOS/{actual_major}.0.0.0")
+                }
+            } else {
+                format!("Chrome/{actual_major}.0.0.0")
+            };
+            let reduced_mismatch = ua_obj
+                .get("reduced")
+                .and_then(Value::as_str)
+                .map(|r| !r.contains(&expected_reduced_tok))
+                .unwrap_or(false);
             // Align whenever minor differs within same major, OR whenever profile uses auto-latest kernel
-            // across a Chroma major upgrade (e.g. saved on 156, now launched on Chroma 158).
-            if cur_full.is_empty() || (cur_full != *actual_full && (same_major || !pinned_kernel)) {
+            // across a Chroma major upgrade (e.g. saved on 156, now launched on Chroma 158), OR when
+            // `userAgent.reduced` drifted out of sync with `actual_major.0.0.0` (e.g. unreduced build string).
+            if (cur_full.is_empty() && os_family != "ios")
+                || ((cur_full != *actual_full || reduced_mismatch) && (same_major || !pinned_kernel))
+            {
                 let (b_short, b_full) =
                     build_chromium_brand_lists(actual_major, actual_full, &browser_product);
-                if let Some(meta) = ua_obj.pointer_mut("/metadata").and_then(Value::as_object_mut) {
-                    meta.insert("fullVersion".into(), json!(actual_full));
-                    meta.insert("brandVersionList".into(), b_short);
-                    meta.insert("brandFullVersionList".into(), b_full);
-                }
-                if let Some(full_s) = ua_obj.get("full").and_then(Value::as_str).map(String::from) {
-                    let mut updated_full = if !cur_full.is_empty() {
-                        full_s.replace(&cur_full, actual_full)
-                    } else {
-                        full_s
-                    };
-                    if let Some(om) = cur_major.filter(|&m| m != actual_major) {
-                        updated_full = updated_full
-                            .replace(&format!("Chrome/{om}.0.0.0"), &format!("Chrome/{actual_major}.0.0.0"))
-                            .replace(&format!("Edg/{om}.0.0.0"), &format!("Edg/{actual_major}.0.0.0"))
-                            .replace(&format!("EdgA/{om}.0.0.0"), &format!("EdgA/{actual_major}.0.0.0"));
+                if os_family != "ios" {
+                    if let Some(meta) = ua_obj.pointer_mut("/metadata").and_then(Value::as_object_mut) {
+                        meta.insert("fullVersion".into(), json!(actual_full));
+                        meta.insert("brandVersionList".into(), b_short);
+                        meta.insert("brandFullVersionList".into(), b_full);
                     }
-                    ua_obj["full"] = json!(updated_full);
+                }
+                let replace_chromium_ua_ver = |ua: &str, new_ver: &str| -> String {
+                    let mut out = ua.to_string();
+                    for prefix in ["Chrome/", "Edg/", "EdgA/", "CriOS/", "EdgiOS/"] {
+                        let mut rebuilt = String::with_capacity(out.len() + 16);
+                        let mut rest = out.as_str();
+                        while let Some(pos) = rest.find(prefix) {
+                            rebuilt.push_str(&rest[..pos + prefix.len()]);
+                            let after = &rest[pos + prefix.len()..];
+                            let tok_end = after
+                                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                                .unwrap_or(after.len());
+                            if tok_end > 0 {
+                                rebuilt.push_str(new_ver);
+                                rest = &after[tok_end..];
+                            } else {
+                                rest = after;
+                            }
+                        }
+                        rebuilt.push_str(rest);
+                        out = rebuilt;
+                    }
+                    out
+                };
+                if let Some(full_s) = ua_obj.get("full").and_then(Value::as_str).map(String::from) {
+                    ua_obj["full"] = json!(replace_chromium_ua_ver(&full_s, actual_full));
                 }
                 if let Some(red_s) = ua_obj.get("reduced").and_then(Value::as_str).map(String::from) {
-                    let mut updated_red = if !cur_full.is_empty() {
-                        red_s.replace(&cur_full, actual_full)
-                    } else {
-                        red_s
-                    };
-                    if let Some(om) = cur_major.filter(|&m| m != actual_major) {
-                        updated_red = updated_red
-                            .replace(&format!("Chrome/{om}.0.0.0"), &format!("Chrome/{actual_major}.0.0.0"))
-                            .replace(&format!("Edg/{om}.0.0.0"), &format!("Edg/{actual_major}.0.0.0"))
-                            .replace(&format!("EdgA/{om}.0.0.0"), &format!("EdgA/{actual_major}.0.0.0"));
-                    }
-                    ua_obj["reduced"] = json!(updated_red);
+                    // Per Chromium UA Reduction spec, `userAgent.reduced` MUST ALWAYS use `<major>.0.0.0`
+                    // (never the full build string `actual_full` like `158.0.8127.37`).
+                    let reduced_ver = format!("{actual_major}.0.0.0");
+                    ua_obj["reduced"] = json!(replace_chromium_ua_ver(&red_s, &reduced_ver));
                 }
             }
         }
     } else if let Some(obj) = ua_obj.as_object_mut() {
         obj.insert("metadata".into(), Value::Null);
     }
+    // Belt-and-suspenders: strip ASCII/Unicode control chars (CR/LF/NUL) from UA strings before writing `--kpp/opts`
+    if let Some(obj) = ua_obj.as_object_mut() {
+        for field in ["full", "reduced"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str) {
+                if s.chars().any(char::is_control) {
+                    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                    obj.insert(field.into(), json!(clean));
+                }
+            }
+        }
+    }
     let has_ua_metadata = ua_obj.get("metadata").map(|v| !v.is_null()).unwrap_or(false);
-    let ua_ch_val = !is_safari
+    let ua_ch_val = !is_webkit_mobile_or_safari
         && has_ua_metadata
         && sp.get("userAgentClientHints").and_then(Value::as_bool).unwrap_or(true);
     let quic_socks5_udp_cfg = get_additional_bool_option(bs, "kameleo:quicSocks5Udp")
@@ -1204,11 +1323,20 @@ pub fn build_opts_and_flags_with_webrtc(
     }
 
     if let Some(exts) = bs.get("extensions").and_then(Value::as_array) {
+        // Chromium overwrites duplicate `--load-extension=` flags with the last one;
+        // multiple unpacked extensions MUST be passed as one comma-separated list!
+        let mut valid_exts: Vec<String> = Vec::new();
         for ext in exts.iter().filter_map(Value::as_str) {
             let trimmed = ext.trim();
-            if is_safe_local_extension_path(trimmed) && Path::new(trimmed).exists() {
-                args.push(format!("--load-extension={trimmed}"));
+            if is_safe_local_extension_path(trimmed)
+                && Path::new(trimmed).exists()
+                && !valid_exts.iter().any(|e| e == trimmed)
+            {
+                valid_exts.push(trimmed.to_string());
             }
+        }
+        if !valid_exts.is_empty() {
+            args.push(format!("--load-extension={}", valid_exts.join(",")));
         }
     }
     if let Some(extras) = bs.get("arguments").and_then(Value::as_array) {
@@ -1281,9 +1409,11 @@ pub fn normalize_firefox_extra_arg(raw_arg: &str) -> Option<String> {
             | "debugger"
             | "inspector"
             | "jsconsole"
+            | "browserconsole"
             | "console"
             | "attach-console"
             | "safe-mode"
+            | "reset-profile"
             | "allow-downgrade"
             | "new-instance"
             | "no-remote"
@@ -1334,17 +1464,28 @@ pub fn is_blocked_firefox_pref(key: &str) -> bool {
         || low.starts_with("network.negotiate-auth.")
         || low.starts_with("network.protocol-handler.")
         || low.starts_with("network.http.http3.")
+        || low.starts_with("network.file.")
+        || low.starts_with("network.jar.")
+        || low.starts_with("network.ftp.")
+        || low.starts_with("network.captive-portal-service.")
         || low.starts_with("kameleo.")
         || low.starts_with("media.peerconnection.")
+        || low.starts_with("media.navigator.permission.")
+        || low.starts_with("media.navigator.streams.")
         || low.starts_with("media.gmp-")
         || low.starts_with("geo.")
         || low.starts_with("browser.download.")
         || low.starts_with("browser.startup.")
+        || low.starts_with("browser.bookmarks.")
+        || low.starts_with("browser.places.")
+        || low.starts_with("browser.helperapps.")
+        || low.starts_with("browser.shell.")
+        || low.starts_with("browser.chrome.")
         || low.starts_with("signon.")
         || low.starts_with("xpinstall.")
         || low.starts_with("extensions.")
-        || low.starts_with("devtools.debugger.")
-        || low.starts_with("devtools.chrome.")
+        || low.starts_with("devtools.")
+        || low.starts_with("capability.policy.")
         || low.starts_with("marionette.")
         || low.starts_with("remote.")
         || low.starts_with("security.")
@@ -1452,14 +1593,13 @@ pub fn build_junglefox_user_js_with_audio(
         ("network.http.phishy-userpass-length", "255"),
         ("offline-apps.allow_by_default", "true"),
         ("prompts.tab_modal.enabled", "false"),
-        ("security.fileuri.origin_policy", "3"),
-        ("security.fileuri.strict_origin_policy", "false"),
+        ("security.fileuri.strict_origin_policy", "true"),
         ("toolkit.networkmanager.disable", "true"),
         ("toolkit.telemetry.prompted", "2"),
         ("toolkit.telemetry.enabled", "false"),
         ("toolkit.telemetry.rejected", "true"),
-        ("xpinstall.signatures.required", "false"),
-        ("xpinstall.whitelist.required", "false"),
+        ("xpinstall.signatures.required", "true"),
+        ("xpinstall.whitelist.required", "true"),
         ("browser.dom.window.dump.enabled", "true"),
         ("browser.laterrun.enabled", "false"),
         ("browser.startup.homepage_override.mstone", "\"ignore\""),
@@ -1474,8 +1614,6 @@ pub fn build_junglefox_user_js_with_audio(
         ("network.captive-portal-service.enabled", "false"),
         ("startup.homepage_welcome_url", "\"about:blank\""),
         ("startup.homepage_welcome_url.additional", "\"about:blank\""),
-        ("webdriver_accept_untrusted_certs", "true"),
-        ("webdriver_assume_untrusted_issuer", "true"),
         ("browser.tabs.firefox-view", "false"),
         ("browser.toolbars.bookmarks.visibility", "\"newtab\""),
     ];
@@ -1492,7 +1630,10 @@ pub fn build_junglefox_user_js_with_audio(
         }
     }
 
-    // Authoritative engine security & spoofing prefs
+    // Authoritative engine security & spoofing prefs (re-asserted after custom_prefs)
+    push_ff_pref(&mut out, "security.fileuri.strict_origin_policy", &json!(true));
+    push_ff_pref(&mut out, "xpinstall.signatures.required", &json!(true));
+    push_ff_pref(&mut out, "xpinstall.whitelist.required", &json!(true));
     // Grant Firefox's Windows Content Sandbox least-privilege read-only access ONLY to the single
     // profile `ic` file so `IC_PATH` Intelligent Canvas lookup works with full Content Sandbox ON!
     if let Some(icp) = ic_read_path {
@@ -1598,35 +1739,121 @@ fn set_nested_pref(root: &mut serde_json::Map<String, Value>, path: &[&str], val
     }
 }
 
-fn write_chromium_bookmarks(default_dir: &Path, bookmarks: &[Value]) -> Result<()> {
-    if bookmarks.is_empty() {
-        return Ok(());
+fn collect_existing_bookmark_urls_and_max_id(node: &Value, urls: &mut HashSet<String>, max_id: &mut u64) {
+    if let Some(id_s) = node.get("id").and_then(Value::as_str) {
+        if let Ok(n) = id_s.parse::<u64>() {
+            if n > *max_id {
+                *max_id = n;
+            }
+        }
     }
-    let mut children = Vec::new();
-    for (idx, bm) in bookmarks.iter().enumerate() {
+    if let Some(u) = node.get("url").and_then(Value::as_str) {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            urls.insert(trimmed.to_string());
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for ch in children {
+            collect_existing_bookmark_urls_and_max_id(ch, urls, max_id);
+        }
+    }
+}
+
+fn sanitize_bookmarks_list(bookmarks: &[Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for bm in bookmarks {
         let Some(url) = bm
             .get("url")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| {
                 let low = s.to_ascii_lowercase();
-                low.starts_with("http://") || low.starts_with("https://")
+                (low.starts_with("http://") || low.starts_with("https://"))
+                    && !s.chars().any(|c| c.is_control())
             })
         else {
             continue;
         };
-        let name = bm.get("name").and_then(Value::as_str).unwrap_or(url);
-        children.push(json!({
-            "date_added": "13350000000000000",
-            "id": (idx + 10).to_string(),
-            "name": name,
-            "type": "url",
-            "url": url,
-        }));
+        if !seen.insert(url.to_string()) {
+            continue;
+        }
+        let name = bm
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url);
+        out.push((name.to_string(), url.to_string()));
     }
-    if children.is_empty() {
+    out
+}
+
+fn write_chromium_bookmarks(default_dir: &Path, bookmarks: &[Value]) -> Result<()> {
+    let clean = sanitize_bookmarks_list(bookmarks);
+    if clean.is_empty() {
         return Ok(());
     }
+    let bm_path = default_dir.join("Bookmarks");
+    // Merge into existing Bookmarks file if present so user-added bookmarks are NEVER wiped on relaunch.
+    if bm_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&bm_path) {
+            if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                if doc.pointer("/roots/bookmark_bar/children").and_then(Value::as_array).is_some() {
+                    let mut existing_urls = HashSet::new();
+                    let mut max_id = 10u64;
+                    if let Some(roots) = doc.get("roots").and_then(Value::as_object) {
+                        for (_, root_node) in roots {
+                            collect_existing_bookmark_urls_and_max_id(root_node, &mut existing_urls, &mut max_id);
+                        }
+                    }
+                    let mut added = false;
+                    if let Some(bar_children) = doc
+                        .pointer_mut("/roots/bookmark_bar/children")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for (name, url) in &clean {
+                            if existing_urls.contains(url) {
+                                continue;
+                            }
+                            max_id += 1;
+                            bar_children.push(json!({
+                                "date_added": "13350000000000000",
+                                "id": max_id.to_string(),
+                                "name": name,
+                                "type": "url",
+                                "url": url,
+                            }));
+                            existing_urls.insert(url.clone());
+                            added = true;
+                        }
+                    }
+                    if added {
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert("checksum".into(), json!(""));
+                        }
+                        fs::write(&bm_path, serde_json::to_string_pretty(&doc)?)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let children: Vec<Value> = clean
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, url))| {
+            json!({
+                "date_added": "13350000000000000",
+                "id": (idx + 10).to_string(),
+                "name": name,
+                "type": "url",
+                "url": url,
+            })
+        })
+        .collect();
     let doc = json!({
         "checksum": "",
         "roots": {
@@ -1657,8 +1884,69 @@ fn write_chromium_bookmarks(default_dir: &Path, bookmarks: &[Value]) -> Result<(
         },
         "version": 1
     });
-    fs::write(default_dir.join("Bookmarks"), serde_json::to_string_pretty(&doc)?)?;
+    fs::write(&bm_path, serde_json::to_string_pretty(&doc)?)?;
     Ok(())
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Write Netscape-format `kameleo_bookmarks.html` inside Firefox's `browser/` directory when
+/// `browserSettings.bookmarks` has changed since the last launch, returning `Some(path)` when
+/// Firefox should run a one-time import (avoiding duplicate re-imports on unchanged restarts).
+fn prepare_junglefox_bookmarks_html(pdir: &Path, browser_dir: &Path, bookmarks: &[Value]) -> Option<PathBuf> {
+    let clean = sanitize_bookmarks_list(bookmarks);
+    if clean.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (name, url) in &clean {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(url.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    let marker = pdir.join(".ff_bookmarks.sha256");
+    if fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(digest.as_str()) {
+        return None;
+    }
+    let mut html = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+         <TITLE>Bookmarks</TITLE>\n\
+         <H1>Bookmarks Menu</H1>\n\
+         <DL><p>\n\
+         <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks Toolbar</H3>\n\
+         <DL><p>\n",
+    );
+    for (name, url) in &clean {
+        html.push_str(&format!(
+            "<DT><A HREF=\"{}\">{}</A>\n",
+            escape_html_text(url),
+            escape_html_text(name)
+        ));
+    }
+    html.push_str("</DL><p>\n</DL><p>\n");
+    let bm_file = browser_dir.join("kameleo_bookmarks.html");
+    if fs::write(&bm_file, html).is_ok() {
+        let _ = fs::write(&marker, digest);
+        return Some(to_clean_absolute_dir(&bm_file));
+    }
+    None
 }
 
 /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so child `chrome.exe`
@@ -1832,12 +2120,29 @@ impl Drop for StartupCleanupGuard {
     }
 }
 
+/// RAII guard preventing concurrent `start_profile` or overlapping offline store/filesystem mutations
+/// (`PUT`, `DELETE`, `duplicate`, `export`, offline cookie writes) on the same profile ID (eliminates TOCTOU).
+pub struct ProfileOpGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for ProfileOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BrowserRuntimeManager {
     pub config: EngineConfig,
     pub store: ProfileStore,
     running: Arc<Mutex<HashMap<String, RunningInstance>>>,
     starting: Arc<Mutex<HashSet<String>>>,
+    mutating: Arc<Mutex<HashSet<String>>>,
+    stopping: Arc<Mutex<HashSet<String>>>,
     cancel_starting: Arc<Mutex<HashSet<String>>>,
     stop_all_epoch: Arc<AtomicU64>,
     geo_cache: Arc<Mutex<HashMap<String, (Instant, ProxyGeoInfo)>>>,
@@ -1858,6 +2163,8 @@ impl BrowserRuntimeManager {
             store,
             running: Arc::new(Mutex::new(HashMap::new())),
             starting: Arc::new(Mutex::new(HashSet::new())),
+            mutating: Arc::new(Mutex::new(HashSet::new())),
+            stopping: Arc::new(Mutex::new(HashSet::new())),
             cancel_starting: Arc::new(Mutex::new(HashSet::new())),
             stop_all_epoch: Arc::new(AtomicU64::new(0)),
             geo_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1921,30 +2228,38 @@ impl BrowserRuntimeManager {
         }
     }
 
-    fn cleanup_dead_locked(map: &mut HashMap<String, RunningInstance>) {
-        let dead: Vec<String> = map
+    fn drain_dead_locked(map: &mut HashMap<String, RunningInstance>) -> Vec<RunningInstance> {
+        let dead_ids: Vec<String> = map
             .iter_mut()
             .filter_map(|(k, v)| (!v.is_alive()).then_some(k.clone()))
             .collect();
-        for k in dead {
-            if let Some(mut inst) = map.remove(&k) {
-                if let Some(ref mut t) = inst.proxy_tunnel {
-                    t.stop();
-                }
-                if let Some(ref mut t) = inst.webrtc_blackhole_tunnel {
-                    t.stop();
-                }
-                let pdir = inst.profile_dir.clone();
-                // Explicitly close KillOnCloseJob & drop instance before opening SQLite
-                #[cfg(windows)]
-                {
-                    drop(inst.instance_job.take());
-                }
-                drop(inst);
-                // External close via browser X button: purge stale non-persistent session rows
-                // so offline GET /cookies and .kprofile.zip exports stay clean just like API stop!
-                let _ = purge_session_cookies_offline(&pdir);
+        let mut dead = Vec::with_capacity(dead_ids.len());
+        for k in dead_ids {
+            if let Some(inst) = map.remove(&k) {
+                dead.push(inst);
             }
+        }
+        dead
+    }
+
+    fn cleanup_dead_instances(dead: Vec<RunningInstance>) {
+        for mut inst in dead {
+            if let Some(ref mut t) = inst.proxy_tunnel {
+                t.stop();
+            }
+            if let Some(ref mut t) = inst.webrtc_blackhole_tunnel {
+                t.stop();
+            }
+            let pdir = inst.profile_dir.clone();
+            // Explicitly close KillOnCloseJob & drop instance outside mutex before opening SQLite
+            #[cfg(windows)]
+            {
+                drop(inst.instance_job.take());
+            }
+            drop(inst);
+            // External close via browser X button: purge stale non-persistent session rows
+            // so offline GET /cookies and .kprofile.zip exports stay clean just like API stop!
+            let _ = purge_session_cookies_offline(&pdir);
         }
     }
 
@@ -1952,76 +2267,174 @@ impl BrowserRuntimeManager {
         self.starting.lock().unwrap().contains(profile_id)
     }
 
+    pub fn is_stopping(&self, profile_id: &str) -> bool {
+        self.stopping.lock().unwrap().contains(profile_id)
+    }
+
     pub fn is_running(&self, profile_id: &str) -> bool {
-        let mut map = self.running.lock().unwrap();
-        Self::cleanup_dead_locked(&mut map);
-        map.contains_key(profile_id)
+        let (running, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            (map.contains_key(profile_id), dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        running
     }
 
     pub fn is_busy(&self, profile_id: &str) -> bool {
-        self.is_starting(profile_id) || self.is_running(profile_id)
+        self.is_starting(profile_id) || self.is_stopping(profile_id) || self.is_running(profile_id)
+    }
+
+    /// Atomically acquire an exclusive offline-operation guard for `profile_id`.
+    /// Returns `None` if the profile is currently starting, stopping, running, or undergoing another offline mutation.
+    /// Lock order is strictly `starting -> mutating -> stopping -> running` everywhere to prevent deadlocks.
+    pub fn try_lock_for_offline_op(&self, profile_id: &str) -> Option<ProfileOpGuard> {
+        let (guard_opt, dead) = {
+            let s = self.starting.lock().unwrap();
+            let mut m = self.mutating.lock().unwrap();
+            let st = self.stopping.lock().unwrap();
+            let mut r = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut r);
+            if s.contains(profile_id)
+                || m.contains(profile_id)
+                || st.contains(profile_id)
+                || r.contains_key(profile_id)
+            {
+                (None, dead)
+            } else {
+                m.insert(profile_id.to_string());
+                (
+                    Some(ProfileOpGuard {
+                        set: self.mutating.clone(),
+                        id: profile_id.to_string(),
+                    }),
+                    dead,
+                )
+            }
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        guard_opt
     }
 
     pub fn has_active_or_starting(&self) -> bool {
-        if !self.starting.lock().unwrap().is_empty() {
+        if !self.starting.lock().unwrap().is_empty() || !self.stopping.lock().unwrap().is_empty() {
             return true;
         }
-        let mut map = self.running.lock().unwrap();
-        Self::cleanup_dead_locked(&mut map);
-        !map.is_empty()
+        let (has_active, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            (!map.is_empty(), dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        has_active
     }
 
     pub fn get_running_snapshot(&self, profile_id: &str) -> Option<RunningStatusSnapshot> {
-        let mut map = self.running.lock().unwrap();
-        Self::cleanup_dead_locked(&mut map);
-        map.get(profile_id).map(|inst| RunningStatusSnapshot {
-            profile_id: inst.profile_id.clone(),
-            cdp_port: inst.cdp_port,
-            cdp_http_url: inst.cdp_http_url(),
-            cdp_ws_url: inst.cdp_ws_url.clone(),
-            automation_protocol: inst.automation_protocol.clone(),
-            kernel_path: inst.kernel_path.clone(),
-            started_at: inst.started_at,
-            resolved_geo: inst.resolved_geo.clone(),
-            effective_webrtc: inst.effective_webrtc.clone(),
-            effective_timezone: inst.effective_timezone.clone(),
-        })
+        let (snap, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            let snap = map.get(profile_id).map(|inst| RunningStatusSnapshot {
+                profile_id: inst.profile_id.clone(),
+                cdp_port: inst.cdp_port,
+                cdp_http_url: inst.cdp_http_url(),
+                cdp_ws_url: inst.cdp_ws_url.clone(),
+                automation_protocol: inst.automation_protocol.clone(),
+                kernel_path: inst.kernel_path.clone(),
+                started_at: inst.started_at,
+                resolved_geo: inst.resolved_geo.clone(),
+                effective_webrtc: inst.effective_webrtc.clone(),
+                effective_timezone: inst.effective_timezone.clone(),
+            });
+            (snap, dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        snap
     }
 
     pub fn list_status_map(&self) -> HashMap<String, Value> {
-        let mut map = self.running.lock().unwrap();
-        Self::cleanup_dead_locked(&mut map);
-        map.iter()
-            .map(|(pid, inst)| {
-                (
-                    pid.clone(),
-                    json!({
-                        "state": "Running",
-                        "lifetimeState": "running",
-                        "automationProtocol": inst.automation_protocol,
-                        "kernelPath": inst.kernel_path,
-                        "startedAt": inst.started_at,
-                        "resolvedGeo": inst.resolved_geo,
-                        "effectiveWebRtc": inst.effective_webrtc,
-                        "effectiveTimezone": inst.effective_timezone,
-                    }),
-                )
-            })
-            .collect()
+        let (out, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            let out = map
+                .iter()
+                .map(|(pid, inst)| {
+                    (
+                        pid.clone(),
+                        json!({
+                            "state": "Running",
+                            "lifetimeState": "running",
+                            "automationProtocol": inst.automation_protocol,
+                            "kernelPath": inst.kernel_path,
+                            "startedAt": inst.started_at,
+                            "resolvedGeo": inst.resolved_geo,
+                            "effectiveWebRtc": inst.effective_webrtc,
+                            "effectiveTimezone": inst.effective_timezone,
+                        }),
+                    )
+                })
+                .collect();
+            (out, dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        out
     }
 
     pub async fn start_profile(&self, profile_id: &str) -> Result<RunningStatusSnapshot> {
-        if let Some(snap) = self.get_running_snapshot(profile_id) {
+        // Atomically check running/starting/mutating/stopping under strict lock order:
+        // `starting -> mutating -> stopping -> running` so a concurrent finish/stop/mutation can NEVER race!
+        let start_epoch = self.stop_all_epoch.load(Ordering::SeqCst);
+        let (existing_snap, dead_before_start, err_msg) = {
+            let mut s = self.starting.lock().unwrap();
+            let m = self.mutating.lock().unwrap();
+            let st = self.stopping.lock().unwrap();
+            let mut r = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut r);
+            if let Some(inst) = r.get(profile_id) {
+                (
+                    Some(RunningStatusSnapshot {
+                        profile_id: inst.profile_id.clone(),
+                        cdp_port: inst.cdp_port,
+                        cdp_http_url: inst.cdp_http_url(),
+                        cdp_ws_url: inst.cdp_ws_url.clone(),
+                        automation_protocol: inst.automation_protocol.clone(),
+                        kernel_path: inst.kernel_path.clone(),
+                        started_at: inst.started_at,
+                        resolved_geo: inst.resolved_geo.clone(),
+                        effective_webrtc: inst.effective_webrtc.clone(),
+                        effective_timezone: inst.effective_timezone.clone(),
+                    }),
+                    dead,
+                    None,
+                )
+            } else if st.contains(profile_id) {
+                (None, dead, Some("窗口正在关闭清理中，请稍后再启动"))
+            } else if m.contains(profile_id) {
+                (None, dead, Some("窗口正在被修改/导出/删除中，请稍后再启动"))
+            } else if !s.insert(profile_id.to_string()) {
+                (None, dead, Some("窗口正在启动中，请勿重复点击"))
+            } else {
+                self.cancel_starting.lock().unwrap().remove(profile_id);
+                (None, dead, None)
+            }
+        };
+        if !dead_before_start.is_empty() {
+            Self::cleanup_dead_instances(dead_before_start);
+        }
+        if let Some(snap) = existing_snap {
             return Ok(snap);
         }
-        // Prevent concurrent double-start races on the same `--user-data-dir`
-        let start_epoch = self.stop_all_epoch.load(Ordering::SeqCst);
-        {
-            let mut s = self.starting.lock().unwrap();
-            if !s.insert(profile_id.to_string()) {
-                bail!("窗口正在启动中，请勿重复点击");
-            }
-            self.cancel_starting.lock().unwrap().remove(profile_id);
+        if let Some(msg) = err_msg {
+            bail!("{msg}");
         }
         let _start_guard = StartingGuard {
             set: self.starting.clone(),
@@ -2121,11 +2534,12 @@ impl BrowserRuntimeManager {
         let allow_relay_udp = upstream_socks5_udp_ok
             && (webrtc_socks5_udp_cfg || matches!(wr_mode_pre.as_str(), "block" | "off"));
 
+        let has_px_auth = !px_user.is_empty() || !px_pass.is_empty();
         if has_proxy {
             if !is_safe_proxy_host(px_host) {
                 bail!("Invalid proxy host (must be RFC 1123 hostname or IPv4/IPv6 literal)");
             }
-            if scheme == "socks5" && !px_user.is_empty() && use_tunnel {
+            if scheme == "socks5" && has_px_auth && use_tunnel {
                 cleanup.proxy_tunnel = Some(
                     start_native_socks5_relay_with_udp(
                         px_host.to_string(),
@@ -2146,7 +2560,7 @@ impl BrowserRuntimeManager {
                     )
                     .await?,
                 );
-            } else if scheme == "http" && !px_user.is_empty() && use_tunnel {
+            } else if scheme == "http" && has_px_auth && use_tunnel {
                 cleanup.proxy_tunnel = Some(
                     start_native_http_relay(
                         px_host.to_string(),
@@ -2344,9 +2758,7 @@ impl BrowserRuntimeManager {
         if !cleanup.pending_cookies.is_empty() {
             let mut kept_args = Vec::with_capacity(args.len());
             for a in args {
-                if !a.starts_with('-')
-                    && (a.starts_with("http://") || a.starts_with("https://"))
-                {
+                if is_deferred_http_url(&a) {
                     deferred_start_urls.push(a);
                 } else {
                     kept_args.push(a);
@@ -2435,7 +2847,7 @@ impl BrowserRuntimeManager {
         };
         if !cleanup.pending_cookies.is_empty() {
             let mut injected_ok = false;
-            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&snap.cdp_ws_url).await {
+            if let Ok(mut ws) = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await {
                 if cdp_rpc(
                     &mut ws,
                     1,
@@ -2460,33 +2872,43 @@ impl BrowserRuntimeManager {
         let emulation_shutdown = self.spawn_cdp_emulation_keeper(&snap, &prof).await;
 
         if !deferred_start_urls.is_empty() {
-            if let Ok(resp) = self
-                .http
-                .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
-                .send()
-                .await
-            {
-                if let Ok(targets) = resp.json::<Vec<Value>>().await {
-                    if let Some(page_ws) = targets
-                        .iter()
-                        .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                        .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
-                    {
-                        if let Ok((mut pws, _)) = tokio_tungstenite::connect_async(page_ws).await {
-                            let _ = cdp_rpc(
-                                &mut pws,
-                                1,
-                                "Page.navigate",
-                                json!({ "url": deferred_start_urls[0] }),
-                            )
-                            .await;
-                            let _ = pws.close(None).await;
+            let mut page_ws_opt: Option<String> = None;
+            for attempt in 0..5 {
+                if let Ok(resp) = self
+                    .http
+                    .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+                    .send()
+                    .await
+                {
+                    if let Ok(targets) = resp.json::<Vec<Value>>().await {
+                        page_ws_opt = targets
+                            .iter()
+                            .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+                            .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+                            .map(String::from);
+                        if page_ws_opt.is_some() {
+                            break;
                         }
                     }
                 }
+                if attempt < 4 {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+            if let Some(page_ws) = page_ws_opt {
+                if let Ok(mut pws) = connect_cdp_ws(&page_ws, Duration::from_secs(5)).await {
+                    let _ = cdp_rpc(
+                        &mut pws,
+                        1,
+                        "Page.navigate",
+                        json!({ "url": deferred_start_urls[0] }),
+                    )
+                    .await;
+                    let _ = pws.close(None).await;
+                }
             }
             if deferred_start_urls.len() > 1 {
-                if let Ok((mut bws, _)) = tokio_tungstenite::connect_async(&snap.cdp_ws_url).await {
+                if let Ok(mut bws) = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await {
                     for (idx, u) in deferred_start_urls.iter().skip(1).enumerate() {
                         let _ = cdp_rpc(
                             &mut bws,
@@ -2602,11 +3024,14 @@ impl BrowserRuntimeManager {
         }
         let has_proxy = scheme != "none";
 
+        let has_px_auth = !px_user.is_empty() || !px_pass.is_empty();
         if has_proxy {
             if !is_safe_proxy_host(px_host) {
                 bail!("Invalid proxy host (must be RFC 1123 hostname or IPv4/IPv6 literal)");
             }
-            if scheme == "socks5" && !px_user.is_empty() && use_tunnel {
+            // Firefox/Junglefox has NO native SOCKS5 username/password auth pref, so authenticated
+            // SOCKS5 MUST ALWAYS route through our local Rust SOCKS5 relay (even if `useLocalTunnel=false`).
+            if scheme == "socks5" && has_px_auth {
                 cleanup.proxy_tunnel = Some(
                     start_native_socks5_relay_with_udp(
                         px_host.to_string(),
@@ -2627,7 +3052,7 @@ impl BrowserRuntimeManager {
                     )
                     .await?,
                 );
-            } else if scheme == "http" && !px_user.is_empty() && use_tunnel {
+            } else if scheme == "http" && has_px_auth && use_tunnel {
                 cleanup.proxy_tunnel = Some(
                     start_native_http_relay(
                         px_host.to_string(),
@@ -2841,11 +3266,13 @@ impl BrowserRuntimeManager {
             .map(|(m, _)| m)
             .unwrap_or(158);
         let pinned_kernel = bs.get("kernelId").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        let mut ua_full = fp
+        let mut ua_full: String = fp
             .pointer("/userAgent/full")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string();
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
         if ua_full.is_empty() {
             let ff_os_tok = match os_family.as_str() {
                 "macos" => "Macintosh; Intel Mac OS X 10.15",
@@ -2873,7 +3300,7 @@ impl BrowserRuntimeManager {
             })
         };
         let clean_px_host = px_host.trim().trim_start_matches('[').trim_end_matches(']');
-        let user_js = build_junglefox_user_js_with_audio(
+        let mut user_js = build_junglefox_user_js_with_audio(
             pwd_mgr != "disabled",
             webgl_mode == "block",
             !wr_is_block,
@@ -2891,6 +3318,17 @@ impl BrowserRuntimeManager {
             bs.get("preferences").and_then(Value::as_object),
             ic_file_path.as_deref(),
         );
+        if let Some(bms) = bs.get("bookmarks").and_then(Value::as_array) {
+            if let Some(bm_html) = prepare_junglefox_bookmarks_html(&pdir, &browser_dir, bms) {
+                push_ff_pref(
+                    &mut user_js,
+                    "browser.bookmarks.file",
+                    &json!(bm_html.to_string_lossy().into_owned()),
+                );
+                push_ff_pref(&mut user_js, "browser.places.importBookmarksHTML", &json!(true));
+                push_ff_pref(&mut user_js, "browser.toolbars.bookmarks.visibility", &json!("always"));
+            }
+        }
         fs::write(browser_dir.join("user.js"), user_js)?;
 
         // 5. Consume pending offline cookies & purge stale Firefox session cookies before launch
@@ -2977,12 +3415,7 @@ impl BrowserRuntimeManager {
                     bail!("Junglefox exited immediately with {status}");
                 }
             }
-            if let Ok(Ok((ws, _))) = tokio::time::timeout(
-                Duration::from_millis(800),
-                tokio_tungstenite::connect_async(&juggler_ws_url),
-            )
-            .await
-            {
+            if let Ok(ws) = connect_cdp_ws(&juggler_ws_url, Duration::from_millis(800)).await {
                 ws_opt = Some(ws);
                 break;
             }
@@ -3007,7 +3440,22 @@ impl BrowserRuntimeManager {
         // 8a. Enable browser domain (attachToDefaultContext=false so external Juggler/Playwright clients
         //     can attach cleanly without hitting `double-register for namespace page`, while still awaiting
         //     `_startCompletePromise` so `_targetRegistry.targets()[0]` is ready).
-        cdp_rpc(&mut ws, next_rpc_id(), "Browser.enable", json!({"attachToDefaultContext": false})).await?;
+        //     Also enforce critical security prefs via `userPrefs` AFTER `playwright.cfg` AutoConfig runs
+        //     (`playwright.cfg` sets `security.fileuri.strict_origin_policy=false` which overrides `user.js`!).
+        cdp_rpc(
+            &mut ws,
+            next_rpc_id(),
+            "Browser.enable",
+            json!({
+                "attachToDefaultContext": false,
+                "userPrefs": [
+                    {"name": "security.fileuri.strict_origin_policy", "value": true},
+                    {"name": "xpinstall.signatures.required", "value": true},
+                    {"name": "xpinstall.whitelist.required", "value": true}
+                ]
+            }),
+        )
+        .await?;
         let _ = cdp_rpc(&mut ws, next_rpc_id(), "Target.setDiscoverTargets", json!({"discover": true})).await;
 
         // 8b. Direct HTTP/HTTPS proxy via Juggler (native auth support without prompts).
@@ -3019,7 +3467,7 @@ impl BrowserRuntimeManager {
             p_obj.insert("host".into(), json!(clean_px_host));
             p_obj.insert("port".into(), json!(px_port));
             p_obj.insert("bypass".into(), json!([]));
-            if !px_user.is_empty() {
+            if !px_user.is_empty() || !px_pass.is_empty() {
                 p_obj.insert("username".into(), json!(px_user));
                 p_obj.insert("password".into(), json!(px_pass));
             }
@@ -3152,18 +3600,177 @@ impl BrowserRuntimeManager {
             cleanup.pending_cookies.clear();
         }
 
-        // 8f. Invoke `Kameleo.startPage` (including `"about:blank"` so Junglefox triggers
-        //     `SessionStore.restoreLastSession()` cleanly when resuming a saved profile!)
-        let start_page = bs
+        // 8e-2. Install safe local Firefox extensions (`.xpi` or unpacked extension dirs with manifest.json)
+        if let Some(exts) = bs.get("extensions").and_then(Value::as_array) {
+            let clean_browser_dir = to_clean_absolute_dir(&browser_dir)
+                .to_string_lossy()
+                .into_owned();
+            for ext in exts.iter().filter_map(Value::as_str) {
+                if !is_safe_local_extension_path(ext) {
+                    continue;
+                }
+                let ep = Path::new(ext.trim());
+                let valid_ff_ext = (ep.is_file()
+                    && ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("xpi"))
+                        .unwrap_or(false))
+                    || (ep.is_dir() && ep.join("manifest.json").is_file());
+                if !valid_ff_ext {
+                    continue;
+                }
+                let abs_ext = to_clean_absolute_dir(ep).to_string_lossy().into_owned();
+                if let Err(err) = cdp_rpc(
+                    &mut ws,
+                    next_rpc_id(),
+                    "Kameleo.installExtensions",
+                    json!({
+                        "profileDirectory": clean_browser_dir,
+                        "kameleoExtensionPath": abs_ext,
+                        "extensions": []
+                    }),
+                )
+                .await
+                {
+                    tracing::warn!("Junglefox Kameleo.installExtensions failed for '{abs_ext}': {err}");
+                }
+            }
+        }
+
+        // 8f. Invoke `Kameleo.startPage` on the non-attached bootstrap WS and close it cleanly FIRST
+        //     (Juggler must not have two concurrent BrowserHandler WebSockets racing on startup).
+        let explicit_start = bs
             .get("startPage")
             .and_then(Value::as_str)
-            .and_then(normalize_startup_url)
-            .unwrap_or_else(|| "about:blank".into());
+            .and_then(normalize_startup_url);
+        let mut extra_urls: Vec<String> = Vec::new();
+        if let Some(surls) = bs.get("startupUrls").and_then(Value::as_array) {
+            for u in surls.iter().filter_map(Value::as_str).filter_map(normalize_startup_url) {
+                if !extra_urls.contains(&u) {
+                    extra_urls.push(u);
+                }
+            }
+        }
+        let start_page = match explicit_start {
+            Some(sp_url) => {
+                extra_urls.retain(|u| u != &sp_url);
+                sp_url
+            }
+            None if !extra_urls.is_empty() => extra_urls.remove(0),
+            None => "about:blank".into(),
+        };
         let _ = cdp_rpc(&mut ws, next_rpc_id(), "Kameleo.startPage", json!(start_page)).await;
-
-        // Close bootstrap Juggler session cleanly — all spoofing/UA/TZ/locale/header overrides persist
-        // on `defaultContext` / `KameleoHandler` and closing frees `PageHandler` for external automation!
         let _ = ws.close(None).await;
+
+        // Open any additional `browserSettings.startupUrls` sequentially over a dedicated short-lived WS
+        // AFTER bootstrap `ws` is closed, then close cleanly so all PageHandlers are unregistered.
+        if !extra_urls.is_empty() {
+            use tokio_tungstenite::tungstenite::Message as TungMsg;
+            sleep(Duration::from_millis(80)).await;
+            if let Ok(mut tab_ws) = connect_cdp_ws(&juggler_ws_url, Duration::from_secs(5)).await {
+                let mut tid_seq: u64 = 1000;
+                let mut next_tid = || {
+                    let c = tid_seq;
+                    tid_seq += 1;
+                    c
+                };
+                if cdp_rpc(
+                    &mut tab_ws,
+                    next_tid(),
+                    "Browser.enable",
+                    json!({"attachToDefaultContext": true}),
+                )
+                .await
+                .is_ok()
+                {
+                    for extra_url in &extra_urls {
+                        let req_id = next_tid();
+                        let _ = tab_ws
+                            .send(TungMsg::Text(
+                                json!({"id": req_id, "method": "Browser.newPage", "params": {}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        let mut new_target_id: Option<String> = None;
+                        let mut target_to_session: HashMap<String, String> = HashMap::new();
+                        let mut session_to_frame: HashMap<String, String> = HashMap::new();
+                        let wait_dl = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < wait_dl {
+                            let rem = wait_dl.saturating_duration_since(Instant::now());
+                            let Ok(Some(Ok(msg))) = tokio::time::timeout(rem, tab_ws.next()).await else {
+                                break;
+                            };
+                            let TungMsg::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            if val.get("id").and_then(Value::as_u64) == Some(req_id) {
+                                new_target_id = val
+                                    .pointer("/result/targetId")
+                                    .and_then(Value::as_str)
+                                    .map(String::from);
+                            } else if val.get("method").and_then(Value::as_str) == Some("Browser.attachedToTarget") {
+                                if let (Some(tid), Some(sid)) = (
+                                    val.pointer("/params/targetInfo/targetId").and_then(Value::as_str),
+                                    val.pointer("/params/sessionId").and_then(Value::as_str),
+                                ) {
+                                    target_to_session.insert(tid.to_string(), sid.to_string());
+                                }
+                            } else if val.get("method").and_then(Value::as_str) == Some("Page.frameAttached") {
+                                let is_main = val
+                                    .pointer("/params/parentFrameId")
+                                    .map(Value::is_null)
+                                    .unwrap_or(true);
+                                if is_main {
+                                    if let (Some(sid), Some(fid)) = (
+                                        val.get("sessionId").and_then(Value::as_str),
+                                        val.pointer("/params/frameId").and_then(Value::as_str),
+                                    ) {
+                                        session_to_frame.entry(sid.to_string()).or_insert_with(|| fid.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(ref tid) = new_target_id {
+                                if let Some(sid) = target_to_session.get(tid) {
+                                    if let Some(fid) = session_to_frame.get(sid) {
+                                        let nav_id = next_tid();
+                                        let _ = tab_ws
+                                            .send(TungMsg::Text(
+                                                json!({
+                                                    "id": nav_id,
+                                                    "method": "Page.navigate",
+                                                    "sessionId": sid,
+                                                    "params": {"frameId": fid, "url": extra_url}
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                        let ack_dl = Instant::now() + Duration::from_secs(3);
+                                        while Instant::now() < ack_dl {
+                                            let rem2 = ack_dl.saturating_duration_since(Instant::now());
+                                            let Ok(Some(Ok(m2))) = tokio::time::timeout(rem2, tab_ws.next()).await else {
+                                                break;
+                                            };
+                                            if let TungMsg::Text(t2) = m2 {
+                                                if let Ok(v2) = serde_json::from_str::<Value>(&t2) {
+                                                    if v2.get("id").and_then(Value::as_u64) == Some(nav_id) {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tab_ws.close(None).await;
+                sleep(Duration::from_millis(80)).await;
+            }
+        }
 
         let started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3301,7 +3908,7 @@ impl BrowserRuntimeManager {
             None
         };
 
-        let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&snap.cdp_ws_url).await else {
+        let Ok(mut ws) = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await else {
             return None;
         };
 
@@ -3469,7 +4076,7 @@ impl BrowserRuntimeManager {
 
     /// Execute a browser-level CDP command directly on Chrome's browser WebSocket (e.g. `Storage.*`).
     pub async fn cdp_call_browser(&self, snap: &RunningStatusSnapshot, method: &str, params: Value) -> Result<Value> {
-        let (mut ws, _) = tokio_tungstenite::connect_async(&snap.cdp_ws_url).await?;
+        let mut ws = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await?;
         let res = cdp_rpc(&mut ws, 1, method, params).await;
         let _ = ws.close(None).await;
         res
@@ -3488,7 +4095,7 @@ impl BrowserRuntimeManager {
             .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
             .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
             .unwrap_or(&snap.cdp_ws_url);
-        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await?;
+        let mut ws = connect_cdp_ws(ws_url, Duration::from_secs(5)).await?;
         let res = cdp_rpc(&mut ws, 1, method, params).await;
         let _ = ws.close(None).await;
         res
@@ -3504,18 +4111,44 @@ impl BrowserRuntimeManager {
                 sleep(Duration::from_millis(40)).await;
             }
         }
-        let inst_opt = self.running.lock().unwrap().remove(profile_id);
+        // Atomically transition `running -> stopping` under strict lock order (`stopping -> running`)
+        // so concurrent `start_profile` / `PUT` / `DELETE` / `export` / offline cookie ops CANNOT race
+        // with an exiting browser process still holding Windows SQLite or `SingletonLock` file handles!
+        let (inst_opt, stop_guard, already_stopping) = {
+            let mut st = self.stopping.lock().unwrap();
+            let mut r = self.running.lock().unwrap();
+            if let Some(inst) = r.remove(profile_id) {
+                st.insert(profile_id.to_string());
+                (
+                    Some(inst),
+                    Some(ProfileOpGuard {
+                        set: self.stopping.clone(),
+                        id: profile_id.to_string(),
+                    }),
+                    false,
+                )
+            } else {
+                (None, None, st.contains(profile_id))
+            }
+        };
+        if already_stopping {
+            let wait_deadline = Instant::now() + Duration::from_secs(8);
+            while self.is_stopping(profile_id) && Instant::now() < wait_deadline {
+                sleep(Duration::from_millis(40)).await;
+            }
+            return true;
+        }
         let Some(mut inst) = inst_opt else {
             return cancelled_in_flight;
         };
+        let _stop_guard = stop_guard;
+        // Stop background CDP emulation keeper cleanly BEFORE closing the browser
+        if let Some(tx) = inst.emulation_shutdown.take() {
+            let _ = tx.send(());
+        }
         if inst.is_alive() {
             // Send graceful Browser.close over CDP / Juggler so Chromium/Junglefox flushes Cookies cleanly
-            if let Ok(Ok((mut ws, _))) = tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio_tungstenite::connect_async(&inst.cdp_ws_url),
-            )
-            .await
-            {
+            if let Ok(mut ws) = connect_cdp_ws(&inst.cdp_ws_url, Duration::from_millis(1500)).await {
                 let _ = ws
                     .send(Message::Text(r#"{"id":1,"method":"Browser.close","params":{}}"#.into()))
                     .await;
@@ -3581,13 +4214,49 @@ impl BrowserRuntimeManager {
                 join_all(pids.iter().map(|pid| self.stop_profile(pid))).await;
             }
             let any_starting = !self.starting.lock().unwrap().is_empty();
+            let any_stopping = !self.stopping.lock().unwrap().is_empty();
             let any_running = !self.running.lock().unwrap().is_empty();
-            if (!any_starting && !any_running) || Instant::now() >= deadline {
+            if (!any_starting && !any_stopping && !any_running) || Instant::now() >= deadline {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+fn is_deferred_http_url(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+    let bytes = arg.as_bytes();
+    bytes
+        .get(..7)
+        .map(|p| p.eq_ignore_ascii_case(b"http://"))
+        .unwrap_or(false)
+        || bytes
+            .get(..8)
+            .map(|p| p.eq_ignore_ascii_case(b"https://"))
+            .unwrap_or(false)
+}
+
+async fn connect_cdp_ws(
+    url: &str,
+    timeout_dur: Duration,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+> {
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(64 * 1024 * 1024);
+    cfg.max_frame_size = Some(64 * 1024 * 1024);
+    let (ws, _) = tokio::time::timeout(
+        timeout_dur,
+        tokio_tungstenite::connect_async_with_config(url, Some(cfg), false),
+    )
+    .await
+    .map_err(|_| anyhow!("CDP/Juggler WebSocket connect timed out for {url}"))??;
+    Ok(ws)
 }
 
 async fn cdp_rpc<S>(ws: &mut S, id: u64, method: &str, params: Value) -> Result<Value>
@@ -4270,6 +4939,316 @@ mod tests {
             );
         }
         drop(con);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_v211_cli_blocklist_junglefox_sop_ua_reduced_bookmark_merge_and_op_guard() {
+        // 1. Newly blocked dangerous Chrome & Firefox CLI flags
+        for bad_ch in [
+            "--zygote-cmd-prefix=C:\\evil.exe",
+            "--load-apps=C:\\tmp\\app",
+            "--load-component-extension=C:\\tmp\\cext",
+            "--pack-extension=C:\\tmp\\ext",
+            "--use-fake-ui-for-media-stream",
+            "--allow-http-screen-capture",
+            "--auto-select-desktop-capture-source=EntireScreen",
+            "--auto-select-tab-capture-source-by-title=Bank",
+            "--disable-extensions-file-access-check",
+            "--enable-experimental-extension-apis",
+            "--silent-debugger-extension-api",
+            "--debug-packed-apps",
+            "--disable-kill-after-bad-ipc",
+            "--origin-trial-public-key=AAAA",
+            "--unsafely-disable-devtools-self-xss-warnings",
+            "--kiosk-printing",
+            "--kiosk",
+            "--save-page-as-mhtml",
+            "--enable-benchmarking",
+            "--enable-gpu-benchmarking",
+            "--test-type",
+        ] {
+            assert!(
+                normalize_extra_arg(bad_ch).is_none(),
+                "dangerous Chrome flag must be blocked: {bad_ch}"
+            );
+        }
+        for bad_ff in ["-reset-profile", "--reset-profile", "-browserconsole", "--browserconsole"] {
+            assert!(
+                normalize_firefox_extra_arg(bad_ff).is_none(),
+                "dangerous Firefox flag must be blocked: {bad_ff}"
+            );
+        }
+
+        // 2. Junglefox user.js enforces strict file:// SOP and extension signatures, no dead untrusted-cert prefs
+        let ujs = build_junglefox_user_js_with_audio(
+            false, false, true, false, false, false, false, None, None, None, None, None,
+        );
+        assert!(ujs.contains("user_pref(\"security.fileuri.strict_origin_policy\", true);"));
+        assert!(!ujs.contains("security.fileuri.origin_policy"));
+        assert!(!ujs.contains("\"security.fileuri.strict_origin_policy\", false"));
+        assert!(ujs.contains("user_pref(\"xpinstall.signatures.required\", true);"));
+        assert!(ujs.contains("user_pref(\"xpinstall.whitelist.required\", true);"));
+        assert!(!ujs.contains("webdriver_accept_untrusted_certs"));
+
+        // 3. Chroma 156 -> 158 alignment keeps `userAgent.reduced` at `Chrome/158.0.0.0` (NEVER `158.0.8127.37`!)
+        let tmp = std::env::temp_dir().join(format!("km_bm_merge_{}", uuid::Uuid::new_v4()));
+        let fake_chrome_dir = tmp.join("kernels").join("chroma-158");
+        fs::create_dir_all(&fake_chrome_dir).unwrap();
+        let fake_chrome_exe = fake_chrome_dir.join("chrome.exe");
+        fs::write(&fake_chrome_exe, b"").unwrap();
+        fs::write(fake_chrome_dir.join("158.0.8127.37.manifest"), b"").unwrap();
+        let cfg_align = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+
+        let fp156 = crate::fingerprint::generate_fingerprint(
+            None,
+            crate::fingerprint::GenerateFpParams {
+                device_type: "desktop".into(),
+                os_family: "windows".into(),
+                browser_product: "chrome".into(),
+                major_version: 156,
+                full_version: "156.0.0.0".into(),
+                ..Default::default()
+            },
+        );
+        let prof156 = json!({
+            "id": "ua-align-156",
+            "name": "UA156",
+            "fingerprint": fp156,
+            "spoofing": {},
+            "proxy": {"scheme": "none"},
+            "browserSettings": {"kernelId": ""}
+        });
+        let (opts, _, _) = build_opts_and_flags_with_webrtc(
+            &prof156,
+            &cfg_align,
+            None,
+            None,
+            9222,
+            &fake_chrome_exe,
+            &tmp,
+            &tmp,
+            None,
+            false,
+        );
+        assert_eq!(opts["userAgent"]["metadata"]["fullVersion"], "158.0.8127.37");
+        assert!(
+            opts["userAgent"]["full"].as_str().unwrap().contains("Chrome/158.0.8127.37"),
+            "full UA must carry exact build version: {}",
+            opts["userAgent"]["full"]
+        );
+        let red = opts["userAgent"]["reduced"].as_str().unwrap();
+        assert!(
+            red.contains("Chrome/158.0.0.0") && !red.contains("158.0.8127.37"),
+            "reduced UA MUST stay reduced (Chrome/158.0.0.0), got: {red}"
+        );
+
+        // 4. `write_chromium_bookmarks` merges instead of wiping user-added bookmarks
+        write_chromium_bookmarks(&tmp, &[json!({"name": "SeededBM", "url": "https://seeded.example/"})]).unwrap();
+        // Simulate user adding a bookmark inside Chrome
+        let mut existing: Value = serde_json::from_str(&fs::read_to_string(tmp.join("Bookmarks")).unwrap()).unwrap();
+        existing["roots"]["bookmark_bar"]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "99", "name": "UserAddedBM", "type": "url", "url": "https://user.example/"}));
+        fs::write(tmp.join("Bookmarks"), serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+        // Relaunch calls write_chromium_bookmarks again -> UserAddedBM MUST survive!
+        write_chromium_bookmarks(
+            &tmp,
+            &[
+                json!({"name": "SeededBM", "url": "https://seeded.example/"}),
+                json!({"name": "NewSeedBM", "url": "https://newseed.example/"}),
+            ],
+        )
+        .unwrap();
+        let merged_txt = fs::read_to_string(tmp.join("Bookmarks")).unwrap();
+        assert!(merged_txt.contains("UserAddedBM"), "user-added bookmark must survive relaunch");
+        assert!(merged_txt.contains("SeededBM") && merged_txt.contains("NewSeedBM"));
+
+        // 5. `resolve_ascii_kpp_dir` NEVER falls back to world-writable `C:\Users\Public` or `C:\ProgramData`
+        let non_ascii_dir = tmp.join("中文目录_test");
+        fs::create_dir_all(&non_ascii_dir).unwrap();
+        let (kpp_dir, tmp_kpp) = resolve_ascii_kpp_dir(&non_ascii_dir, "prof-nonascii");
+        let kpp_low = kpp_dir.to_string_lossy().to_ascii_lowercase();
+        assert!(!kpp_low.contains("\\users\\public\\"), "must never use C:\\Users\\Public: {kpp_low}");
+        assert!(!kpp_low.contains("\\programdata\\"), "must never use C:\\ProgramData: {kpp_low}");
+        if let Some(d) = tmp_kpp {
+            let _ = fs::remove_dir_all(d);
+        }
+
+        // 6. `try_lock_for_offline_op` prevents TOCTOU race with `start_profile`
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let rt = BrowserRuntimeManager::new(cfg, store.clone());
+        let p = store.create_profile(&json!({"name": "LockTest"})).unwrap();
+        let pid = p["id"].as_str().unwrap();
+        let guard = rt.try_lock_for_offline_op(pid).expect("first offline lock must succeed");
+        assert!(rt.try_lock_for_offline_op(pid).is_none(), "second concurrent offline lock must fail");
+        let start_err = rt.start_profile(pid).await.expect_err("start_profile must conflict while offline op lock held");
+        assert!(start_err.to_string().contains("正在被修改"));
+        drop(guard);
+        assert!(rt.try_lock_for_offline_op(pid).is_some(), "lock must be released on drop");
+
+        // 7. Round 2: Firefox dangerous pref blocklist, Chroma multi-extension comma join, and iOS Chrome coherence
+        assert!(is_blocked_firefox_pref("browser.bookmarks.file"));
+        assert!(is_blocked_firefox_pref("browser.places.importBookmarksHTML"));
+        assert!(is_blocked_firefox_pref("media.navigator.permission.disabled"));
+        assert!(is_blocked_firefox_pref("browser.helperApps.neverAsk.openFile"));
+        assert!(is_blocked_firefox_pref("devtools.selfxss.count"));
+        let mut ff_evil_prefs = serde_json::Map::new();
+        ff_evil_prefs.insert("browser.bookmarks.file".into(), json!(r"\\127.0.0.1\share\evil.html"));
+        ff_evil_prefs.insert("browser.places.importBookmarksHTML".into(), json!(true));
+        ff_evil_prefs.insert("media.navigator.permission.disabled".into(), json!(true));
+        let ujs_evil = build_junglefox_user_js_with_audio(
+            true, false, true, false, false, false, false, None, None, None, Some(&ff_evil_prefs), None,
+        );
+        assert!(!ujs_evil.contains("evil.html"), "browser.bookmarks.file SMB leak must be blocked");
+        assert!(!ujs_evil.contains("importBookmarksHTML"), "browser.places.importBookmarksHTML must be blocked");
+        assert!(!ujs_evil.contains("media.navigator.permission.disabled"), "silent camera/mic pref must be blocked");
+
+        // Chroma multi-extension comma-join (plus comma-in-path rejection)
+        let ext1 = tmp.join("ext_one");
+        let ext2 = tmp.join("ext_two");
+        let ext_comma = tmp.join("ext,bad");
+        fs::create_dir_all(&ext1).unwrap();
+        fs::create_dir_all(&ext2).unwrap();
+        fs::create_dir_all(&ext_comma).unwrap();
+        let prof_exts = json!({
+            "id": "ext-multi",
+            "name": "ExtMulti",
+            "fingerprint": crate::fingerprint::generate_fingerprint(None, crate::fingerprint::GenerateFpParams::default()),
+            "spoofing": {},
+            "proxy": {"scheme": "none"},
+            "browserSettings": {
+                "extensions": [
+                    ext1.to_string_lossy(),
+                    ext2.to_string_lossy(),
+                    ext_comma.to_string_lossy()
+                ]
+            }
+        });
+        let (_, _, ext_args) = build_opts_and_flags_with_webrtc(
+            &prof_exts, &cfg_align, None, None, 9222, &fake_chrome_exe, &tmp, &tmp, None, false,
+        );
+        let load_ext_flags: Vec<&String> = ext_args.iter().filter(|a| a.starts_with("--load-extension=")).collect();
+        assert_eq!(load_ext_flags.len(), 1, "must emit ONE comma-joined --load-extension flag: {:?}", load_ext_flags);
+        assert!(load_ext_flags[0].contains("ext_one") && load_ext_flags[0].contains("ext_two"));
+        assert!(!load_ext_flags[0].contains("ext,bad"), "extension path with comma must be rejected");
+
+        // iOS Chrome coherence (Apple GPU, Apple fonts, Apple voices, CriOS reduced UA, Chrome APIs hidden)
+        let ios_fp = crate::fingerprint::generate_fingerprint(
+            None,
+            crate::fingerprint::GenerateFpParams {
+                device_type: "mobile".into(),
+                os_family: "ios".into(),
+                browser_product: "chrome".into(),
+                major_version: 158,
+                full_version: "158.0.8127.37".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(ios_fp.pointer("/webglMeta/renderer").and_then(Value::as_str), Some("Apple GPU"));
+        let ios_fonts_s = serde_json::to_string(&ios_fp["fonts"]).unwrap();
+        assert!(!ios_fonts_s.contains("Segoe UI") && !ios_fonts_s.contains("Aptos"), "iOS must not get Windows fonts: {ios_fonts_s}");
+        let ios_voices_s = serde_json::to_string(&ios_fp["speechSynthesisVoice"]).unwrap();
+        assert!(!ios_voices_s.contains("Microsoft"), "iOS must not get Microsoft speech voices: {ios_voices_s}");
+        let prof_ios = json!({
+            "id": "ios-chrome",
+            "name": "IosChrome",
+            "fingerprint": ios_fp,
+            "spoofing": {},
+            "proxy": {"scheme": "none"},
+            "browserSettings": {}
+        });
+        let (ios_opts, _, ios_args) = build_opts_and_flags_with_webrtc(
+            &prof_ios, &cfg_align, None, None, 9222, &fake_chrome_exe, &tmp, &tmp, None, false,
+        );
+        assert!(ios_opts["userAgent"]["metadata"].is_null());
+        assert!(ios_opts["userAgent"]["reduced"].as_str().unwrap().contains("CriOS/158.0.0.0"));
+        assert!(ios_opts["deviceMemory"].is_null());
+        assert_eq!(ios_opts["battery"], false);
+        assert_eq!(ios_opts["bluetooth"], false);
+        let df = ios_args.iter().find(|a| a.starts_with("--disable-features=")).cloned().unwrap_or_default();
+        assert!(df.contains("KameleoDeviceMemory") && df.contains("KameleoUserAgentClientHint") && df.contains("KameleoScreenDetails"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_round3_stopping_lock_and_deferred_url_and_password_only_auth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "km_r3_rt_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let mgr = BrowserRuntimeManager::new(cfg.clone(), store);
+
+        // 1. [R3-01] While a profile is in `stopping`, offline locks and start_profile MUST reject it,
+        //    and `is_busy` / `has_active_or_starting` MUST report true!
+        let pid = "r3-stopping-prof";
+        mgr.stopping.lock().unwrap().insert(pid.to_string());
+        assert!(mgr.is_stopping(pid));
+        assert!(mgr.is_busy(pid));
+        assert!(mgr.has_active_or_starting());
+        assert!(
+            mgr.try_lock_for_offline_op(pid).is_none(),
+            "try_lock_for_offline_op must fail while profile is stopping"
+        );
+        let start_err = mgr.start_profile(pid).await.unwrap_err().to_string();
+        assert!(
+            start_err.contains("关闭"),
+            "start_profile must fail while stopping, got: {start_err}"
+        );
+        mgr.stopping.lock().unwrap().remove(pid);
+        assert!(!mgr.is_busy(pid));
+        assert!(mgr.try_lock_for_offline_op(pid).is_some());
+
+        // 2. [R3-06] Case-insensitive deferred HTTP(S) startup URL detection (panic-free on UTF-8)
+        assert!(is_deferred_http_url("HTTPS://Example.com/login"));
+        assert!(is_deferred_http_url("Http://127.0.0.1:8080/"));
+        assert!(!is_deferred_http_url("--start-url=https://example.com"));
+        assert!(!is_deferred_http_url("about:blank"));
+        assert!(!is_deferred_http_url("中文"));
+
+        // 3. [R3-04 + R3-05] Password-only proxyAuth & belt-and-suspenders UA control-char stripping
+        let fake_chrome_exe = tmp.join("browser").join("chrome.exe");
+        fs::create_dir_all(fake_chrome_exe.parent().unwrap()).unwrap();
+        fs::write(&fake_chrome_exe, b"MZ").unwrap();
+        let prof_pw = json!({
+            "id": "r3-pw-auth",
+            "name": "PwOnly",
+            "fingerprint": {
+                "os": {"family": "windows", "platform": "Win32"},
+                "browser": {"product": "chrome", "major": 158, "version": "158.0.8127.37"},
+                "device": {"type": "desktop"},
+                "userAgent": {
+                    "full": "Mozilla/5.0\r\nEvil: 1 Chrome/158.0.8127.37",
+                    "reduced": "Mozilla/5.0\nChrome/158.0.0.0"
+                }
+            },
+            "spoofing": {},
+            "proxy": {
+                "scheme": "http",
+                "host": "proxy.example.com",
+                "port": 8080,
+                "username": "",
+                "password": "token-only-secret",
+                "useLocalTunnel": false
+            },
+            "browserSettings": {}
+        });
+        let (opts, _, _) = build_opts_and_flags_with_webrtc(
+            &prof_pw, &cfg, None, None, 9222, &fake_chrome_exe, &tmp, &tmp, None, false,
+        );
+        assert_eq!(opts["proxyAuth"]["username"], "");
+        assert_eq!(opts["proxyAuth"]["password"], "token-only-secret");
+        assert!(!opts["userAgent"]["full"].as_str().unwrap().contains('\r'));
+        assert!(!opts["userAgent"]["full"].as_str().unwrap().contains('\n'));
+        assert!(!opts["userAgent"]["reduced"].as_str().unwrap().contains('\n'));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

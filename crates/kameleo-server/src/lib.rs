@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
@@ -68,10 +69,15 @@ impl AppState {
     pub fn new(config: EngineConfig) -> anyhow::Result<Arc<Self>> {
         let store = ProfileStore::new(config.clone())?;
         let runtime = BrowserRuntimeManager::new(config.clone(), store.clone());
-        let http = reqwest::Client::builder().no_proxy().build()?;
+        kameleo_proxy::set_ssh_known_hosts_path(config.data_dir.join("ssh_known_hosts"));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .build()?;
 
         let env_token = std::env::var("KAMELEO_API_TOKEN")
             .ok()
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let non_loopback = !is_loopback_bind_host(&config.host);
@@ -104,6 +110,16 @@ impl AppState {
     }
 }
 
+fn is_loopback_hostname(hostname: &str) -> bool {
+    let h = hostname.trim().to_ascii_lowercase();
+    if h == "localhost" || h == "[::1]" || h == "::1" {
+        return true;
+    }
+    h.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 fn is_loopback_host_header(host: &str, expected_port: u16) -> bool {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() {
@@ -123,7 +139,7 @@ fn is_loopback_host_header(host: &str, expected_port: u16) -> bool {
         (h.as_str(), None)
     };
 
-    if !matches!(hostname, "127.0.0.1" | "localhost" | "[::1]") {
+    if !is_loopback_hostname(hostname) {
         return false;
     }
 
@@ -176,9 +192,48 @@ fn is_valid_non_loopback_host_header(host: &str, expected_port: u16) -> bool {
 
 fn is_allowed_same_origin(origin: &str, port: u16) -> bool {
     let o = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    o == format!("http://127.0.0.1:{port}")
-        || o == format!("http://localhost:{port}")
-        || o == format!("http://[::1]:{port}")
+    let Some(host_port) = o.strip_prefix("http://") else {
+        return false;
+    };
+    let port_suffix = format!(":{port}");
+    let host_only = if let Some(h) = host_port.strip_suffix(&port_suffix) {
+        h
+    } else if port == 80 && !host_port.contains(':') {
+        host_port
+    } else if port == 80 && host_port == "[::1]" {
+        "[::1]"
+    } else {
+        return false;
+    };
+    is_loopback_hostname(host_only)
+}
+
+fn is_allowed_referer(referer: &str, port: u16, loopback_bind: bool, validated_host: &str) -> bool {
+    let r = referer.trim();
+    if r.is_empty() || r.contains('\\') || r.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let r_low = r.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(s) = r_low.strip_prefix("http://") {
+        ("http://", s)
+    } else if let Some(s) = r_low.strip_prefix("https://") {
+        ("https://", s)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let origin = format!("{scheme}{authority}");
+    let same_loopback = is_allowed_same_origin(&origin, port);
+    if loopback_bind {
+        same_loopback
+    } else {
+        same_loopback
+            || origin == format!("http://{validated_host}")
+            || origin == format!("https://{validated_host}")
+    }
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -302,9 +357,10 @@ async fn security_guard(
         }
     };
 
-    // When bound to a non-loopback interface (e.g. 0.0.0.0), require valid token even on `/`
-    // so remote callers cannot scrape the injected `<meta name="kameleo-token">` unauthenticated.
-    if !loopback_bind && path == "/" {
+    // When strict token auth is active (`KAMELEO_API_TOKEN` explicitly set OR bound to a non-loopback
+    // interface like `0.0.0.0`), require valid token on `/` & `/index.html` as well so unauthenticated
+    // callers cannot scrape the injected `<meta name="kameleo-token">` and bypass strict token auth.
+    if st.strict_token_all && (path == "/" || path == "/index.html") {
         let provided = extract_request_token(&req);
         let valid = provided
             .as_deref()
@@ -334,26 +390,9 @@ async fn security_guard(
             }
         }
 
-        // 2b. Reject any foreign Referer header
+        // 2b. Reject any foreign Referer header (supports full 127.0.0.0/8, localhost, [::1], and LAN host when bound non-loopback)
         if let Some(referer) = req.headers().get(header::REFERER).and_then(|h| h.to_str().ok()) {
-            let r_low = referer.trim().to_ascii_lowercase();
-            let port = st.config.port;
-            let same_loopback_ref = r_low.starts_with(&format!("http://127.0.0.1:{port}/"))
-                || r_low == format!("http://127.0.0.1:{port}")
-                || r_low.starts_with(&format!("http://localhost:{port}/"))
-                || r_low == format!("http://localhost:{port}")
-                || r_low.starts_with(&format!("http://[::1]:{port}/"))
-                || r_low == format!("http://[::1]:{port}");
-            let same_ref = if loopback_bind {
-                same_loopback_ref
-            } else {
-                same_loopback_ref
-                    || r_low.starts_with(&format!("http://{validated_host}/"))
-                    || r_low == format!("http://{validated_host}")
-                    || r_low.starts_with(&format!("https://{validated_host}/"))
-                    || r_low == format!("https://{validated_host}")
-            };
-            if !same_ref {
+            if !is_allowed_referer(referer, st.config.port, loopback_bind, &validated_host) {
                 return json_err(StatusCode::FORBIDDEN, "Forbidden: cross-origin Referer blocked");
             }
         }
@@ -497,7 +536,7 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let running_count = st.runtime.list_status_map().len();
     Json(json!({
         "name": "Kameleo Local Edition (Pure Rust)",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "status": "ok",
         "host": st.config.host,
         "port": st.config.port,
@@ -621,11 +660,8 @@ async fn handle_generate_fingerprint(
             }
         },
     };
-    let req_full = b
-        .get("fullVersion")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .unwrap_or_else(|| {
+    let req_full = match b.get("fullVersion") {
+        None | Some(Value::Null) => {
             if req_major == k_major {
                 k_full
             } else if bp.eq_ignore_ascii_case("firefox") {
@@ -635,7 +671,38 @@ async fn handle_generate_fingerprint(
             } else {
                 format!("{req_major}.0.0.0")
             }
-        });
+        }
+        Some(v) => {
+            let Some(s) = v.as_str() else {
+                return json_err(StatusCode::BAD_REQUEST, "Invalid fullVersion (must be string)");
+            };
+            let t = s.trim();
+            if t.is_empty() {
+                if req_major == k_major {
+                    k_full
+                } else if bp.eq_ignore_ascii_case("firefox") {
+                    format!("{req_major}.0")
+                } else if bp.eq_ignore_ascii_case("safari") {
+                    format!("{req_major}.0.1")
+                } else {
+                    format!("{req_major}.0.0.0")
+                }
+            } else if t.len() > 32
+                || t.starts_with('.')
+                || t.ends_with('.')
+                || t.contains("..")
+                || t.split('.').count() > 4
+                || !t.bytes().all(|ch| ch.is_ascii_digit() || ch == b'.')
+            {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid fullVersion (must be dotted numeric version, e.g. 158.0.8127.37)",
+                );
+            } else {
+                t.to_string()
+            }
+        }
+    };
     let fp = generate_fingerprint(
         st.config.c_db_path.as_deref(),
         GenerateFpParams {
@@ -755,9 +822,9 @@ async fn handle_update_profile(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if st.runtime.is_busy(&id) {
-        return json_err(StatusCode::CONFLICT, "Cannot modify profile while running or starting");
-    }
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+        return json_err(StatusCode::CONFLICT, "Cannot modify profile while running, starting, or busy");
+    };
     match st.store.update_profile(&id, &body) {
         Ok(Some(updated)) => {
             let smap = st.runtime.list_status_map();
@@ -777,6 +844,9 @@ async fn handle_delete_profile(
         return json_err(StatusCode::CONFLICT, "Cannot delete profile while starting");
     }
     st.runtime.stop_profile(&id).await;
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+        return json_err(StatusCode::CONFLICT, "Cannot delete profile while running, starting, or busy");
+    };
     match st.store.delete_profile(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
@@ -818,7 +888,7 @@ async fn handle_start_profile(
         }
         Err(e) => {
             let msg = e.to_string();
-            let code = if msg.contains("正在启动中") {
+            let code = if msg.contains("正在启动中") || msg.contains("正在被修改") {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -842,9 +912,9 @@ async fn handle_duplicate_profile(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if st.runtime.is_busy(&id) {
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Stop profile before duplicating");
-    }
+    };
     let new_name = body
         .as_ref()
         .and_then(|j| j.0.get("name").and_then(Value::as_str))
@@ -867,9 +937,9 @@ async fn handle_export_zip(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if st.runtime.is_busy(&id) {
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Stop profile before exporting");
-    }
+    };
     let prof = match st.store.get_profile(&id) {
         Ok(Some(p)) => p,
         Ok(None) => return json_err(StatusCode::NOT_FOUND, "Profile not found"),
@@ -1021,6 +1091,60 @@ async fn handle_add_cookies(
             "Invalid cookie payload: expected a JSON array [...] or {\"cookies\": [...]}",
         );
     };
+    // Enforce identical strict cookie validation for BOTH online and offline imports!
+    for c in &cookies {
+        let Some(obj) = c.as_object() else {
+            return json_err(StatusCode::BAD_REQUEST, "cookie entry must be a JSON object");
+        };
+        let domain_str = obj
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(d) = domain_str {
+            if d.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+                return json_err(StatusCode::BAD_REQUEST, "cookie domain contains invalid control or whitespace characters");
+            }
+        }
+        let url_str = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_url_host = match url_str {
+            Some(u_raw) => {
+                if u_raw.chars().any(|ch| ch.is_control()) {
+                    return json_err(StatusCode::BAD_REQUEST, "cookie url contains invalid control characters");
+                }
+                match reqwest::Url::parse(u_raw) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https") => {
+                        u.host_str().map(|s| !s.is_empty()).unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            }
+            None => false,
+        };
+        if domain_str.is_none() && !has_url_host {
+            return json_err(StatusCode::BAD_REQUEST, "cookie missing valid domain or http(s) url");
+        }
+        let Some(name_str) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_err(StatusCode::BAD_REQUEST, "cookie missing name");
+        };
+        if name_str.chars().any(|ch| ch.is_control()) {
+            return json_err(StatusCode::BAD_REQUEST, "cookie name contains invalid control characters");
+        }
+        if let Some(p_str) = obj.get("path").and_then(Value::as_str) {
+            if p_str.chars().any(|ch| ch.is_control()) {
+                return json_err(StatusCode::BAD_REQUEST, "cookie path contains invalid control characters");
+            }
+        }
+    }
     if let Some(snap) = st.runtime.get_running_snapshot(&id) {
         let normalized = if snap.automation_protocol == "juggler" {
             normalize_cookies_for_juggler(&cookies)
@@ -1051,6 +1175,9 @@ async fn handle_add_cookies(
             Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
     }
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+        return json_err(StatusCode::CONFLICT, "Profile is currently busy; retry once ready");
+    };
     let Ok(pdir) = st.store.profile_dir(&id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid profile id");
     };
@@ -1095,6 +1222,9 @@ async fn handle_delete_cookies(
             Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
     }
+    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+        return json_err(StatusCode::CONFLICT, "Profile is currently busy; retry once ready");
+    };
     let Ok(pdir) = st.store.profile_dir(&id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid profile id");
     };
@@ -1317,7 +1447,15 @@ async fn handle_cdp_ws_proxy(
 }
 
 async fn proxy_cdp_ws(client_ws: WebSocket, upstream_url: String) {
-    let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(&upstream_url).await else {
+    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(64 * 1024 * 1024);
+    ws_cfg.max_frame_size = Some(64 * 1024 * 1024);
+    let Ok(Ok((upstream_ws, _))) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async_with_config(&upstream_url, Some(ws_cfg), false),
+    )
+    .await
+    else {
         return;
     };
     let (mut c_sink, mut c_stream) = client_ws.split();
@@ -1592,6 +1730,127 @@ mod tests {
         )
         .await;
         assert!(r_bad_maj.starts_with("HTTP/1.1 400"), "expected 400 on majorVersion=0: {r_bad_maj}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_v211_strict_token_loopback_blocks_root_127_0_0_2_and_crlf_fullver_400() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        // 1. 127.0.0.2 (non-127.0.0.1 IPv4 loopback) accepted by Host and Origin checks
+        assert!(is_loopback_host_header("127.0.0.2:5055", 5055));
+        assert!(is_loopback_host_header("127.1.2.3:5055", 5055));
+        assert!(is_allowed_same_origin("http://127.0.0.2:5055", 5055));
+        assert!(!is_loopback_host_header("127.0.0.2.evil.com:5055", 5055));
+        assert!(!is_allowed_same_origin("http://127.0.0.2.evil.com:5055", 5055));
+
+        // 2. Loopback bind with strict_token_all=true MUST block unauthenticated GET / (SEC-01)
+        let tmp = std::env::temp_dir().join(format!("km_srv_v211_{}", Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), Some("127.0.0.1".into()), Some(port));
+        let mut st_inner = (*AppState::new(cfg).unwrap()).clone();
+        st_inner.strict_token_all = true;
+        st_inner.api_token = "loopback-strict-secret-999".into();
+        let token = st_inner.api_token.clone();
+        let app = build_router(Arc::new(st_inner));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn raw_req(port: u16, req_str: &str) -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req_str.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        let r_root_unauth = raw_req(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_root_unauth.starts_with("HTTP/1.1 401"), "strict loopback GET / without token must return 401: {r_root_unauth}");
+        assert!(!r_root_unauth.contains(&token), "secret token must NEVER leak on 401");
+
+        let r_root_auth = raw_req(port, &format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_root_auth.starts_with("HTTP/1.1 200"), "strict loopback GET /?token=... must succeed: {r_root_auth}");
+
+        // 3. CRLF in fullVersion on POST /api/fingerprints/generate MUST return 400
+        let body = r#"{"browserProduct":"chrome","majorVersion":158,"fullVersion":"158.0.0.0\r\nX-Injected: 1"}"#;
+        let r_crlf = raw_req(
+            port,
+            &format!(
+                "POST /api/fingerprints/generate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_crlf.starts_with("HTTP/1.1 400"), "CRLF fullVersion must return 400: {r_crlf}");
+
+        // 4. Invalid cookie entry on POST /api/profiles/{id}/cookies returns 400 consistently
+        let p_body = r#"{"name":"CkVal"}"#;
+        let r_create = raw_req(
+            port,
+            &format!(
+                "POST /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p_body}",
+                p_body.len()
+            ),
+        )
+        .await;
+        let created_json: Value = serde_json::from_str(r_create.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let pid = created_json["id"].as_str().unwrap();
+        let bad_ck = r#"[{"domain":"","name":"","value":"bad"}]"#;
+        let r_bad_ck = raw_req(
+            port,
+            &format!(
+                "POST /api/profiles/{pid}/cookies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_ck}",
+                bad_ck.len()
+            ),
+        )
+        .await;
+        assert!(r_bad_ck.starts_with("HTTP/1.1 400"), "invalid cookie must return 400: {r_bad_ck}");
+
+        // 5. Round 2: Referer on 127.0.0.2 works while spoofed/backslash Referer is 403, and ftp:// or CRLF cookies return 400
+        assert!(is_allowed_referer("http://127.0.0.2:5055/", 5055, true, "127.0.0.2:5055"));
+        assert!(is_allowed_referer("http://127.0.0.2:5055?x=1", 5055, true, "127.0.0.2:5055"));
+        assert!(is_allowed_same_origin("http://127.0.0.2", 80));
+        assert!(!is_allowed_referer("http://127.0.0.2.evil.com:5055/", 5055, true, "127.0.0.2:5055"));
+        assert!(!is_allowed_referer("http://127.0.0.1:5055@evil.com/", 5055, true, "127.0.0.1:5055"));
+        assert!(!is_allowed_referer("http://127.0.0.1:5055\\evil.com", 5055, true, "127.0.0.1:5055"));
+
+        let p2_body = r#"{"name":"Ref127002"}"#;
+        let r_ref_ok = raw_req(
+            port,
+            &format!(
+                "POST /api/profiles HTTP/1.1\r\nHost: 127.0.0.2:{port}\r\nOrigin: http://127.0.0.2:{port}\r\nReferer: http://127.0.0.2:{port}/\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p2_body}",
+                p2_body.len()
+            ),
+        )
+        .await;
+        assert!(r_ref_ok.starts_with("HTTP/1.1 201"), "127.0.0.2 Referer must succeed: {r_ref_ok}");
+
+        let ftp_ck = r#"[{"url":"ftp://example.com/a","name":"ftp1","value":"v"}]"#;
+        let r_ftp_ck = raw_req(
+            port,
+            &format!(
+                "POST /api/profiles/{pid}/cookies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ftp_ck}",
+                ftp_ck.len()
+            ),
+        )
+        .await;
+        assert!(r_ftp_ck.starts_with("HTTP/1.1 400"), "ftp:// cookie url must return 400: {r_ftp_ck}");
+
+        let crlf_ck = r#"[{"domain":"example.com","name":"bad\r\nname","value":"v"}]"#;
+        let r_crlf_ck = raw_req(
+            port,
+            &format!(
+                "POST /api/profiles/{pid}/cookies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{crlf_ck}",
+                crlf_ck.len()
+            ),
+        )
+        .await;
+        assert!(r_crlf_ck.starts_with("HTTP/1.1 400"), "control char in cookie name must return 400: {r_crlf_ck}");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

@@ -569,6 +569,8 @@ def run_round2():
             pg.wait_for_selector("#modal-health.open")
             pg.click('#modal-health .close-drawer')
             pg.click("#btn-theme-toggle")
+            theme_mid = pg.evaluate("() => document.documentElement.getAttribute('data-theme')")
+            pg.click("#btn-theme-toggle")
             theme_val = pg.evaluate("() => document.documentElement.getAttribute('data-theme')")
             # 5. Back to windows -> click Edit button via delegated data-act
             pg.click('.nav-item[data-nav="windows"]')
@@ -577,9 +579,9 @@ def run_round2():
             pg.wait_for_selector("#drawer-editor.open")
             b_ui.close()
 
-        check("UI-E2E", "Full Roxy 01 UI flow (create/quick/reroll/fp-lib/kernels/health/dark/edit) -> 0 errors",
-              not console_errs and not page_errs and not http_errs and theme_val == "dark",
-              f"theme={theme_val!r}, console_errs={console_errs}, page_errs={page_errs}, http_errs={http_errs}")
+        check("UI-E2E", "Full Roxy 01 UI flow (create/quick/reroll/fp-lib/kernels/health/dim/dark/edit) -> 0 errors",
+              not console_errs and not page_errs and not http_errs and theme_mid == "dim" and theme_val == "dark",
+              f"theme_mid={theme_mid!r}, theme={theme_val!r}, console_errs={console_errs}, page_errs={page_errs}, http_errs={http_errs}")
 
         passed = sum(1 for t, *_ in results if t == "PASS")
         failed = sum(1 for t, *_ in results if t != "PASS")

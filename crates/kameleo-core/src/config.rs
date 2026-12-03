@@ -253,6 +253,7 @@ impl EngineConfig {
             kernel_candidates.push(ed.join("kernels"));
         }
         kernel_candidates.push(root.join("kernels"));
+        kernel_candidates.push(d_dir.join("kernels"));
         if let Some(ref b) = embedded {
             if let Some(ref kd) = b.kernels_dir {
                 kernel_candidates.push(kd.clone());
@@ -335,11 +336,54 @@ impl EngineConfig {
         }
     }
 
-    pub fn kernel_search_roots(&self) -> Vec<&Path> {
-        let mut roots: Vec<&Path> = vec![self.kernels_dir.as_path()];
+    /// Return the isolated writable directory for installing new `.7z` kernels.
+    /// NEVER returns official Kameleo's `%APPDATA%\Kameleo\Kernels` directory so kernel installs
+    /// never mutate or corrupt a third-party/official Kameleo installation!
+    pub fn install_kernels_dir(&self) -> PathBuf {
+        let legacy_k_dir = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .map(|a| a.join("Kameleo").join("Kernels"));
+        let is_legacy = legacy_k_dir
+            .as_ref()
+            .map(|lk| {
+                let a = to_clean_absolute_path(self.kernels_dir.clone())
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                let b = to_clean_absolute_path(lk.clone())
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                a == b
+            })
+            .unwrap_or(false);
+        if is_legacy {
+            self.data_dir.join("kernels")
+        } else {
+            self.kernels_dir.clone()
+        }
+    }
+
+    pub fn kernel_search_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            let norm = p.to_string_lossy().to_ascii_lowercase();
+            if !roots
+                .iter()
+                .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == norm)
+            {
+                roots.push(p);
+            }
+        };
+        let local_install = self.data_dir.join("kernels");
+        if local_install.exists() {
+            push_unique(local_install);
+        }
+        push_unique(self.kernels_dir.clone());
         if let Some(ref fb) = self.fallback_kernels_dir {
-            if fb.exists() && fb != &self.kernels_dir {
-                roots.push(fb.as_path());
+            if fb.exists() {
+                push_unique(fb.clone());
             }
         }
         roots
@@ -474,6 +518,20 @@ mod tests {
         assert_eq!(listed[3].id, "junglefox-158-win-x64");
         assert_eq!(listed[3].engine, "junglefox");
         assert_eq!(listed[3].major_version, 158);
+
+        // Round 2: install_kernels_dir NEVER returns official %APPDATA%\Kameleo\Kernels
+        if let Some(appdata) = env::var_os("APPDATA") {
+            let legacy = PathBuf::from(appdata).join("Kameleo").join("Kernels");
+            let mut cfg_leg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+            cfg_leg.kernels_dir = legacy.clone();
+            let inst_dir = cfg_leg.install_kernels_dir();
+            assert_ne!(
+                inst_dir.to_string_lossy().to_ascii_lowercase(),
+                legacy.to_string_lossy().to_ascii_lowercase(),
+                "install_kernels_dir must never write into official %APPDATA%\\Kameleo\\Kernels"
+            );
+            assert!(inst_dir.starts_with(&cfg_leg.data_dir));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -339,6 +339,7 @@
   const OS_SVG = Object.assign(Object.create(null), {
     windows: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#11a3fd"><path d="M2 3.8l8.8-1.2v8.6H2V3.8zm9.8-1.3L22 1v10.2h-10.2V2.5zM2 12.2h8.8v8.6L2 19.6v-7.4zm9.8 0H22V23l-10.2-1.5v-9.3z"/></svg>`,
     macos: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
+    ios: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
     android: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#1dc94d"><path d="M6 18c0 .55.45 1 1 1h1v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h2v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h1c.55 0 1-.45 1-1V8H6v10zM16.6 5.1l1.3-2.2c.1-.2 0-.5-.2-.6-.2-.1-.5 0-.6.2l-1.4 2.3C14.6 4.3 13.3 4 12 4s-2.6.3-3.7.8L6.9 2.5c-.1-.2-.4-.3-.6-.2-.2.1-.3.4-.2.6l1.3 2.2C5.9 6 5 7.4 5 9h14c0-1.6-.9-3-2.4-3.9z"/></svg>`,
     linux: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#64748b"><circle cx="12" cy="12" r="9"/><circle cx="9.5" cy="10" r="1.4" fill="#fff"/><circle cx="14.5" cy="10" r="1.4" fill="#fff"/><path d="M9 14.5c1 .9 5 .9 6 0" stroke="#fff" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>`,
   });
@@ -672,7 +673,7 @@
       const running = p.status?.state === "Running";
       const osFam = asLow(p.fingerprint?.os?.family, "windows") || "windows";
       const bp = asLow(p.fingerprint?.browser?.product, "chrome") || "chrome";
-      const isMob = asLow(p.fingerprint?.device?.type) === "mobile" || osFam === "android";
+      const isMob = asLow(p.fingerprint?.device?.type) === "mobile" || osFam === "android" || osFam === "ios";
       const pxS = asLow(p.proxy?.scheme, "none");
       const hasPx = hasValidProxy(p);
       const folderStr = asStr(p.folder, "Default") || "Default";
@@ -687,12 +688,15 @@
       if (f.proxy === "none" && hasPx) return false;
       if (f.proxy === "socks5" && (!hasPx || pxS !== "socks5")) return false;
       if (f.proxy === "http" && (!hasPx || (pxS !== "http" && pxS !== "https"))) return false;
+      if (f.proxy === "ssh" && (!hasPx || pxS !== "ssh")) return false;
       if (f.tag && !safeTagsList(p).includes(f.tag)) return false;
       return true;
     });
 
+    const codeRank = buildStableProfileCodeMap(src);
     const dir = state.sortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
+      if (state.sortKey === "code") return dir * ((codeRank.get(a.id) || 0) - (codeRank.get(b.id) || 0));
       if (state.sortKey === "name") return dir * asStr(a.name).localeCompare(asStr(b.name), "zh-CN");
       if (state.sortKey === "folder") return dir * asStr(a.folder, "Default").localeCompare(asStr(b.folder, "Default"), "zh-CN");
       if (state.sortKey === "updated") return dir * (new Date(a.updatedAt || a.createdAt || 0).getTime() - new Date(b.updatedAt || b.createdAt || 0).getTime());
@@ -700,6 +704,40 @@
       return dir * (new Date(a.createdAt || a.updatedAt || 0).getTime() - new Date(b.createdAt || b.updatedAt || 0).getTime());
     });
     return list;
+  }
+
+  function buildStableProfileCodeMap(list) {
+    const ordered = [...(list || [])].sort((a, b) => {
+      const ta = new Date(a.createdAt || a.updatedAt || 0).getTime();
+      const tb = new Date(b.createdAt || b.updatedAt || 0).getTime();
+      if (ta !== tb) return ta - tb;
+      return asStr(a.id).localeCompare(asStr(b.id));
+    });
+    const map = new Map();
+    ordered.forEach((p, i) => map.set(p.id, i + 1));
+    return map;
+  }
+
+  function isSafeHttpUrl(raw) {
+    const s = asStr(raw).trim();
+    if (!s || /[\x00-\x1f\s]/.test(s)) return false;
+    try {
+      const u = new URL(s);
+      return u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+
+  function getEnabledGlobalBrowserExtras() {
+    const ex = A.getExtras();
+    const bookmarks = (ex.bookmarks || [])
+      .filter((b) => isSafeHttpUrl(b.url))
+      .map((b) => ({ name: asStr(b.title).trim() || asStr(b.url).trim(), url: asStr(b.url).trim() }));
+    const extensions = (ex.extensions || [])
+      .filter((e) => e.enabled && asStr(e.desc).trim())
+      .map((e) => asStr(e.desc).trim());
+    return { bookmarks, extensions };
   }
 
   function getVisibleColumns() {
@@ -816,7 +854,10 @@
     const searched = state.profiles.filter(matchesBaseSearch);
     const favCnt = searched.filter((p) => favSet.has(p.id)).length;
     const openCnt = searched.filter((p) => p.status?.state === "Running").length;
-    const mobCnt = searched.filter((p) => asLow(p.fingerprint?.device?.type) === "mobile" || asLow(p.fingerprint?.os?.family) === "android").length;
+    const mobCnt = searched.filter((p) => {
+      const osFam = asLow(p.fingerprint?.os?.family);
+      return asLow(p.fingerprint?.device?.type) === "mobile" || osFam === "android" || osFam === "ios";
+    }).length;
     $("#t-all").textContent = searched.length ? String(searched.length) : "";
     $("#t-fav").textContent = favCnt ? String(favCnt) : "";
     $("#t-open").textContent = openCnt ? String(openCnt) : "";
@@ -868,6 +909,7 @@
     }
     empty.classList.add("hidden");
 
+    const stableCodeMap = buildStableProfileCodeMap(isRecycle ? state.recycleBin : state.profiles);
     const nextTbodyHtml = pageItems.map((p, idx) => {
       const running = p.status?.state === "Running";
       const busy = state.busyIds.has(p.id);
@@ -887,7 +929,7 @@
       const colorMark = safeCssColor(safeGet(winColors, p.id, ""), "");
       const acct = accts.find((a) => a.profileId === p.id);
       const pid = esc(asStr(p.id));
-      const codeTxt = `KM-${list.length - (startIdx + idx)}`;
+      const codeTxt = `KM-${stableCodeMap.get(p.id) || (list.length - (startIdx + idx))}`;
       const nameStr = asStr(p.name, "Profile");
       const notesStr = asStr(p.notes);
       const folderStr = asStr(p.folder, "Default") || "Default";
@@ -1121,10 +1163,10 @@
   // --------------------------------------------------------------------------
   // Dedicated "为[KM-x]编辑代理 IP" Slide-Over Drawer
   // --------------------------------------------------------------------------
-  function calcFirefoxProxyRoutesLocalSocks(bp, scheme, useTunnel, userVal) {
+  function calcFirefoxProxyRoutesLocalSocks(bp, scheme, useTunnel, userVal, passVal = "") {
     if (asLow(bp) !== "firefox") return false;
     const sc = asLow(scheme, "none");
-    const hasAuth = Boolean(asStr(userVal).length > 0);
+    const hasAuth = Boolean(asStr(userVal).length > 0 || asStr(passVal).length > 0);
     return (
       sc === "socks5" ||
       sc === "ssh" ||
@@ -1163,7 +1205,7 @@
     $("#ep-port").value = Number.isFinite(Number(px.port)) && Number(px.port) > 0 ? Number(px.port) : "";
     $("#ep-user").value = asStr(px.username);
     $("#ep-pass").value = asStr(px.password);
-    $("#ep-pass").type = "text";
+    $("#ep-pass").type = "password";
     $("#ep-refresh-url").value = asStr(meta.refreshUrl);
     $("#ep-tunnel").checked = px.useLocalTunnel !== false;
     $("#ep-udp").checked = px.webrtcSocks5Udp !== false;
@@ -1182,7 +1224,13 @@
   function syncEditProxyUi(p) {
     $$("#ep-ipver-group .radio-card").forEach((b) => b.classList.toggle("active", b.dataset.ipver === state.epIpVer));
     const bp = asLow(p?.fingerprint?.browser?.product, "chrome");
-    const warn = calcFirefoxProxyRoutesLocalSocks(bp, $("#ep-scheme").value, $("#ep-tunnel").checked, $("#ep-user").value);
+    const warn = calcFirefoxProxyRoutesLocalSocks(
+      bp,
+      $("#ep-scheme").value,
+      $("#ep-tunnel").checked,
+      $("#ep-user").value,
+      $("#ep-pass").value
+    );
     $("#ep-ff-warn").classList.toggle("hidden", !warn);
   }
 
@@ -1390,9 +1438,9 @@
     return ok;
   }
 
-  async function testOneProxy(id) {
+  async function testOneProxy(id, silent = false) {
     const p = state.profiles.find((x) => x.id === id);
-    if (!p) return;
+    if (!p) return { ok: false, skipped: true };
     const px = (p.proxy && typeof p.proxy === "object") ? p.proxy : {};
     const pxScheme = asLow(px.scheme, "none") || "none";
     const pxHost = asStr(px.host).trim();
@@ -1400,13 +1448,15 @@
     if (pxScheme === "none") {
       safeSet(state.proxyLatency, id, { ok: true, label: "直连" });
       renderWindowsTable();
-      return toast(`${safeName}: Direct 直连模式`);
+      if (!silent) toast(`${safeName}: Direct 直连模式`);
+      return { ok: true, direct: true };
     }
     const v = validateProxyFields(pxScheme, pxHost, px.port);
     if (!v.ok) {
       safeSet(state.proxyLatency, id, { ok: false, label: "配置错误" });
       renderWindowsTable();
-      return toast(`✕ ${safeName}: ${v.error}`, "err");
+      if (!silent) toast(`✕ ${safeName}: ${v.error}`, "err");
+      return { ok: false };
     }
     const testedSig = proxySig({
       scheme: v.scheme, host: v.host, port: v.port,
@@ -1421,28 +1471,45 @@
         username: asStr(px.username), password: asStr(px.password), checkGeoip: true,
       });
       const cur = state.profiles.find((x) => x.id === id);
-      if (!cur || proxySig(cur.proxy) !== testedSig) return;
+      if (!cur || proxySig(cur.proxy) !== testedSig) return { ok: false, stale: true };
       const ms = res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0));
       safeSet(state.proxyLatency, id, { ok: Boolean(res.ok), label: res.ok ? `${ms}ms` : "失败" });
       if (res.ok && res.geo) A.cacheProxyGeo(id, res.geo);
       const last = (res.steps || []).slice(-1)[0];
-      toast(
-        res.ok
-          ? (res.geo ? `✓ ${safeName}: ${res.geo.countryCode || ""}/${res.geo.city || ""} (${res.geo.ip || ""}) · ${ms}ms` : `✓ ${safeName}: ${last ? last.detail : ms + "ms"}`)
-          : `✕ ${safeName}: ${last ? last.detail : "代理连接失败"}`,
-        res.ok ? "ok" : "err"
-      );
+      if (!silent) {
+        toast(
+          res.ok
+            ? (res.geo ? `✓ ${safeName}: ${res.geo.countryCode || ""}/${res.geo.city || ""} (${res.geo.ip || ""}) · ${ms}ms` : `✓ ${safeName}: ${last ? last.detail : ms + "ms"}`)
+            : `✕ ${safeName}: ${last ? last.detail : "代理连接失败"}`,
+          res.ok ? "ok" : "err"
+        );
+      }
+      return { ok: Boolean(res.ok) };
     } catch (e) {
       const cur = state.profiles.find((x) => x.id === id);
       if (cur && proxySig(cur.proxy) === testedSig) {
         safeSet(state.proxyLatency, id, { ok: false, label: "异常" });
       }
-      toast("测速失败: " + e.message, "err");
+      if (!silent) toast("测速失败: " + e.message, "err");
+      return { ok: false };
     } finally {
       state.testingProxyIds.delete(id);
       renderWindowsTable();
       renderSecondaryDynamic();
     }
+  }
+
+  async function runBoundedPool(items, limit, worker) {
+    let idx = 0;
+    const results = new Array(items.length);
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (idx < items.length) {
+        const cur = idx++;
+        results[cur] = await worker(items[cur], cur);
+      }
+    });
+    await Promise.all(workers);
+    return results;
   }
 
   async function refreshDynamicProxyForProfile(id) {
@@ -1455,9 +1522,20 @@
 
   async function testAllProxies() {
     if (!state.profiles.length) return toast("当前暂无窗口", "warn");
-    toast(`正在并发检测 ${state.profiles.length} 个窗口的代理节点...`);
-    await Promise.all(state.profiles.map((p) => testOneProxy(p.id)));
-    toast("全部代理节点检测完成");
+    if (state.testingAllProxies) return toast("批量代理检测正在进行中...", "warn");
+    state.testingAllProxies = true;
+    try {
+      toast(`正在并发检测 ${state.profiles.length} 个窗口的代理节点...`);
+      const results = await runBoundedPool(state.profiles, 4, (p) => testOneProxy(p.id, true));
+      const okCnt = results.filter((r) => r?.ok).length;
+      const failCnt = results.filter((r) => r && !r.ok && !r.skipped).length;
+      toast(
+        failCnt ? `代理检测完成：成功 ${okCnt} 个，失败 ${failCnt} 个` : `全部 ${okCnt} 个窗口代理检测通过`,
+        failCnt ? "warn" : "ok"
+      );
+    } finally {
+      state.testingAllProxies = false;
+    }
   }
 
   async function quickCreateWindow() {
@@ -1480,10 +1558,16 @@
     }
     state.quickCreating = true;
     try {
+      const globalBs = getEnabledGlobalBrowserExtras();
       const payload = {
         name: `${qp.prefix || "Quick"}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
         folder, osFamily: os, browserProduct: bp,
       };
+      if (globalBs.bookmarks.length || globalBs.extensions.length) {
+        payload.browserSettings = {};
+        if (globalBs.bookmarks.length) payload.browserSettings.bookmarks = globalBs.bookmarks;
+        if (globalBs.extensions.length) payload.browserSettings.extensions = globalBs.extensions;
+      }
       if (parsedPx) {
         payload.proxy = {
           scheme: parsedPx.scheme, host: parsedPx.host, port: parsedPx.port,
@@ -1661,7 +1745,8 @@
       $("#f-browser-product")?.value,
       $("#f-px-scheme")?.value,
       $("#f-px-tunnel")?.checked !== false,
-      $("#f-px-user")?.value
+      $("#f-px-user")?.value,
+      $("#f-px-pass")?.value
     );
     warn.classList.toggle("hidden", !show);
   }
@@ -1731,7 +1816,7 @@
 
     const box = $("#fp-consistency-box");
     const warns = [];
-    if (bp === "firefox" && calcFirefoxProxyRoutesLocalSocks(bp, sc, $("#f-px-tunnel").checked, $("#f-px-user").value)) {
+    if (bp === "firefox" && calcFirefoxProxyRoutesLocalSocks(bp, sc, $("#f-px-tunnel").checked, $("#f-px-user").value, $("#f-px-pass").value)) {
       warns.push("Junglefox 中继代理下已自动阻断 WebRTC 防漏");
     }
     if ($("#f-webgl").value === "noise") warns.push("WebGL 噪声模式部分检测站可能提示加噪");
@@ -1747,7 +1832,7 @@
   async function regenerateEditingFp(silent = false, opts = {}) {
     const osFamily = $("#f-os").value || "windows";
     const browserProduct = $("#f-browser-product").value || "chrome";
-    const deviceType = osFamily === "android" ? "mobile" : "desktop";
+    const deviceType = (osFamily === "android" || osFamily === "ios") ? "mobile" : "desktop";
     const openSeq = state.editorOpenSeq;
     const seq = ++state.fpReqSeq;
     const reqKey = `${osFamily.toLowerCase()}|${browserProduct.toLowerCase()}`;
@@ -1822,7 +1907,7 @@
         if (initBp === "safari" && initOs !== "macos") initOs = "macos";
         if (initBp === "firefox" && initOs === "android") initBp = "chrome";
         generatedFp = presetFp || await A.generateFingerprint({
-          deviceType: initOs === "android" ? "mobile" : "desktop",
+          deviceType: (initOs === "android" || initOs === "ios") ? "mobile" : "desktop",
           osFamily: initOs,
           browserProduct: initBp,
         });
@@ -1895,6 +1980,7 @@
         $("#f-px-scheme").value = "none";
         $("#f-px-host").value = ""; $("#f-px-port").value = "0";
         $("#f-px-user").value = ""; $("#f-px-pass").value = "";
+        $("#f-px-pass").type = "password";
         $("#f-px-refresh-url").value = "";
         $("#f-px-tunnel").checked = true; $("#f-px-udp").checked = true; $("#f-px-quic-udp").checked = true;
         $("#f-start-page").value = "about:blank";
@@ -1965,6 +2051,7 @@
         $("#f-px-port").value = Number.isFinite(Number(px.port)) ? Number(px.port) : 0;
         $("#f-px-user").value = asStr(px.username);
         $("#f-px-pass").value = asStr(px.password);
+        $("#f-px-pass").type = "password";
         $("#f-px-refresh-url").value = asStr(safeGet(ex.proxyMeta, id, {})?.refreshUrl);
         $("#f-px-tunnel").checked = px.useLocalTunnel !== false;
         $("#f-px-udp").checked = px.webrtcSocks5Udp !== false;
@@ -2116,7 +2203,8 @@
     const langVal = langMode === "automatic" ? "automatic" : ($("#f-language").value.trim() || "en-US");
     const langsVal = $("#f-languages").value.trim();
 
-    // Preserve bookmarks, preferences, extensions, startupUrls, additionalOptions on edit
+    // Preserve bookmarks, preferences, extensions, startupUrls, additionalOptions on edit;
+    // on create (`!id`), inherit enabled global presets from the Extensions & Bookmarks library!
     const prevBs = prevProf?.browserSettings || {};
     const browserSettings = {
       kernelId: $("#f-kernel").value,
@@ -2125,6 +2213,11 @@
       headless: $("#f-headless").checked,
       arguments: $("#f-args").value.split("\n").map((s) => s.trim()).filter(Boolean),
     };
+    if (!id) {
+      const globalBs = getEnabledGlobalBrowserExtras();
+      if (globalBs.bookmarks.length) browserSettings.bookmarks = globalBs.bookmarks;
+      if (globalBs.extensions.length) browserSettings.extensions = globalBs.extensions;
+    }
     if (prevBs.bookmarks !== undefined) browserSettings.bookmarks = prevBs.bookmarks;
     if (prevBs.preferences !== undefined) browserSettings.preferences = prevBs.preferences;
     if (prevBs.extensions !== undefined) browserSettings.extensions = prevBs.extensions;
@@ -2691,7 +2784,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#set-show-notes").checked = Boolean(ex.showNotes);
     const h = state.health || {};
     const rows = [
-      ["引擎名称", `${h.name || "Kameleo Rust"} v${h.version || "2.1.0"}`, true],
+      ["引擎名称", `${h.name || "Kameleo Rust"} v${h.version || "2.1.1"}`, true],
       ["本地服务监听", `${h.host || "127.0.0.1"}:${h.port || 5055}`, true],
       ["本地 API 防护", "零 CORS + Origin/Host 严格校验 + 256-bit 会话 Token", true],
       ["SQLite 持久化", h.sqliteWal ? "WAL 高并发模式 (内联静态)" : "标准模式", true],
@@ -2847,7 +2940,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     });
 
     $("#btn-theme-toggle").onclick = () => {
-      const seq = ["light", "dark", "dim"];
+      const seq = ["light", "dim", "dark"];
       const next = seq[(seq.indexOf(document.documentElement.getAttribute("data-theme") || "light") + 1) % seq.length];
       applyTheme(next);
       toast(`已切换主题：${next === "light" ? "冰川浅色" : next === "dim" ? "护眼柔暗" : "深邃极夜"}`);
@@ -3114,7 +3207,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
           showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${flagSvg(region, 16)} ${loc}</span><span class="rx-tt-time">${esc(rel)}</span></div><div class="rx-tt-sub">${ipTxt}</div>`);
         }
       } else if (kind === "os") {
-        showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(asStr(p.fingerprint?.os?.family, "windows"))} · ${esc(asStr(p.fingerprint?.browser?.product, "chrome"))} ${esc(asStr(p.fingerprint?.browser?.major))}</span></div><div class="rx-tt-sub">${esc(asStr(p.fingerprint?.screen?.width, "-"))}×${esc(asStr(p.fingerprint?.screen?.height, "-"))} · ${esc(asStr(p.fingerprint?.webglMeta?.renderer).slice(0, 36))}</div>`);
+        const effScr = p.spoofing?.screen?.mode === "manual" ? p.spoofing.screen : p.fingerprint?.screen;
+        const effRenderer = (p.spoofing?.webglMeta?.mode === "manual" && p.spoofing?.webglMeta?.renderer)
+          ? p.spoofing.webglMeta.renderer
+          : p.fingerprint?.webglMeta?.renderer;
+        showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(asStr(p.fingerprint?.os?.family, "windows"))} · ${esc(asStr(p.fingerprint?.browser?.product, "chrome"))} ${esc(asStr(p.fingerprint?.browser?.major))}</span></div><div class="rx-tt-sub">${esc(asStr(effScr?.width, "-"))}×${esc(asStr(effScr?.height, "-"))} · ${esc(asStr(effRenderer).slice(0, 36))}</div>`);
       } else if (kind === "acct") {
         const ac = (A.getExtras().accounts || []).find((a) => a.profileId === id);
         if (!ac) showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">未绑定平台账号</span></div><div class="rx-tt-sub">点击快速绑定账号或管理 Cookie</div>`);
@@ -3874,23 +3971,36 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       toast(badCnt ? `已导入 ${parsed.length} 条代理，忽略 ${badCnt} 条无效行（${firstErr}）` : `已导入 ${parsed.length} 条代理`, badCnt ? "warn" : "ok");
     });
     $("#btn-px-retest-all").onclick = async () => {
-      for (const px of A.getExtras().proxyPool) {
-        const t0 = performance.now();
-        try {
-          const res = await A.testProxy({ ...px, checkGeoip: true });
-          px.checked = true;
-          px.ok = Boolean(res.ok);
-          px.latency = res.ok ? (res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0))) : 0;
-          if (res.ok && res.geo) { px.region = `${res.geo.countryCode}/${res.geo.city}`; px.ip = res.geo.ip; }
-        } catch {
-          px.checked = true;
-          px.ok = false;
-          px.latency = 0;
+      if (state.retestingProxyPool) return toast("代理池正在批量检测中...", "warn");
+      const pool = A.getExtras().proxyPool || [];
+      state.retestingProxyPool = true;
+      const btn = $("#btn-px-retest-all");
+      if (btn) btn.disabled = true;
+      try {
+        if (pool.length) {
+          toast(`正在并发检测代理池中的 ${pool.length} 条代理...`);
+          await runBoundedPool(pool, 4, async (px) => {
+            const t0 = performance.now();
+            try {
+              const res = await A.testProxy({ ...px, checkGeoip: true });
+              px.checked = true;
+              px.ok = Boolean(res.ok);
+              px.latency = res.ok ? (res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0))) : 0;
+              if (res.ok && res.geo) { px.region = `${res.geo.countryCode}/${res.geo.city}`; px.ip = res.geo.ip; }
+            } catch {
+              px.checked = true;
+              px.ok = false;
+              px.latency = 0;
+            }
+          });
+          A.saveExtras();
         }
+        await testAllProxies();
+        renderProxiesView();
+      } finally {
+        state.retestingProxyPool = false;
+        if (btn) btn.disabled = false;
       }
-      A.saveExtras();
-      await testAllProxies();
-      renderProxiesView();
     };
     $("#proxies-tbody").addEventListener("click", async (e) => {
       const ex = A.getExtras();
@@ -3956,10 +4066,54 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
     $("#btn-bm-add").onclick = () => {
       const title = $("#bm-add-title").value.trim(), url = $("#bm-add-url").value.trim();
-      if (!title || !url) return;
+      if (!title || !url) return toast("请填写书签标题与地址", "warn");
+      if (!isSafeHttpUrl(url)) return toast("书签地址仅支持 http:// 或 https:// 协议", "err");
       A.getExtras().bookmarks.unshift({ id: "bm-" + Math.random().toString(36).slice(2, 7), title, url });
       A.saveExtras(); $("#bm-add-title").value = ""; $("#bm-add-url").value = ""; renderExtensionsView();
+      toast("已添加到书签库（新建窗口将自动携带，可点右上角同步已有窗口）");
     };
+    const btnSyncExt = $("#btn-ext-sync-profiles");
+    if (btnSyncExt) {
+      btnSyncExt.onclick = async () => {
+        const stopped = state.profiles.filter((p) => p.status?.state !== "Running");
+        if (!stopped.length) return toast("当前没有可同步的已停止窗口", "warn");
+        const { bookmarks, extensions } = getEnabledGlobalBrowserExtras();
+        if (!bookmarks.length && !extensions.length) {
+          if (!confirm(`书签与已启用扩展均为空，确认清空 ${stopped.length} 个已停止窗口的书签和扩展配置？`)) {
+            return;
+          }
+        }
+        btnSyncExt.disabled = true;
+        let ok = 0, fail = 0;
+        try {
+          for (const p of stopped) {
+            try {
+              const curBs = (p.browserSettings && typeof p.browserSettings === "object") ? { ...p.browserSettings } : {};
+              curBs.bookmarks = bookmarks;
+              curBs.extensions = extensions;
+              await A.patchProfileQuick(p.id, { browserSettings: curBs });
+              ok++;
+            } catch {
+              fail++;
+            }
+          }
+          toast(
+            fail ? `已同步 ${ok} 个窗口，失败 ${fail} 个（运行中窗口已跳过）` : `已将 ${bookmarks.length} 条书签与 ${extensions.length} 个扩展预设同步到 ${ok} 个已停止窗口`,
+            fail ? "warn" : "ok"
+          );
+          await refreshAll(true);
+        } finally {
+          btnSyncExt.disabled = false;
+        }
+      };
+    }
+    const btnFPxToggle = $("#btn-f-px-toggle-pass");
+    if (btnFPxToggle) {
+      btnFPxToggle.onclick = () => {
+        const inp = $("#f-px-pass");
+        if (inp) inp.type = inp.type === "password" ? "text" : "password";
+      };
+    }
     $("#bm-file-input").onchange = async (e) => {
       const f = e.target.files[0]; if (!f) return;
       const items = A.parseBookmarksHtml(await f.text());
@@ -3968,10 +4122,24 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#bm-tree").addEventListener("click", (e) => { const d = e.target.closest("[data-del-bm]"); if (d) { A.getExtras().bookmarks = A.getExtras().bookmarks.filter((x) => x.id !== d.dataset.delBm); A.saveExtras(); renderExtensionsView(); } });
     $("#ext-list").addEventListener("change", (e) => { const c = e.target.closest("[data-toggle-ext]"); if (c) { const it = A.getExtras().extensions.find((x) => x.id === c.dataset.toggleExt); if (it) { it.enabled = c.checked; A.saveExtras(); } } });
     $("#ext-list").addEventListener("click", (e) => { const d = e.target.closest("[data-del-ext]"); if (d) { A.getExtras().extensions = A.getExtras().extensions.filter((x) => x.id !== d.dataset.delExt); A.saveExtras(); renderExtensionsView(); } });
-    $("#btn-ext-add").onclick = () => openActionModal("添加本地扩展路径预设", `<div class="field"><label>扩展名</label><input id="ma-en" class="input" /></div><div class="field"><label>解压目录路径</label><input id="ma-ed" class="input mono" placeholder="D:\\Extensions\\CookieEditor" /></div>`, () => {
-      const n = $("#ma-en").value.trim(); if (!n) return;
-      A.getExtras().extensions.unshift({ id: "ext-" + Math.random().toString(36).slice(2, 7), name: n, enabled: true, desc: $("#ma-ed").value.trim() });
+    $("#btn-ext-add").onclick = () => openActionModal("添加本地扩展路径预设", `<div class="field"><label>扩展名</label><input id="ma-en" class="input" /></div><div class="field"><label>解压目录路径（或 Firefox .xpi 路径）</label><input id="ma-ed" class="input mono" placeholder="D:\\Extensions\\CookieEditor" /></div>`, () => {
+      const n = $("#ma-en").value.trim();
+      const desc = $("#ma-ed").value.trim();
+      if (!n) return toast("请填写扩展名", "warn");
+      if (!desc) return toast("请填写本地扩展目录或 .xpi 路径", "warn");
+      if (
+        desc.startsWith("\\\\") ||
+        desc.startsWith("//") ||
+        desc.startsWith("-") ||
+        desc.includes(",") ||
+        /[\x00-\x1f]/.test(desc) ||
+        /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(desc)
+      ) {
+        return toast("扩展路径无效：禁止 UNC 网络路径、相对遍历 (..)、逗号或控制字符", "err");
+      }
+      A.getExtras().extensions.unshift({ id: "ext-" + Math.random().toString(36).slice(2, 7), name: n, enabled: true, desc });
       A.saveExtras(); closeMask("#modal-action"); renderExtensionsView();
+      toast(`已添加扩展预设「${n}」`);
     });
 
     // Multi-Window Orchestration (Real Start / Stop / Proxy Test / WS Copy)
@@ -4010,7 +4178,12 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "stopAll") await batchStopSync();
       else if (act === "testProxies") {
         const ids = getSyncIds(); if (!ids.length) return toast("请先勾选窗口", "warn");
-        await Promise.all(ids.map((id) => testOneProxy(id)));
+        let ok = 0, fail = 0;
+        await runBoundedPool(ids, 4, async (id) => {
+          const r = await testOneProxy(id, true);
+          if (r?.ok) ok++; else if (r && !r.skipped) fail++;
+        });
+        toast(`选中窗口测活完成：${ok} 连通 / ${fail} 失败`, fail ? "warn" : "ok");
       }
     });
     $("#btn-sync-copy-ws").onclick = () => {
@@ -4209,6 +4382,18 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     applySidebarCollapsed(Boolean(ex.sidebarCollapsed));
     renderCdpSnippet();
     bindEvents();
+    try {
+      const u = new URL(window.location.href);
+      if (u.searchParams.get("portFallback") === "1") {
+        const defPort = u.searchParams.get("defaultPort") || "5055";
+        toast(`默认端口 ${defPort} 已被占用，当前运行在备用端口 ${location.port}（本地代理池/账号库按端口隔离，释放端口 ${defPort} 后重启即可恢复）`, "warn");
+        u.searchParams.delete("portFallback");
+        u.searchParams.delete("defaultPort");
+        window.history.replaceState(null, "", u.pathname + (u.search ? u.search : "") + u.hash);
+      }
+    } catch {
+      // ignore
+    }
     await A.init();
     await refreshAll(true, false);
     setInterval(() => refreshAll(true, true), 5000);
