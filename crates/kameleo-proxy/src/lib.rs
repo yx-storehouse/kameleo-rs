@@ -5,9 +5,13 @@
 //! - Strict proxy-routed GeoIP exit-IP resolver (0 local DNS / 0 direct leaks)
 //! - Multi-step protocol handshake & exit-location diagnostics (1:1 Kameleo parity)
 
-use std::collections::HashMap;
+pub mod peer;
+pub mod tzdb;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -104,6 +108,44 @@ fn validate_host_str(host: &str) -> Result<()> {
         bail!("invalid host (must be valid RFC 1123 hostname or IPv4/IPv6 literal)");
     }
     Ok(())
+}
+
+/// Validate a browser-supplied CONNECT target host (SOCKS5 `ATYP=0x03` domain) before it is
+/// forwarded to an upstream HTTP/HTTPS proxy as `CONNECT host:port`.
+///
+/// More permissive than [`is_valid_host_str`] in exactly the ways real browsers are: labels may
+/// contain `_` (e.g. `foo_bar.example.com`, legacy S3 virtual hosts) and the name may end with
+/// a single trailing dot (absolute FQDN `example.com.`). Still rejects control characters,
+/// whitespace, `@`, `/`, `:` outside IPv6 literals, `*`, empty labels, over-long names, etc.,
+/// so the value can never break out of the `CONNECT` request line.
+fn is_valid_connect_target_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if is_valid_host_str(host) {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 || name.starts_with('.') || name.ends_with('.') {
+        return false;
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        let edge_ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        if !edge_ok(bytes[0]) || !edge_ok(bytes[bytes.len() - 1]) {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parse an HTTP response status line and return its numeric status code (e.g. 200, 403, 407).
@@ -252,8 +294,34 @@ impl Drop for ProxyTunnelHandle {
 }
 
 /// Map ISO-3166-1 alpha-2 country code to realistic primary `(language, languages)`.
+///
+/// Covers essentially every country / territory a proxy exit can be located in with its
+/// primary browser locale (`<lang>-<CC>`), so `language=automatic` stays consistent with the
+/// exit IP's country. Unknown or empty codes fall back to `en-US`.
 pub fn country_to_locale(cc: &str) -> (&'static str, &'static str) {
+    // `<lang>-<CC>` with `<lang>-<CC>,<lang>,en-US` accept-languages.
+    macro_rules! loc {
+        ($l:literal, $cc:literal) => {
+            (concat!($l, "-", $cc), concat!($l, "-", $cc, ",", $l, ",en-US"))
+        };
+    }
+    // Same, with a common secondary language before `en-US`.
+    macro_rules! loc2 {
+        ($l:literal, $cc:literal, $second:literal) => {
+            (
+                concat!($l, "-", $cc),
+                concat!($l, "-", $cc, ",", $l, ",", $second, ",en-US"),
+            )
+        };
+    }
+    // English-primary countries: `en-<CC>,en`.
+    macro_rules! en {
+        ($cc:literal) => {
+            (concat!("en-", $cc), concat!("en-", $cc, ",en"))
+        };
+    }
     match cc.trim().to_ascii_uppercase().as_str() {
+        // --- English-primary --------------------------------------------------------------
         "US" => ("en-US", "en-US,en"),
         "GB" | "UK" => ("en-GB", "en-GB,en"),
         "CA" => ("en-CA", "en-CA,en,fr-CA"),
@@ -262,37 +330,242 @@ pub fn country_to_locale(cc: &str) -> (&'static str, &'static str) {
         "SG" => ("en-SG", "en-SG,en,zh-CN"),
         "IN" => ("en-IN", "en-IN,en"),
         "IE" => ("en-IE", "en-IE,en"),
+        "PH" => ("en-PH", "en-PH,en"),
+        "ZA" => en!("ZA"),
+        "NG" => en!("NG"),
+        "GH" => en!("GH"),
+        "KE" => en!("KE"),
+        "UG" => en!("UG"),
+        "ZM" => en!("ZM"),
+        "ZW" => en!("ZW"),
+        "BW" => en!("BW"),
+        "NA" => en!("NA"),
+        "MW" => en!("MW"),
+        "LR" => en!("LR"),
+        "SL" => en!("SL"),
+        "GM" => en!("GM"),
+        "LS" => en!("LS"),
+        "SZ" => en!("SZ"),
+        "SS" => en!("SS"),
+        "MU" => en!("MU"),
+        "SC" => en!("SC"),
+        "JM" => en!("JM"),
+        "TT" => en!("TT"),
+        "BS" => en!("BS"),
+        "BB" => en!("BB"),
+        "BZ" => en!("BZ"),
+        "AG" => en!("AG"),
+        "DM" => en!("DM"),
+        "GD" => en!("GD"),
+        "KN" => en!("KN"),
+        "LC" => en!("LC"),
+        "VC" => en!("VC"),
+        "GY" => en!("GY"),
+        "BM" => en!("BM"),
+        "KY" => en!("KY"),
+        "VG" => en!("VG"),
+        "VI" => en!("VI"),
+        "AI" => en!("AI"),
+        "MS" => en!("MS"),
+        "TC" => en!("TC"),
+        "FK" => en!("FK"),
+        "GI" => en!("GI"),
+        "IM" => en!("IM"),
+        "JE" => en!("JE"),
+        "GG" => en!("GG"),
+        "MT" => en!("MT"),
+        "GU" => en!("GU"),
+        "AS" => en!("AS"),
+        "MP" => en!("MP"),
+        "FJ" => en!("FJ"),
+        "PG" => en!("PG"),
+        "SB" => en!("SB"),
+        "VU" => en!("VU"),
+        "KI" => en!("KI"),
+        "MH" => en!("MH"),
+        "FM" => en!("FM"),
+        "PW" => en!("PW"),
+        "NR" => en!("NR"),
+        "TV" => en!("TV"),
+        "TO" => en!("TO"),
+        "WS" => en!("WS"),
+        "CK" => en!("CK"),
+        // --- East / South-East Asia ----------------------------------------------------------
         "JP" => ("ja-JP", "ja-JP,ja,en-US"),
         "KR" => ("ko-KR", "ko-KR,ko,en-US"),
-        "DE" => ("de-DE", "de-DE,de,en-US"),
-        "AT" => ("de-AT", "de-AT,de,en-US"),
-        "CH" => ("de-CH", "de-CH,de,fr-CH,en-US"),
-        "FR" => ("fr-FR", "fr-FR,fr,en-US"),
-        "ES" => ("es-ES", "es-ES,es,en-US"),
-        "MX" => ("es-MX", "es-MX,es,en-US"),
-        "IT" => ("it-IT", "it-IT,it,en-US"),
-        "NL" => ("nl-NL", "nl-NL,nl,en-US"),
-        "BE" => ("nl-BE", "nl-BE,nl,fr-BE,en-US"),
-        "PL" => ("pl-PL", "pl-PL,pl,en-US"),
-        "PT" => ("pt-PT", "pt-PT,pt,en-US"),
-        "BR" => ("pt-BR", "pt-BR,pt,en-US"),
-        "RU" => ("ru-RU", "ru-RU,ru,en-US"),
-        "UA" => ("uk-UA", "uk-UA,uk,en-US"),
-        "SE" => ("sv-SE", "sv-SE,sv,en-US"),
-        "NO" => ("nb-NO", "nb-NO,nb,en-US"),
-        "FI" => ("fi-FI", "fi-FI,fi,en-US"),
-        "DK" => ("da-DK", "da-DK,da,en-US"),
-        "TR" => ("tr-TR", "tr-TR,tr,en-US"),
+        "KP" => loc!("ko", "KP"),
+        "TW" => ("zh-TW", "zh-TW,zh,en-US"),
+        "HK" => ("zh-HK", "zh-HK,zh,en-US"),
+        "MO" => loc!("zh", "MO"),
+        "CN" => ("zh-CN", "zh-CN,zh,en-US"),
+        "MN" => loc!("mn", "MN"),
         "TH" => ("th-TH", "th-TH,th,en-US"),
         "VN" => ("vi-VN", "vi-VN,vi,en-US"),
         "ID" => ("id-ID", "id-ID,id,en-US"),
         "MY" => ("ms-MY", "ms-MY,ms,en-US"),
-        "PH" => ("en-PH", "en-PH,en"),
-        "TW" => ("zh-TW", "zh-TW,zh,en-US"),
-        "HK" => ("zh-HK", "zh-HK,zh,en-US"),
-        "CN" => ("zh-CN", "zh-CN,zh,en-US"),
-        "AE" | "SA" => ("ar-AE", "ar-AE,ar,en-US"),
+        "BN" => loc!("ms", "BN"),
+        "KH" => loc!("km", "KH"),
+        "LA" => loc!("lo", "LA"),
+        "MM" => loc!("my", "MM"),
+        "TL" => loc!("pt", "TL"),
+        // --- South / Central Asia -------------------------------------------------------------
+        "PK" => loc!("ur", "PK"),
+        "BD" => loc!("bn", "BD"),
+        "LK" => loc!("si", "LK"),
+        "NP" => loc!("ne", "NP"),
+        "BT" => loc!("dz", "BT"),
+        "MV" => loc!("dv", "MV"),
+        "AF" => loc!("fa", "AF"),
+        "KZ" => loc2!("ru", "KZ", "kk"),
+        "KG" => loc2!("ru", "KG", "ky"),
+        "UZ" => loc2!("uz", "UZ", "ru"),
+        "TJ" => loc2!("tg", "TJ", "ru"),
+        "TM" => loc!("tk", "TM"),
+        // --- Middle East / North Africa (Arabic, Hebrew, Persian, Turkish) --------------------
+        "AE" => ("ar-AE", "ar-AE,ar,en-US"),
+        "SA" => loc!("ar", "SA"),
+        "QA" => loc!("ar", "QA"),
+        "BH" => loc!("ar", "BH"),
+        "KW" => loc!("ar", "KW"),
+        "OM" => loc!("ar", "OM"),
+        "YE" => loc!("ar", "YE"),
+        "JO" => loc!("ar", "JO"),
+        "LB" => loc!("ar", "LB"),
+        "SY" => loc!("ar", "SY"),
+        "IQ" => loc!("ar", "IQ"),
+        "PS" => loc!("ar", "PS"),
+        "EG" => loc!("ar", "EG"),
+        "LY" => loc!("ar", "LY"),
+        "SD" => loc!("ar", "SD"),
+        "MR" => loc!("ar", "MR"),
+        "EH" => loc!("ar", "EH"),
+        "MA" => loc2!("ar", "MA", "fr"),
+        "DZ" => loc2!("ar", "DZ", "fr"),
+        "TN" => loc2!("ar", "TN", "fr"),
         "IL" => ("he-IL", "he-IL,he,en-US"),
+        "IR" => loc!("fa", "IR"),
+        "TR" => ("tr-TR", "tr-TR,tr,en-US"),
+        // --- Western / Northern Europe --------------------------------------------------------
+        "DE" => ("de-DE", "de-DE,de,en-US"),
+        "AT" => ("de-AT", "de-AT,de,en-US"),
+        "CH" => ("de-CH", "de-CH,de,fr-CH,en-US"),
+        "LI" => loc!("de", "LI"),
+        "LU" => loc2!("fr", "LU", "de"),
+        "FR" => ("fr-FR", "fr-FR,fr,en-US"),
+        "MC" => loc!("fr", "MC"),
+        "BE" => ("nl-BE", "nl-BE,nl,fr-BE,en-US"),
+        "NL" => ("nl-NL", "nl-NL,nl,en-US"),
+        "ES" => ("es-ES", "es-ES,es,en-US"),
+        "AD" => loc2!("ca", "AD", "es"),
+        "PT" => ("pt-PT", "pt-PT,pt,en-US"),
+        "IT" => ("it-IT", "it-IT,it,en-US"),
+        "SM" => loc!("it", "SM"),
+        "VA" => loc!("it", "VA"),
+        "SE" => ("sv-SE", "sv-SE,sv,en-US"),
+        "AX" => loc!("sv", "AX"),
+        "NO" => ("nb-NO", "nb-NO,nb,en-US"),
+        "SJ" => loc!("nb", "SJ"),
+        "FI" => ("fi-FI", "fi-FI,fi,en-US"),
+        "DK" => ("da-DK", "da-DK,da,en-US"),
+        "GL" => loc!("da", "GL"),
+        "FO" => loc!("fo", "FO"),
+        "IS" => loc!("is", "IS"),
+        // --- Central / Eastern / South-Eastern Europe -----------------------------------------
+        "PL" => ("pl-PL", "pl-PL,pl,en-US"),
+        "CZ" => loc!("cs", "CZ"),
+        "SK" => loc!("sk", "SK"),
+        "HU" => loc!("hu", "HU"),
+        "RO" => loc!("ro", "RO"),
+        "MD" => loc!("ro", "MD"),
+        "BG" => loc!("bg", "BG"),
+        "GR" => loc!("el", "GR"),
+        "CY" => loc!("el", "CY"),
+        "HR" => loc!("hr", "HR"),
+        "SI" => loc!("sl", "SI"),
+        "BA" => loc!("bs", "BA"),
+        "RS" => loc!("sr", "RS"),
+        "ME" => loc!("sr", "ME"),
+        "MK" => loc!("mk", "MK"),
+        "AL" => loc!("sq", "AL"),
+        "XK" => loc!("sq", "XK"),
+        "EE" => loc!("et", "EE"),
+        "LV" => loc!("lv", "LV"),
+        "LT" => loc!("lt", "LT"),
+        "RU" => ("ru-RU", "ru-RU,ru,en-US"),
+        "UA" => ("uk-UA", "uk-UA,uk,en-US"),
+        "BY" => loc2!("ru", "BY", "be"),
+        "GE" => loc!("ka", "GE"),
+        "AM" => loc!("hy", "AM"),
+        "AZ" => loc!("az", "AZ"),
+        // --- Latin America & Caribbean (Spanish / Portuguese / French / Dutch) -----------------
+        "MX" => ("es-MX", "es-MX,es,en-US"),
+        "AR" => loc!("es", "AR"),
+        "CL" => loc!("es", "CL"),
+        "CO" => loc!("es", "CO"),
+        "PE" => loc!("es", "PE"),
+        "VE" => loc!("es", "VE"),
+        "EC" => loc!("es", "EC"),
+        "BO" => loc!("es", "BO"),
+        "UY" => loc!("es", "UY"),
+        "PY" => loc!("es", "PY"),
+        "CR" => loc!("es", "CR"),
+        "PA" => loc!("es", "PA"),
+        "GT" => loc!("es", "GT"),
+        "HN" => loc!("es", "HN"),
+        "SV" => loc!("es", "SV"),
+        "NI" => loc!("es", "NI"),
+        "DO" => loc!("es", "DO"),
+        "CU" => loc!("es", "CU"),
+        "PR" => loc!("es", "PR"),
+        "BR" => ("pt-BR", "pt-BR,pt,en-US"),
+        "HT" => loc!("fr", "HT"),
+        "GP" => loc!("fr", "GP"),
+        "MQ" => loc!("fr", "MQ"),
+        "GF" => loc!("fr", "GF"),
+        "BL" => loc!("fr", "BL"),
+        "MF" => loc!("fr", "MF"),
+        "PM" => loc!("fr", "PM"),
+        "SR" => loc!("nl", "SR"),
+        "AW" => loc!("nl", "AW"),
+        "CW" => loc!("nl", "CW"),
+        "SX" => loc!("nl", "SX"),
+        "BQ" => loc!("nl", "BQ"),
+        // --- Sub-Saharan Africa (French / Portuguese / Spanish / local) -----------------------
+        "SN" => loc!("fr", "SN"),
+        "CI" => loc!("fr", "CI"),
+        "ML" => loc!("fr", "ML"),
+        "BF" => loc!("fr", "BF"),
+        "NE" => loc!("fr", "NE"),
+        "TD" => loc!("fr", "TD"),
+        "CM" => loc!("fr", "CM"),
+        "GA" => loc!("fr", "GA"),
+        "CG" => loc!("fr", "CG"),
+        "CD" => loc!("fr", "CD"),
+        "CF" => loc!("fr", "CF"),
+        "BJ" => loc!("fr", "BJ"),
+        "TG" => loc!("fr", "TG"),
+        "GN" => loc!("fr", "GN"),
+        "MG" => loc!("fr", "MG"),
+        "BI" => loc!("fr", "BI"),
+        "KM" => loc!("fr", "KM"),
+        "DJ" => loc!("fr", "DJ"),
+        "RE" => loc!("fr", "RE"),
+        "YT" => loc!("fr", "YT"),
+        "AO" => loc!("pt", "AO"),
+        "MZ" => loc!("pt", "MZ"),
+        "CV" => loc!("pt", "CV"),
+        "GW" => loc!("pt", "GW"),
+        "ST" => loc!("pt", "ST"),
+        "GQ" => loc!("es", "GQ"),
+        "TZ" => loc!("sw", "TZ"),
+        "RW" => loc!("rw", "RW"),
+        "ET" => loc!("am", "ET"),
+        "ER" => loc!("ti", "ER"),
+        "SO" => loc!("so", "SO"),
+        // --- Pacific (French territories) -----------------------------------------------------
+        "NC" => loc!("fr", "NC"),
+        "PF" => loc!("fr", "PF"),
+        "WF" => loc!("fr", "WF"),
         _ => ("en-US", "en-US,en"),
     }
 }
@@ -459,33 +732,419 @@ async fn read_socks5_reply(upstream: &mut TcpStream) -> Result<(u8, String, u16,
     Ok((rep_head[1], host, port, rep_raw))
 }
 
-/// Hold a local blackhole UDP ASSOCIATE relay so Chrome/WebRTC NEVER falls back to direct host UDP STUN
-/// when the upstream proxy is TCP-only (HTTP/HTTPS/SSH or a SOCKS5 server that rejects `CMD=0x03`).
-async fn serve_blackhole_udp_associate(mut client: TcpStream) -> Result<()> {
-    let local_udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let local_udp_port = local_udp.local_addr()?.port();
-    let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
-    local_rep[8..10].copy_from_slice(&local_udp_port.to_be_bytes());
-    client.write_all(&local_rep).await?;
+/// ============================================================================
+// Local relay hardening: same-user loopback peers, UDP ASSOCIATE limits & blackhole sink
+// ============================================================================
 
-    let mut c_buf = vec![0u8; 65535];
-    let mut tcp_c_buf = [0u8; 64];
+/// Max concurrent *full* UDP ASSOCIATE relay sessions per relay. Each one holds a loopback UDP
+/// socket, an upstream UDP socket, an upstream TCP control connection and two datagram buffers.
+/// Sessions over the cap are answered with the relay's shared blackhole sink instead (never an
+/// error reply, which would make Chromium WebRTC fall back to direct host UDP STUN).
+const MAX_UDP_RELAY_SESSIONS_PER_RELAY: usize = 128;
+/// Max concurrent full UDP ASSOCIATE relay sessions across every relay in the process (shared pool,
+/// on top of each relay's reserved minimum below).
+const MAX_UDP_RELAY_SESSIONS_GLOBAL: usize = 512;
+/// Full UDP ASSOCIATE sessions every relay may always open, even when the shared global pool is
+/// exhausted by other profiles (per-profile fairness: a few heavy pages in one profile can no longer
+/// silently blackhole WebRTC / QUIC in every other running profile).
+const UDP_RELAY_RESERVED_SESSIONS: usize = 16;
+/// Minimum interval between two identical WARN lines of one relay (log-flood protection).
+const RELAY_WARN_INTERVAL: Duration = Duration::from_secs(60);
+/// A full UDP ASSOCIATE session with no datagram in either direction for this long is torn down.
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Budget for TCP connect + SOCKS5 auth + `CMD=0x03` reply from the upstream SOCKS5 server.
+const UDP_UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Browser datagrams buffered while the upstream association is still being set up.
+const UDP_PENDING_MAX_PACKETS: usize = 32;
+const UDP_PENDING_MAX_BYTES: usize = 64 * 1024;
+/// Per-session datagram buffers (WebRTC / QUIC datagrams are ~1.5 KB; larger ones are dropped).
+const UDP_SESSION_BUF_BYTES: usize = 16 * 1024;
+/// Max distinct rejected (foreign-owned) UDP sources remembered per session.
+const UDP_MAX_REJECTED_SOURCES: usize = 64;
+
+static GLOBAL_UDP_RELAY_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn try_increment_below(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
     loop {
-        tokio::select! {
-            res = local_udp.recv_from(&mut c_buf) => {
-                match res {
-                    Ok(_) => { /* intentionally drop datagram — zero direct host UDP leak */ }
-                    Err(e) if is_transient_udp_err(&e) => continue,
-                    Err(_) => break,
-                }
-            }
-            res = client.read(&mut tcp_c_buf) => {
-                if !matches!(res, Ok(n) if n > 0) {
-                    break;
-                }
+        if cur >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Per-relay (plus process-wide) cap on concurrent full UDP ASSOCIATE relay sessions.
+///
+/// The first `reserved_per_relay` sessions of a relay never touch the shared `global` pool, so one
+/// profile can never starve the others; sessions beyond that come from the shared pool.
+struct UdpSessionLimiter {
+    active: AtomicUsize,
+    max_per_relay: usize,
+    global: &'static AtomicUsize,
+    max_global: usize,
+    /// Sessions currently held on this relay's reserved (non-shared) slots.
+    reserved_active: AtomicUsize,
+    reserved_per_relay: usize,
+}
+
+/// Which cap refused a UDP ASSOCIATE session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UdpLimitHit {
+    PerRelay,
+    Global,
+}
+
+impl UdpSessionLimiter {
+    #[cfg(test)]
+    fn try_acquire(self: &Arc<Self>) -> Option<UdpSessionPermit> {
+        self.try_acquire_detailed().ok()
+    }
+
+    fn try_acquire_detailed(self: &Arc<Self>) -> std::result::Result<UdpSessionPermit, UdpLimitHit> {
+        if !try_increment_below(&self.active, self.max_per_relay) {
+            return Err(UdpLimitHit::PerRelay);
+        }
+        if try_increment_below(&self.reserved_active, self.reserved_per_relay) {
+            return Ok(UdpSessionPermit { limiter: self.clone(), shared: false });
+        }
+        if try_increment_below(self.global, self.max_global) {
+            return Ok(UdpSessionPermit { limiter: self.clone(), shared: true });
+        }
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        Err(UdpLimitHit::Global)
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// Releases one per-relay slot and its reserved or shared (global) slot when dropped.
+struct UdpSessionPermit {
+    limiter: Arc<UdpSessionLimiter>,
+    shared: bool,
+}
+
+impl Drop for UdpSessionPermit {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+        if self.shared {
+            self.limiter.global.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.limiter.reserved_active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// UDP ASSOCIATE limits of one relay (overridable in tests).
+#[derive(Clone, Copy)]
+struct UdpRelayLimits {
+    max_per_relay: usize,
+    max_global: usize,
+    global: &'static AtomicUsize,
+    idle_timeout: Duration,
+    setup_timeout: Duration,
+    reserved_per_relay: usize,
+}
+
+impl Default for UdpRelayLimits {
+    fn default() -> Self {
+        Self {
+            max_per_relay: MAX_UDP_RELAY_SESSIONS_PER_RELAY,
+            max_global: MAX_UDP_RELAY_SESSIONS_GLOBAL,
+            global: &GLOBAL_UDP_RELAY_SESSIONS,
+            idle_timeout: UDP_SESSION_IDLE_TIMEOUT,
+            setup_timeout: UDP_UPSTREAM_SETUP_TIMEOUT,
+            reserved_per_relay: UDP_RELAY_RESERVED_SESSIONS,
+        }
+    }
+}
+
+/// At most one log line per `interval` for one repetitive event; the number of suppressed repeats is
+/// reported with the next line that gets through (a page or local process churning UDP ASSOCIATE
+/// sessions, or a dead upstream, can no longer flood the engine log).
+pub(crate) struct LogThrottle {
+    /// Milliseconds since [`monotonic_ms`]'s epoch of the last emitted line (`u64::MAX` = never).
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+fn monotonic_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(T0.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+}
+
+impl LogThrottle {
+    pub(crate) const fn new() -> Self {
+        Self { last_ms: AtomicU64::new(u64::MAX), suppressed: AtomicU64::new(0) }
+    }
+
+    /// `Some(suppressed_since_last_line)` when a line may be emitted now, else `None` (counted).
+    pub(crate) fn allow(&self, interval: Duration) -> Option<u64> {
+        let now = monotonic_ms();
+        let last = self.last_ms.load(Ordering::Acquire);
+        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        if last != u64::MAX && now.saturating_sub(last) < interval_ms {
+            self.suppressed.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        if self
+            .last_ms
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.suppressed.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(self.suppressed.swap(0, Ordering::AcqRel))
+    }
+}
+
+/// Per-relay WARN throttles.
+struct RelayLogThrottles {
+    session_limit: LogThrottle,
+    upstream_failure: LogThrottle,
+    local_socket: LogThrottle,
+    foreign_datagram: LogThrottle,
+}
+
+/// Shared UDP ASSOCIATE state of one relay: the loopback blackhole sink and the session limiter.
+#[derive(Clone)]
+struct UdpAssocCtx {
+    sink_port: u16,
+    limiter: Arc<UdpSessionLimiter>,
+    idle_timeout: Duration,
+    setup_timeout: Duration,
+    logs: Arc<RelayLogThrottles>,
+}
+
+impl UdpAssocCtx {
+    async fn start(shutdown: watch::Receiver<bool>, limits: UdpRelayLimits) -> Result<Self> {
+        let sink_port = spawn_udp_blackhole_sink(shutdown).await?;
+        Ok(Self {
+            sink_port,
+            limiter: Arc::new(UdpSessionLimiter {
+                active: AtomicUsize::new(0),
+                max_per_relay: limits.max_per_relay,
+                global: limits.global,
+                max_global: limits.max_global,
+                reserved_active: AtomicUsize::new(0),
+                reserved_per_relay: limits.reserved_per_relay,
+            }),
+            idle_timeout: limits.idle_timeout,
+            setup_timeout: limits.setup_timeout,
+            logs: Arc::new(RelayLogThrottles {
+                session_limit: LogThrottle::new(),
+                upstream_failure: LogThrottle::new(),
+                local_socket: LogThrottle::new(),
+                foreign_datagram: LogThrottle::new(),
+            }),
+        })
+    }
+
+    /// Throttled WARN for an upstream UDP association failure of this relay.
+    fn warn_upstream_failure(&self, what: &str, err: Option<&dyn std::fmt::Display>) {
+        if let Some(suppressed) = self.logs.upstream_failure.allow(RELAY_WARN_INTERVAL) {
+            match err {
+                Some(e) => tracing::warn!(
+                    error = %e,
+                    suppressed_since_last = suppressed,
+                    "{what}; blackholing browser UDP for this session"
+                ),
+                None => tracing::warn!(
+                    suppressed_since_last = suppressed,
+                    "{what}; blackholing browser UDP for this session"
+                ),
             }
         }
     }
+}
+
+/// Bind the relay's shared loopback UDP blackhole sink (one socket per relay, not per session)
+/// and drain it until the relay stops. Every datagram is dropped: zero direct host UDP leak.
+async fn spawn_udp_blackhole_sink(mut shutdown: watch::Receiver<bool>) -> Result<u16> {
+    let sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let port = sock.local_addr()?.port();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = sock.recv_from(&mut buf) => {
+                    // Intentionally drop the datagram. Keep the socket bound on errors so the
+                    // browser never sees ICMP port-unreachable for the advertised relay port.
+                    if let Err(e) = res {
+                        if !is_transient_udp_err(&e) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(port)
+}
+
+/// Same-user loopback peer check for every accepted relay client (fail closed). The relays
+/// cannot use SOCKS authentication (Chroma / Junglefox can't do it), so this is what stops
+/// other local users / sessions from borrowing the profile's proxy credentials or SSH tunnel.
+async fn relay_client_allowed(client: &TcpStream, relay_kind: &'static str) -> bool {
+    let (Ok(local), Ok(peer_addr)) = (client.local_addr(), client.peer_addr()) else {
+        return false;
+    };
+    // Batched on one dedicated checker thread (a connect flood can neither spawn a blocking-pool
+    // thread per connection nor delay the API / cookie jobs). A saturated checker only delays the
+    // verdict (backpressure, then a bounded direct check); it never turns into a refusal.
+    let owner = peer::loopback_peer_owner_async(local, peer_addr).await;
+    if !owner.is_same_user() {
+        static REJECTED_LOG: LogThrottle = LogThrottle::new();
+        if let Some(suppressed) = REJECTED_LOG.allow(RELAY_WARN_INTERVAL) {
+            let reason = if owner == peer::PeerOwner::OtherUser {
+                "client process belongs to another OS user"
+            } else {
+                "client process could not be verified (connection already closed?)"
+            };
+            tracing::warn!(
+                relay = relay_kind,
+                client_port = peer_addr.port(),
+                suppressed_since_last = suppressed,
+                "refused local proxy relay connection: {reason}; a UDP ASSOCIATE from it only gets the blackhole sink"
+            );
+        }
+    }
+    owner.is_same_user()
+}
+
+/// Max concurrent UDP associations of refused (unverified) clients held open on the blackhole sink.
+const MAX_REFUSED_CLIENT_BLACKHOLES: usize = 256;
+
+/// A client that failed the same-user check never reaches the relay: no upstream connection, no
+/// credentials, no tunnel. Its SOCKS5 handshake is still answered so a failed or inconclusive check
+/// can never make the browser's own UDP ASSOCIATE fail (Chromium then sends WebRTC STUN directly,
+/// leaking the real IP): UDP ASSOCIATE gets a success reply pointing at the relay's loopback
+/// blackhole sink (which drops every datagram), anything else REP=0x02 "not allowed by ruleset".
+async fn serve_refused_relay_client(mut client: TcpStream, sink_port: u16) {
+    static HELD: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let Ok(Ok(req)) = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client)).await else {
+        return;
+    };
+    if req.cmd == 3 {
+        let held = HELD
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_REFUSED_CLIENT_BLACKHOLES)))
+            .clone();
+        // Bounded: a refused client cannot pin an unlimited number of control connections.
+        let Ok(_slot) = held.try_acquire_owned() else {
+            return;
+        };
+        let _ = serve_blackhole_udp_associate(client, sink_port).await;
+    } else {
+        let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    }
+}
+
+/// Accept errors never stop a relay (a single `WSAECONNRESET` / `EMFILE` used to kill the
+/// listener for the rest of the browser session); back off briefly on resource errors.
+async fn relay_accept_backoff(err: &std::io::Error, relay_kind: &'static str) {
+    use std::io::ErrorKind;
+    if !matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    ) {
+        tracing::debug!(relay = relay_kind, error = %err, "local relay accept failed; retrying");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Shared accept loop of every local relay: verifies each loopback client (same OS user, fail
+/// closed), then runs `handler` until it finishes or the relay is stopped (which also aborts
+/// every active relayed connection). Refused clients are answered by [`serve_refused_relay_client`]
+/// (UDP ASSOCIATE -> the relay's blackhole `sink_port`), never by a bare close.
+async fn run_relay_accept_loop<H, Fut>(
+    listener: TcpListener,
+    mut rx: watch::Receiver<bool>,
+    relay_kind: &'static str,
+    sink_port: u16,
+    handler: Arc<H>,
+) where
+    H: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        if *rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let client = match accepted {
+                    Ok((client, _)) => client,
+                    Err(err) => {
+                        relay_accept_backoff(&err, relay_kind).await;
+                        continue;
+                    }
+                };
+                let mut conn_rx = rx.clone();
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    if *conn_rx.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = conn_rx.changed() => {}
+                        _ = async move {
+                            if relay_client_allowed(&client, relay_kind).await {
+                                h(client).await;
+                            } else {
+                                serve_refused_relay_client(client, sink_port).await;
+                            }
+                        } => {}
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Keep a UDP ASSOCIATE control connection open until the client closes it (RFC 1928: the
+/// association lives exactly as long as its TCP control connection).
+async fn hold_udp_control_until_closed(client: &mut TcpStream) {
+    let mut b = [0u8; 64];
+    loop {
+        match client.read(&mut b).await {
+            Ok(n) if n > 0 => continue,
+            _ => break,
+        }
+    }
+}
+
+/// Answer a UDP ASSOCIATE with a *success* reply pointing at the relay's shared loopback
+/// blackhole sink, then hold the control connection until the browser closes it.
+/// Used whenever real UDP relaying is impossible or disallowed (TCP-only upstream, upstream
+/// failure, session cap, ...) so Chrome/WebRTC NEVER falls back to direct host UDP STUN.
+async fn serve_blackhole_udp_associate(mut client: TcpStream, sink_port: u16) -> Result<()> {
+    let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+    local_rep[8..10].copy_from_slice(&sink_port.to_be_bytes());
+    client.write_all(&local_rep).await?;
+    hold_udp_control_until_closed(&mut client).await;
     Ok(())
 }
 
@@ -496,50 +1155,25 @@ async fn serve_blackhole_udp_associate(mut client: TcpStream) -> Result<()> {
 pub async fn start_webrtc_udp_blackhole_relay() -> Result<ProxyTunnelHandle> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = watch::channel(false);
+    let (tx, rx) = watch::channel(false);
+    let sink_port = spawn_udp_blackhole_sink(rx.clone()).await?;
 
-    tokio::spawn(async move {
-        loop {
-            if *rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((mut client, _)) = accepted else { break };
-                    let mut conn_rx = rx.clone();
-                    tokio::spawn(async move {
-                        if *conn_rx.borrow() {
-                            return;
-                        }
-                        let fut = async move {
-                            let Ok(Ok(req)) = timeout(
-                                Duration::from_secs(15),
-                                accept_local_socks5_request(&mut client),
-                            )
-                            .await
-                            else {
-                                return;
-                            };
-                            if req.cmd == 3 {
-                                let _ = serve_blackhole_udp_associate(client).await;
-                            } else {
-                                let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                            }
-                        };
-                        tokio::select! {
-                            _ = conn_rx.changed() => {}
-                            _ = fut => {}
-                        }
-                    });
-                }
-            }
+    let handler = Arc::new(move |mut client: TcpStream| async move {
+        let Ok(Ok(req)) = timeout(
+            Duration::from_secs(15),
+            accept_local_socks5_request(&mut client),
+        )
+        .await
+        else {
+            return;
+        };
+        if req.cmd == 3 {
+            let _ = serve_blackhole_udp_associate(client, sink_port).await;
+        } else {
+            let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         }
     });
+    tokio::spawn(run_relay_accept_loop(listener, rx, "webrtc-udp-blackhole", sink_port, handler));
 
     Ok(ProxyTunnelHandle {
         local_port,
@@ -587,6 +1221,14 @@ pub async fn probe_socks5_udp_support(
     matches!(timeout(dur, fut).await, Ok(Ok(true)))
 }
 
+/// Upstream proxy endpoint + credentials shared by every connection of one relay.
+struct RelayUpstream {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+}
+
 /// 1. Pure-Rust local no-auth SOCKS5 -> upstream SOCKS5 relay (TCP CONNECT + UDP ASSOCIATE).
 pub async fn start_native_socks5_relay(
     upstream_host: String,
@@ -598,8 +1240,10 @@ pub async fn start_native_socks5_relay(
 }
 
 /// 1b. Pure-Rust local no-auth SOCKS5 -> upstream SOCKS5 relay with configurable UDP ASSOCIATE mode.
-/// When `allow_udp` is `false` or upstream rejects `CMD=0x03`, UDP ASSOCIATE is blackholed locally
-/// rather than returning `REP=0x07` so WebRTC never silently falls back to direct host UDP STUN.
+/// When `allow_udp` is `false`, or the upstream association cannot be used for ANY reason
+/// (refused, auth failure, unreachable, timeout, domain BND, local socket error, session cap,
+/// upstream dying mid-session), UDP ASSOCIATE is blackholed locally rather than answered with an
+/// error, so WebRTC never silently falls back to direct host UDP STUN.
 pub async fn start_native_socks5_relay_with_udp(
     upstream_host: String,
     upstream_port: u16,
@@ -607,46 +1251,65 @@ pub async fn start_native_socks5_relay_with_udp(
     password: String,
     allow_udp: bool,
 ) -> Result<ProxyTunnelHandle> {
+    let (handle, _) = start_native_socks5_relay_ctx(
+        upstream_host,
+        upstream_port,
+        username,
+        password,
+        allow_udp,
+        UdpRelayLimits::default(),
+    )
+    .await?;
+    Ok(handle)
+}
+
+/// Starts the SOCKS5 relay and also returns its UDP ASSOCIATE context (sink port / limiter).
+async fn start_native_socks5_relay_ctx(
+    upstream_host: String,
+    upstream_port: u16,
+    username: String,
+    password: String,
+    allow_udp: bool,
+    limits: UdpRelayLimits,
+) -> Result<(ProxyTunnelHandle, UdpAssocCtx)> {
     validate_host_str(&upstream_host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = watch::channel(false);
-
-    tokio::spawn(async move {
-        loop {
-            if *rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
-                    let u_host = upstream_host.clone();
-                    let u_user = username.clone();
-                    let u_pass = password.clone();
-                    let mut conn_rx = rx.clone();
-                    tokio::spawn(async move {
-                        if *conn_rx.borrow() {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = conn_rx.changed() => {}
-                            _ = handle_socks5_upstream(client, &u_host, upstream_port, &u_user, &u_pass, allow_udp) => {}
-                        }
-                    });
-                }
-            }
-        }
+    let (tx, rx) = watch::channel(false);
+    let udp = UdpAssocCtx::start(rx.clone(), limits).await?;
+    let upstream = Arc::new(RelayUpstream {
+        host: upstream_host,
+        port: upstream_port,
+        username,
+        password,
     });
 
-    Ok(ProxyTunnelHandle {
-        local_port,
-        shutdown_tx: Some(tx),
-    })
+    let udp_c = udp.clone();
+    let handler = Arc::new(move |client: TcpStream| {
+        let up = upstream.clone();
+        let udp = udp_c.clone();
+        async move {
+            let _ = handle_socks5_upstream(
+                client,
+                &up.host,
+                up.port,
+                &up.username,
+                &up.password,
+                allow_udp,
+                &udp,
+            )
+            .await;
+        }
+    });
+    tokio::spawn(run_relay_accept_loop(listener, rx, "socks5", udp.sink_port, handler));
+
+    Ok((
+        ProxyTunnelHandle {
+            local_port,
+            shutdown_tx: Some(tx),
+        },
+        udp,
+    ))
 }
 
 async fn handle_socks5_upstream(
@@ -656,18 +1319,29 @@ async fn handle_socks5_upstream(
     username: &str,
     password: &str,
     allow_udp: bool,
+    udp: &UdpAssocCtx,
 ) -> Result<()> {
     let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
         .await
         .context("local socks5 handshake timeout")??;
 
-    if req.cmd == 3 && req.raw_request.get(3).copied() == Some(3) {
-        let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        bail!("rejected ATYP=0x03 domain on SOCKS5 UDP ASSOCIATE request");
-    }
-
-    if req.cmd == 3 && !allow_udp {
-        return serve_blackhole_udp_associate(client).await;
+    if req.cmd == 3 {
+        // A client-supplied `ATYP=0x03` DST is only a hint of the client's own UDP source and is
+        // never resolved: blackhole such associations (and every association when UDP relaying
+        // is disabled) instead of replying with an error that triggers direct-UDP fallback.
+        if !allow_udp || req.raw_request.get(3).copied() == Some(3) {
+            return serve_blackhole_udp_associate(client, udp.sink_port).await;
+        }
+        return handle_socks5_udp_associate(
+            client,
+            &req,
+            upstream_host,
+            upstream_port,
+            username,
+            password,
+            udp,
+        )
+        .await;
     }
 
     let clean_host = strip_host_brackets(upstream_host);
@@ -690,121 +1364,6 @@ async fn handle_socks5_upstream(
         return Err(err);
     }
 
-    if req.cmd == 3 {
-        // RFC 1928 UDP ASSOCIATE relay (supports WebRTC-over-SOCKS5 UDP cleanly)
-        upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        let (rep_code, bnd_host, bnd_port, rep_raw) =
-            timeout(Duration::from_secs(15), read_socks5_reply(&mut upstream))
-                .await
-                .context("upstream socks5 UDP ASSOCIATE reply timeout")??;
-        if rep_code != 0 || bnd_port == 0 {
-            // Upstream SOCKS5 is TCP-only (e.g. REP=0x07): blackhole UDP locally instead of returning
-            // an error reply that causes Chromium WebRTC to fall back to direct host UDP STUN!
-            drop(upstream);
-            return serve_blackhole_udp_associate(client).await;
-        }
-
-        // Refuse ATYP=0x03 domain replies on UDP ASSOCIATE so we NEVER perform local host DNS resolution!
-        if rep_raw.get(3).copied() == Some(3) {
-            let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            bail!("refusing local DNS resolution for ATYP=0x03 in upstream UDP ASSOCIATE reply");
-        }
-        let parsed_bnd_ip: IpAddr = match strip_host_brackets(&bnd_host).parse::<IpAddr>() {
-            Ok(ip) => ip,
-            Err(_) => {
-                let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                bail!("upstream UDP ASSOCIATE returned non-IP relay address: {bnd_host}");
-            }
-        };
-        let upstream_udp_target: SocketAddr = if parsed_bnd_ip.is_unspecified() {
-            let peer_ip = upstream.peer_addr()?.ip();
-            SocketAddr::new(peer_ip, bnd_port)
-        } else {
-            SocketAddr::new(parsed_bnd_ip, bnd_port)
-        };
-
-        let local_udp = UdpSocket::bind("127.0.0.1:0").await?;
-        let local_udp_port = local_udp.local_addr()?.port();
-        let bind_addr = if upstream_udp_target.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let upstream_udp = UdpSocket::bind(bind_addr).await?;
-        upstream_udp.connect(upstream_udp_target).await?;
-
-        let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
-        local_rep[8..10].copy_from_slice(&local_udp_port.to_be_bytes());
-        client.write_all(&local_rep).await?;
-
-        let mut c_buf = vec![0u8; 65535];
-        let mut u_buf = vec![0u8; 65535];
-        let mut tcp_c_buf = [0u8; 64];
-        let mut tcp_u_buf = [0u8; 64];
-        // Pre-pin if the client explicitly supplied a concrete loopback UDP port in CMD=0x03,
-        // otherwise permanently pin on the FIRST valid SOCKS5-framed UDP datagram (preventing
-        // loopback UDP reply hijacking / multi-socket corruption).
-        let mut pinned_client_udp: Option<SocketAddr> = if req.port != 0 {
-            req.host
-                .parse::<IpAddr>()
-                .ok()
-                .filter(|ip| ip.is_loopback())
-                .map(|ip| SocketAddr::new(ip, req.port))
-        } else {
-            None
-        };
-
-        loop {
-            tokio::select! {
-                res = local_udp.recv_from(&mut c_buf) => {
-                    match res {
-                        Ok((n, src)) if n > 0 => {
-                            if !is_valid_socks5_udp_datagram(&c_buf[..n]) {
-                                continue;
-                            }
-                            match pinned_client_udp {
-                                None => {
-                                    pinned_client_udp = Some(src);
-                                }
-                                Some(pinned) if pinned != src => {
-                                    continue;
-                                }
-                                Some(_) => {}
-                            }
-                            let _ = upstream_udp.send(&c_buf[..n]).await;
-                        }
-                        Ok(_) => continue,
-                        Err(e) if is_transient_udp_err(&e) => continue,
-                        Err(_) => break,
-                    }
-                }
-                res = upstream_udp.recv(&mut u_buf) => {
-                    match res {
-                        Ok(n) if n > 0 => {
-                            if let Some(dst) = pinned_client_udp {
-                                let _ = local_udp.send_to(&u_buf[..n], dst).await;
-                            }
-                        }
-                        Ok(_) => continue,
-                        Err(e) if is_transient_udp_err(&e) => continue,
-                        Err(_) => break,
-                    }
-                }
-                res = client.read(&mut tcp_c_buf) => {
-                    if !matches!(res, Ok(n) if n > 0) {
-                        break;
-                    }
-                }
-                res = upstream.read(&mut tcp_u_buf) => {
-                    if !matches!(res, Ok(n) if n > 0) {
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
     // Standard TCP CONNECT: forward raw_request verbatim (preserves ATYP=0x03 remote domain, 0 local DNS!)
     upstream.write_all(&req.raw_request).await?;
     let (rep_code, _, _, rep_raw) =
@@ -817,6 +1376,341 @@ async fn handle_socks5_upstream(
     }
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+/// `true` for globally routable unicast addresses (not loopback / private / link-local /
+/// CGNAT / ULA / multicast / broadcast / documentation / unspecified / reserved).
+fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match peer::canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xC0) == 64))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8))
+        }
+    }
+}
+
+/// Choose where the browser's SOCKS5-framed datagrams are sent for an upstream UDP ASSOCIATE
+/// reply `BND.ADDR:BND.PORT` (`upstream_ip` = IP of the upstream SOCKS5 TCP connection):
+/// - `0.0.0.0` / `::` (RFC 1928 practice) => the upstream server's IP;
+/// - multicast / broadcast => the upstream server's IP;
+/// - loopback while the upstream itself is not on loopback => the upstream server's IP
+///   (browser UDP is never sent to a local port chosen by a remote server);
+/// - non-public (private / link-local / CGNAT / ...) while the upstream is public => the upstream
+///   server's IP (NAT'd Dante / 3proxy deployments advertise their internal interface);
+/// - otherwise the advertised `BND.ADDR` (e.g. a LAN proxy advertising another LAN IP).
+fn select_udp_relay_target(bnd_ip: IpAddr, bnd_port: u16, upstream_ip: IpAddr) -> SocketAddr {
+    let bnd = peer::canonical_ip(bnd_ip);
+    let up = peer::canonical_ip(upstream_ip);
+    let use_upstream = bnd.is_unspecified()
+        || bnd.is_multicast()
+        || matches!(bnd, IpAddr::V4(v4) if v4.is_broadcast())
+        || (bnd.is_loopback() && !up.is_loopback())
+        || (!is_public_unicast_ip(bnd) && is_public_unicast_ip(up));
+    SocketAddr::new(if use_upstream { up } else { bnd }, bnd_port)
+}
+
+/// Connect + authenticate to the upstream SOCKS5 server, request `CMD=0x03` and prepare a
+/// connected UDP socket towards its relay address. Any failure is returned as `Err`; the caller
+/// turns it into a local blackhole (never an error reply to the browser).
+async fn establish_upstream_udp_association(
+    upstream_host: &str,
+    upstream_port: u16,
+    username: &str,
+    password: &str,
+) -> Result<(TcpStream, UdpSocket)> {
+    let clean_host = strip_host_brackets(upstream_host);
+    let mut upstream = timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((clean_host, upstream_port)),
+    )
+    .await
+    .context("upstream socks5 connect timeout")??;
+    socks5_upstream_handshake(&mut upstream, username, password).await?;
+    upstream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let (rep_code, bnd_host, bnd_port, rep_raw) = read_socks5_reply(&mut upstream).await?;
+    if rep_code != 0 || bnd_port == 0 {
+        bail!("upstream SOCKS5 refused UDP ASSOCIATE (REP={rep_code}, port={bnd_port})");
+    }
+    // Refuse ATYP=0x03 domain replies on UDP ASSOCIATE so we NEVER perform local host DNS resolution!
+    if rep_raw.get(3).copied() == Some(3) {
+        bail!("upstream UDP ASSOCIATE returned a domain relay address (ATYP=0x03)");
+    }
+    let bnd_ip: IpAddr = strip_host_brackets(&bnd_host)
+        .parse()
+        .map_err(|_| anyhow!("upstream UDP ASSOCIATE returned a non-IP relay address"))?;
+    let upstream_ip = upstream.peer_addr()?.ip();
+    let target = select_udp_relay_target(bnd_ip, bnd_port, upstream_ip);
+    let bind_addr = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let upstream_udp = UdpSocket::bind(bind_addr).await?;
+    upstream_udp.connect(target).await?;
+    Ok((upstream, upstream_udp))
+}
+
+/// Full RFC 1928 UDP ASSOCIATE relay (WebRTC / QUIC over SOCKS5 UDP).
+///
+/// Fail-closed design: the browser ALWAYS gets a success reply backed by a loopback UDP socket
+/// (a dedicated one, or the relay's shared blackhole sink when the session cap is reached).
+/// The upstream association is established in the background; datagrams are buffered until it
+/// is ready. If it fails for any reason (connect / auth / timeout / `REP!=0` / domain `BND` /
+/// local socket errors) or dies mid-session, the session keeps answering the browser and
+/// silently drops its datagrams, so Chromium never falls back to direct host UDP STUN.
+/// The session ends when the browser closes the control connection, after
+/// [`UDP_SESSION_IDLE_TIMEOUT`] without datagrams, or when the relay stops.
+async fn handle_socks5_udp_associate(
+    mut client: TcpStream,
+    req: &Socks5Request,
+    upstream_host: &str,
+    upstream_port: u16,
+    username: &str,
+    password: &str,
+    ctx: &UdpAssocCtx,
+) -> Result<()> {
+    let permit = match ctx.limiter.try_acquire_detailed() {
+        Ok(p) => p,
+        Err(hit) => {
+            // Fail closed (blackhole, never an error reply), but say which cap was hit, once per interval.
+            if let Some(suppressed) = ctx.logs.session_limit.allow(RELAY_WARN_INTERVAL) {
+                match hit {
+                    UdpLimitHit::PerRelay => tracing::warn!(
+                        limit = ctx.limiter.max_per_relay,
+                        suppressed_since_last = suppressed,
+                        "SOCKS5 UDP ASSOCIATE per-profile session limit reached; extra sessions of this profile use the local blackhole sink (WebRTC/QUIC UDP of those sessions is dropped)"
+                    ),
+                    UdpLimitHit::Global => tracing::warn!(
+                        limit = ctx.limiter.max_global,
+                        reserved_per_profile = ctx.limiter.reserved_per_relay,
+                        suppressed_since_last = suppressed,
+                        "SOCKS5 UDP ASSOCIATE process-wide shared session pool exhausted by running profiles; this profile is limited to its reserved sessions and further ones use the local blackhole sink"
+                    ),
+                }
+            }
+            return serve_blackhole_udp_associate(client, ctx.sink_port).await;
+        }
+    };
+    let local_udp = match UdpSocket::bind("127.0.0.1:0").await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(suppressed) = ctx.logs.local_socket.allow(RELAY_WARN_INTERVAL) {
+                tracing::warn!(error = %err, suppressed_since_last = suppressed, "cannot bind loopback UDP relay socket; answering with the local blackhole sink");
+            }
+            drop(permit);
+            return serve_blackhole_udp_associate(client, ctx.sink_port).await;
+        }
+    };
+    let local_udp_port = match local_udp.local_addr() {
+        Ok(a) => a.port(),
+        Err(_) => {
+            drop(local_udp);
+            drop(permit);
+            return serve_blackhole_udp_associate(client, ctx.sink_port).await;
+        }
+    };
+    // Only datagrams from the control client's IP are accepted on the relay socket.
+    let control_ip = client.peer_addr().ok().map(|a| peer::canonical_ip(a.ip()));
+
+    let mut local_rep = [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+    local_rep[8..10].copy_from_slice(&local_udp_port.to_be_bytes());
+    client.write_all(&local_rep).await?;
+
+    let mut setup = Some(Box::pin(timeout(
+        ctx.setup_timeout,
+        establish_upstream_udp_association(upstream_host, upstream_port, username, password),
+    )));
+    let mut up_tcp: Option<TcpStream> = None;
+    let mut up_udp: Option<UdpSocket> = None;
+    let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_bytes = 0usize;
+    let mut rejected_srcs: HashSet<SocketAddr> = HashSet::new();
+    let mut local_broken = false;
+    let mut last_activity = Instant::now();
+    let mut c_buf = vec![0u8; UDP_SESSION_BUF_BYTES];
+    let mut u_buf = vec![0u8; UDP_SESSION_BUF_BYTES];
+    let mut tcp_c_buf = [0u8; 64];
+    let mut tcp_u_buf = [0u8; 64];
+    // Pre-pin if the client explicitly supplied a concrete loopback UDP port in CMD=0x03,
+    // otherwise permanently pin on the FIRST valid SOCKS5-framed UDP datagram from a socket
+    // owned by the current user (preventing loopback UDP reply hijacking / relay theft).
+    let mut pinned_client_udp: Option<SocketAddr> = if req.port != 0 {
+        req.host
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_loopback())
+            .map(|ip| SocketAddr::new(ip, req.port))
+    } else {
+        None
+    };
+
+    loop {
+        let idle_deadline = tokio::time::Instant::from_std(last_activity + ctx.idle_timeout);
+        tokio::select! {
+            res = async {
+                match setup.as_mut() {
+                    Some(f) => f.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                setup = None;
+                match res {
+                    Ok(Ok((tcp, udp))) => {
+                        while let Some(pkt) = pending.pop_front() {
+                            let _ = udp.send(&pkt).await;
+                        }
+                        pending_bytes = 0;
+                        up_tcp = Some(tcp);
+                        up_udp = Some(udp);
+                    }
+                    Ok(Err(err)) => {
+                        ctx.warn_upstream_failure("upstream SOCKS5 UDP ASSOCIATE failed", Some(&err as &dyn std::fmt::Display));
+                        pending.clear();
+                        pending_bytes = 0;
+                    }
+                    Err(_) => {
+                        ctx.warn_upstream_failure("upstream SOCKS5 UDP ASSOCIATE timed out", None);
+                        pending.clear();
+                        pending_bytes = 0;
+                    }
+                }
+            }
+            res = local_udp.recv_from(&mut c_buf) => {
+                match res {
+                    Ok((n, src)) if n > 0 => {
+                        if !is_valid_socks5_udp_datagram(&c_buf[..n]) {
+                            continue;
+                        }
+                        if control_ip.is_some_and(|ip| peer::canonical_ip(src.ip()) != ip) {
+                            continue;
+                        }
+                        match pinned_client_udp {
+                            Some(pinned) if pinned != src => continue,
+                            Some(_) => {}
+                            None => {
+                                if rejected_srcs.contains(&src) {
+                                    continue;
+                                }
+                                // Once the per-session list of rejected sources is full, unknown sources
+                                // are dropped without another owner lookup (bounded work per session).
+                                if rejected_srcs.len() >= UDP_MAX_REJECTED_SOURCES {
+                                    continue;
+                                }
+                                let owner = peer::loopback_udp_peer_owner_async(src).await;
+                                if !owner.is_same_user() {
+                                    rejected_srcs.insert(src);
+                                    if owner == peer::PeerOwner::OtherUser {
+                                        if let Some(suppressed) = ctx.logs.foreign_datagram.allow(RELAY_WARN_INTERVAL) {
+                                            tracing::warn!(
+                                                src_port = src.port(),
+                                                suppressed_since_last = suppressed,
+                                                "dropping SOCKS5 UDP datagram from a loopback socket owned by another OS user"
+                                            );
+                                        }
+                                    } else {
+                                        // No owner row: typically the browser's last datagram, which arrives after
+                                        // its socket was closed (normal at browser shutdown). Dropped, not an attack.
+                                        tracing::debug!(
+                                            src_port = src.port(),
+                                            "dropping SOCKS5 UDP datagram whose source socket has no verifiable owner (already closed?)"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                pinned_client_udp = Some(src);
+                            }
+                        }
+                        last_activity = Instant::now();
+                        if let Some(u) = up_udp.as_ref() {
+                            let _ = u.send(&c_buf[..n]).await;
+                        } else if setup.is_some()
+                            && pending.len() < UDP_PENDING_MAX_PACKETS
+                            && pending_bytes + n <= UDP_PENDING_MAX_BYTES
+                        {
+                            pending_bytes += n;
+                            pending.push_back(c_buf[..n].to_vec());
+                        }
+                        // else: upstream association failed / died => blackhole (drop).
+                    }
+                    Ok(_) => continue,
+                    Err(e) if is_transient_udp_err(&e) => continue,
+                    Err(_) => {
+                        local_broken = true;
+                        break;
+                    }
+                }
+            }
+            res = async {
+                match up_udp.as_ref() {
+                    Some(u) => u.recv(&mut u_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match res {
+                    Ok(n) if n > 0 => {
+                        last_activity = Instant::now();
+                        if let Some(dst) = pinned_client_udp {
+                            let _ = local_udp.send_to(&u_buf[..n], dst).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if is_transient_udp_err(&e) => {}
+                    Err(err) => {
+                        ctx.warn_upstream_failure("upstream SOCKS5 UDP relay socket failed (rest of the session)", Some(&err as &dyn std::fmt::Display));
+                        up_udp = None;
+                        up_tcp = None;
+                    }
+                }
+            }
+            res = async {
+                match up_tcp.as_mut() {
+                    Some(t) => t.read(&mut tcp_u_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !matches!(res, Ok(n) if n > 0) {
+                    ctx.warn_upstream_failure("upstream SOCKS5 UDP association closed (rest of the session)", None);
+                    up_tcp = None;
+                    up_udp = None;
+                }
+            }
+            res = client.read(&mut tcp_c_buf) => {
+                if !matches!(res, Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                tracing::debug!("SOCKS5 UDP ASSOCIATE session idle; tearing it down");
+                break;
+            }
+        }
+    }
+
+    drop(setup);
+    drop(up_tcp);
+    drop(up_udp);
+    if local_broken {
+        // The loopback relay socket failed: keep the browser's control connection open (as a
+        // pure blackhole) rather than closing it, so the browser does not fall back to direct UDP.
+        drop(local_udp);
+        let _ = timeout(ctx.idle_timeout, hold_udp_control_until_closed(&mut client)).await;
+    }
+    drop(permit);
     Ok(())
 }
 
@@ -850,38 +1744,32 @@ async fn start_native_http_relay_with_tls(
     validate_host_str(&upstream_host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = watch::channel(false);
+    let (tx, rx) = watch::channel(false);
+    let sink_port = spawn_udp_blackhole_sink(rx.clone()).await?;
+    let upstream = Arc::new(RelayUpstream {
+        host: upstream_host,
+        port: upstream_port,
+        username,
+        password,
+    });
 
-    tokio::spawn(async move {
-        loop {
-            if *rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
-                    let u_host = upstream_host.clone();
-                    let u_user = username.clone();
-                    let u_pass = password.clone();
-                    let mut conn_rx = rx.clone();
-                    tokio::spawn(async move {
-                        if *conn_rx.borrow() {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = conn_rx.changed() => {}
-                            _ = handle_http_upstream(client, &u_host, upstream_port, &u_user, &u_pass, use_tls) => {}
-                        }
-                    });
-                }
-            }
+    let handler = Arc::new(move |client: TcpStream| {
+        let up = upstream.clone();
+        async move {
+            let _ = handle_http_upstream(
+                client,
+                &up.host,
+                up.port,
+                &up.username,
+                &up.password,
+                use_tls,
+                sink_port,
+            )
+            .await;
         }
     });
+    let kind = if use_tls { "https" } else { "http" };
+    tokio::spawn(run_relay_accept_loop(listener, rx, kind, sink_port, handler));
 
     Ok(ProxyTunnelHandle {
         local_port,
@@ -889,7 +1777,7 @@ async fn start_native_http_relay_with_tls(
     })
 }
 
-/// Fast prefix check so a TLS ClientHello (`0x16 0x03 ...`) or other binary protocol on a
+// Fast prefix check so a TLS ClientHello (`0x16 0x03 ...`) or other binary protocol on a
 /// 403-rejected non-443 port fails immediately instead of stalling 15s waiting for `\r\n\r\n`.
 fn looks_like_http_method_prefix(buf: &[u8]) -> bool {
     const METHODS: &[&[u8]] = &[
@@ -1413,18 +2301,22 @@ async fn handle_http_upstream(
     username: &str,
     password: &str,
     use_tls: bool,
+    udp_sink_port: u16,
 ) -> Result<()> {
     let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
         .await
         .context("local socks5 handshake timeout")??;
     if req.cmd == 3 {
-        return serve_blackhole_udp_associate(client).await;
+        return serve_blackhole_udp_associate(client, udp_sink_port).await;
     }
     if req.cmd != 1 {
         let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         return Ok(());
     }
-    if validate_host_str(&req.host).is_err() {
+    // Browsers accept `_` in labels and absolute FQDNs with a trailing dot: forward them like a
+    // direct HTTP proxy connection would (still rejecting anything that could inject into the
+    // CONNECT request line).
+    if !is_valid_connect_target_host(&req.host) {
         let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         bail!("rejected unsafe CONNECT target host");
     }
@@ -1533,7 +2425,8 @@ async fn handle_http_upstream(
 /// and SSH host key verification (known_hosts + TOFU pinning + optional strict mode / explicit fingerprints).
 static SSH_KNOWN_HOSTS_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static SSH_KNOWN_HOSTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static SSH_PINNED_KEYS_MEM: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// In-memory TOFU pins: canonical host token -> `(key_type, SHA256 fingerprint)` entries.
+static SSH_PINNED_KEYS_MEM: OnceLock<Mutex<HashMap<String, Vec<(String, String)>>>> = OnceLock::new();
 
 /// Configure the persistent `ssh_known_hosts` file path used by Kameleo's SSH proxy verifier.
 pub fn set_ssh_known_hosts_path(path: PathBuf) {
@@ -1603,53 +2496,305 @@ fn ssh_known_hosts_line_matches_host(hosts_field: &str, canonical: &str, clean_h
     false
 }
 
-/// Inspect a `known_hosts` file for entries matching `(host, port)`.
-/// Returns:
-/// - `Some(true)` if an entry matches both host and key fingerprint
-/// - `Some(false)` if an entry exists for this host with a DIFFERENT key (MITM / key rotation!)
-/// - `None` if this host has no entry in the file
-fn lookup_host_in_known_hosts_file(path: &Path, host: &str, port: u16, presented_fp: &str) -> Option<bool> {
-    let content = std::fs::read_to_string(path).ok()?;
+/// Normalize an SSH key / signature algorithm name to the public-key type family written in
+/// `known_hosts` (`rsa-sha2-256` / `rsa-sha2-512` / `ssh-rsa` are all RSA keys; OpenSSH
+/// certificate suffixes are stripped).
+fn ssh_key_family(key_type: &str) -> String {
+    let k = key_type.trim().to_ascii_lowercase();
+    let k = k
+        .strip_suffix("-cert-v01@openssh.com")
+        .map(str::to_string)
+        .unwrap_or(k);
+    match k.as_str() {
+        "rsa-sha2-256" | "rsa-sha2-512" | "ssh-rsa" => "ssh-rsa".to_string(),
+        _ => k,
+    }
+}
+
+/// Placeholder key type written by older TOFU pins when the key type was unknown: it matches
+/// any presented key type (fingerprint comparison only).
+const SSH_ANY_KEY_TYPE: &str = "ssh-key";
+
+/// Result of looking a presented host key up in one `known_hosts` source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KnownHostsLookup {
+    /// No usable entry for this host.
+    NoEntry,
+    /// An entry for this host matches the presented key.
+    Match,
+    /// The host has an entry of the SAME key type with a different key (MITM / key rotation).
+    Mismatch,
+    /// The host is only known with OTHER key types (listed); not evidence of MITM.
+    OtherTypesOnly(Vec<String>),
+    /// The presented key is marked `@revoked`.
+    Revoked,
+}
+
+/// One parsed `known_hosts` line: optional `@marker`, host patterns, key type, key data
+/// (base64 OpenSSH blob, or `SHA256:` fingerprint for Kameleo's own TOFU file).
+struct KnownHostsLine<'a> {
+    marker: Option<&'a str>,
+    hosts: &'a str,
+    key_type: &'a str,
+    key_data: &'a str,
+}
+
+fn parse_known_hosts_line(raw: &str) -> Option<KnownHostsLine<'_>> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let (marker, hosts) = if first.starts_with('@') {
+        (Some(first), parts.next()?)
+    } else {
+        (None, first)
+    };
+    let key_type = parts.next()?;
+    let key_data = parts.next()?;
+    Some(KnownHostsLine {
+        marker,
+        hosts,
+        key_type,
+        key_data,
+    })
+}
+
+/// Does a `known_hosts` key (OpenSSH blob or stored fingerprint) equal the presented key?
+fn known_hosts_key_matches(key_type: &str, key_data: &str, presented_fp: &str) -> bool {
+    if key_data == presented_fp {
+        return true;
+    }
+    let openssh_str = format!("{key_type} {key_data}");
+    russh::keys::ssh_key::PublicKey::from_openssh(&openssh_str)
+        .map(|pk| {
+            pk.fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+                .to_string()
+                == presented_fp
+        })
+        .unwrap_or(false)
+}
+
+/// Inspect `known_hosts` content for the presented `(key_type, fingerprint)` of `(host, port)`.
+/// - `@revoked` lines whose key equals the presented key => `Revoked` (for any host: a revoked
+///   key must never be accepted), regardless of other matching lines;
+/// - `@cert-authority` (and unknown markers) are ignored: they never vouch for a plain host key
+///   and never count as "host known";
+/// - otherwise `Match` > `Mismatch` (same key type, different key) > `OtherTypesOnly` > `NoEntry`.
+fn lookup_known_hosts_content(
+    content: &str,
+    host: &str,
+    port: u16,
+    presented_type: &str,
+    presented_fp: &str,
+) -> KnownHostsLookup {
     let canonical = canonical_ssh_host_token(host, port);
     let clean_host = strip_host_brackets(host).trim().to_ascii_lowercase();
-    let mut saw_host = false;
+    let presented_family = ssh_key_family(presented_type);
+    let presented_any = presented_family.is_empty() || presented_family == SSH_ANY_KEY_TYPE;
+    let mut matched = false;
+    let mut same_type_mismatch = false;
+    let mut other_types: Vec<String> = Vec::new();
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+        let Some(line) = parse_known_hosts_line(raw_line) else { continue };
+        match line.marker {
+            Some(m) if m.eq_ignore_ascii_case("@revoked") => {
+                if known_hosts_key_matches(line.key_type, line.key_data, presented_fp) {
+                    return KnownHostsLookup::Revoked;
+                }
+                continue;
+            }
+            Some(_) => continue,
+            None => {}
+        }
+        if !ssh_known_hosts_line_matches_host(line.hosts, &canonical, &clean_host, port) {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let Some(hosts_field) = parts.next() else { continue };
-        let Some(key_type) = parts.next() else { continue };
-        let Some(key_data) = parts.next() else { continue };
-        if !ssh_known_hosts_line_matches_host(hosts_field, &canonical, &clean_host, port) {
+        if known_hosts_key_matches(line.key_type, line.key_data, presented_fp) {
+            matched = true;
             continue;
         }
-        saw_host = true;
-        if key_data == presented_fp {
-            return Some(true);
+        let family = ssh_key_family(line.key_type);
+        if presented_any || family == SSH_ANY_KEY_TYPE || family == presented_family {
+            same_type_mismatch = true;
+        } else if !other_types.iter().any(|t| t == line.key_type) {
+            other_types.push(line.key_type.to_string());
         }
-        // Standard OpenSSH known_hosts stores base64 public key blob; parse and compute SHA256 fingerprint
-        let openssh_str = format!("{key_type} {key_data}");
-        if let Ok(pk) = russh::keys::ssh_key::PublicKey::from_openssh(&openssh_str) {
-            let stored_fp = pk
-                .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
-                .to_string();
-            if stored_fp == presented_fp {
-                return Some(true);
+    }
+    if matched {
+        KnownHostsLookup::Match
+    } else if same_type_mismatch {
+        KnownHostsLookup::Mismatch
+    } else if !other_types.is_empty() {
+        KnownHostsLookup::OtherTypesOnly(other_types)
+    } else {
+        KnownHostsLookup::NoEntry
+    }
+}
+
+/// Read a `known_hosts` file as raw bytes and decode it lossily, so a single non-UTF-8 byte
+/// (e.g. a GBK / ANSI comment saved by Notepad) only affects its own line instead of making
+/// the whole file look empty. Returns `Ok(None)` when the file does not exist.
+fn read_known_hosts_file(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Key types recorded for `(host, port)` in `known_hosts` content (non-revoked, non-CA lines).
+fn known_host_key_types_in(content: &str, host: &str, port: u16, out: &mut Vec<String>) {
+    let canonical = canonical_ssh_host_token(host, port);
+    let clean_host = strip_host_brackets(host).trim().to_ascii_lowercase();
+    for raw_line in content.lines() {
+        let Some(line) = parse_known_hosts_line(raw_line) else { continue };
+        if line.marker.is_some()
+            || !ssh_known_hosts_line_matches_host(line.hosts, &canonical, &clean_host, port)
+        {
+            continue;
+        }
+        let kt = line.key_type.trim();
+        if kt.is_empty() || ssh_key_family(kt) == SSH_ANY_KEY_TYPE {
+            continue;
+        }
+        if !out.iter().any(|t| t == kt) {
+            out.push(kt.to_string());
+        }
+    }
+}
+
+fn ssh_pinned_keys_mem() -> &'static Mutex<HashMap<String, Vec<(String, String)>>> {
+    SSH_PINNED_KEYS_MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// In-memory TOFU pins for `canonical` rendered as `known_hosts` content.
+fn ssh_pinned_keys_mem_content(canonical: &str) -> String {
+    let guard = ssh_pinned_keys_mem()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(canonical)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|(kt, fp)| format!("{canonical} {kt} {fp}\n"))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+/// Every key type `known_hosts` sources record for `(host, port)`, used to prefer those host
+/// key algorithms during SSH negotiation (like OpenSSH does).
+fn ssh_known_host_key_types(host: &str, port: u16, known_hosts_override: Option<&Path>) -> Vec<String> {
+    let mut out = Vec::new();
+    if known_hosts_override.is_none() {
+        if let Some(p) = user_openssh_known_hosts_path() {
+            if let Ok(Some(c)) = read_known_hosts_file(&p) {
+                known_host_key_types_in(&c, host, port, &mut out);
             }
         }
     }
-    if saw_host {
-        Some(false)
-    } else {
-        None
+    let kh_path = known_hosts_override
+        .map(Path::to_path_buf)
+        .or_else(default_kameleo_ssh_known_hosts_path);
+    if let Some(p) = kh_path {
+        if let Ok(Some(c)) = read_known_hosts_file(&p) {
+            known_host_key_types_in(&c, host, port, &mut out);
+        }
+    }
+    if known_hosts_override.is_none() {
+        let canonical = canonical_ssh_host_token(host, port);
+        known_host_key_types_in(&ssh_pinned_keys_mem_content(&canonical), host, port, &mut out);
+    }
+    out
+}
+
+/// russh host-key algorithm preference with every algorithm whose key type is already known for
+/// the host moved to the front (default order otherwise kept), so a server that has both an
+/// ed25519 and the known ecdsa / rsa key presents the known one instead of tripping a
+/// "key changed" rejection.
+fn preferred_host_key_algorithms(known_types: &[String]) -> Vec<russh::keys::Algorithm> {
+    let default: Vec<russh::keys::Algorithm> = russh::Preferred::DEFAULT.key.to_vec();
+    if known_types.is_empty() {
+        return default;
+    }
+    let known: HashSet<String> = known_types.iter().map(|t| ssh_key_family(t)).collect();
+    let (mut first, rest): (Vec<_>, Vec<_>) = default
+        .into_iter()
+        .partition(|a| known.contains(&ssh_key_family(a.as_str())));
+    first.extend(rest);
+    first
+}
+
+/// Outcome of SSH host key verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SshHostKeyVerdict {
+    /// Matches a `known_hosts` entry / pinned key / explicit allowlist.
+    Trusted,
+    /// Unknown host, accepted and pinned (TOFU).
+    PinnedNew,
+    /// Malformed host / fingerprint / key type input.
+    Invalid,
+    /// `KAMELEO_SSH_TRUSTED_FINGERPRINTS` is set and does not contain the key.
+    NotAllowlisted,
+    /// Same key type recorded for this host with a different key.
+    Mismatch,
+    /// The presented key is `@revoked`.
+    Revoked,
+    /// The host is known only with other key types and the server offered none of them.
+    OtherTypesOnly(Vec<String>),
+    /// Unknown host in strict mode.
+    UnknownStrict,
+    /// A `known_hosts` file exists but could not be read (fail closed).
+    Unreadable(String),
+}
+
+impl SshHostKeyVerdict {
+    fn accepted(&self) -> bool {
+        matches!(self, SshHostKeyVerdict::Trusted | SshHostKeyVerdict::PinnedNew)
+    }
+
+    /// Human-readable rejection reason (contains no secrets).
+    fn rejection_message(&self, host: &str, port: u16, key_type: &str, fingerprint: &str) -> String {
+        let target = format_host_port(host, port);
+        match self {
+            SshHostKeyVerdict::Trusted | SshHostKeyVerdict::PinnedNew => {
+                format!("SSH host key for {target} accepted")
+            }
+            SshHostKeyVerdict::Invalid => {
+                format!("SSH host key verification failed for {target}: malformed host or key data")
+            }
+            SshHostKeyVerdict::NotAllowlisted => format!(
+                "SSH host key verification failed for {target}: {key_type} key {fingerprint} is not in KAMELEO_SSH_TRUSTED_FINGERPRINTS"
+            ),
+            SshHostKeyVerdict::Mismatch => format!(
+                "SSH host key verification failed for {target}: the server presented a {key_type} key ({fingerprint}) that does NOT match the {key_type} key recorded in known_hosts (possible man-in-the-middle attack or host key rotation). Refusing to connect"
+            ),
+            SshHostKeyVerdict::Revoked => format!(
+                "SSH host key verification failed for {target}: the server presented a {key_type} key ({fingerprint}) that is marked @revoked in known_hosts. Refusing to connect"
+            ),
+            SshHostKeyVerdict::OtherTypesOnly(types) => format!(
+                "SSH host key verification failed for {target}: known_hosts only lists {} key(s) for this host, but the server did not offer any of those key types (it presented {key_type} {fingerprint}). Verify the server's {key_type} host key out of band and add it to known_hosts",
+                types.join(", ")
+            ),
+            SshHostKeyVerdict::UnknownStrict => format!(
+                "SSH host key verification failed for {target}: host is not in known_hosts and strict host key checking is enabled ({key_type} {fingerprint})"
+            ),
+            SshHostKeyVerdict::Unreadable(path) => format!(
+                "SSH host key verification failed for {target}: cannot read known_hosts file {path}; refusing to connect"
+            ),
+        }
     }
 }
 
 /// Verify an SSH server host key against explicit trusted fingerprints, OpenSSH `~/.ssh/known_hosts`,
 /// Kameleo's persisted `ssh_known_hosts`, and in-memory TOFU pin table.
-/// - Mismatched key for any previously known host is ALWAYS rejected (`Ok(false)`), blocking MITM.
+/// - Mismatched key of the SAME key type for a previously known host is ALWAYS rejected (`Ok(false)`),
+///   blocking MITM; a key marked `@revoked` is always rejected.
+/// - A host known only with other key types is rejected (host key algorithm negotiation already
+///   prefers the known types, so reaching this means the server cannot offer any of them).
 /// - Unknown hosts are rejected in strict mode (`strict=true` or `KAMELEO_SSH_STRICT_HOST_KEY=1`),
 ///   or pinned via TOFU (memory + disk) in default interactive mode so subsequent connections enforce exact match.
 pub fn verify_or_pin_ssh_host_key(
@@ -1660,6 +2805,17 @@ pub fn verify_or_pin_ssh_host_key(
     strict: bool,
     known_hosts_override: Option<&Path>,
 ) -> Result<bool> {
+    Ok(evaluate_ssh_host_key(host, port, key_type, fingerprint, strict, known_hosts_override).accepted())
+}
+
+fn evaluate_ssh_host_key(
+    host: &str,
+    port: u16,
+    key_type: &str,
+    fingerprint: &str,
+    strict: bool,
+    known_hosts_override: Option<&Path>,
+) -> SshHostKeyVerdict {
     let host_t = host.trim();
     let fp = fingerprint.trim();
     let clean_kt = key_type.trim();
@@ -1669,7 +2825,7 @@ pub fn verify_or_pin_ssh_host_key(
         || fp.chars().any(|c| c.is_control() || c.is_whitespace())
         || clean_kt.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Ok(false);
+        return SshHostKeyVerdict::Invalid;
     }
 
     // 1. Optional explicit pinned fingerprint allowlist (`KAMELEO_SSH_TRUSTED_FINGERPRINTS=SHA256:...,SHA256:...`)
@@ -1680,7 +2836,11 @@ pub fn verify_or_pin_ssh_host_key(
             .filter(|s| !s.is_empty())
             .collect();
         if !items.is_empty() {
-            return Ok(items.iter().any(|allowed| *allowed == fp));
+            return if items.iter().any(|allowed| *allowed == fp) {
+                SshHostKeyVerdict::Trusted
+            } else {
+                SshHostKeyVerdict::NotAllowlisted
+            };
         }
     }
 
@@ -1689,33 +2849,63 @@ pub fn verify_or_pin_ssh_host_key(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    // 2. Check user's OpenSSH ~/.ssh/known_hosts first when no explicit override file was given
+    // 2. Collect lookups in precedence order: user's OpenSSH ~/.ssh/known_hosts (only when no
+    //    explicit override file was given), Kameleo's persistent ssh_known_hosts, in-memory pins.
+    let mut lookups: Vec<KnownHostsLookup> = Vec::new();
     if known_hosts_override.is_none() {
         if let Some(openssh_kh) = user_openssh_known_hosts_path() {
-            if let Some(matched) = lookup_host_in_known_hosts_file(&openssh_kh, host, port, fp) {
-                return Ok(matched);
+            match read_known_hosts_file(&openssh_kh) {
+                Ok(Some(content)) => {
+                    lookups.push(lookup_known_hosts_content(&content, host, port, clean_kt, fp))
+                }
+                Ok(None) => {}
+                Err(_) => return SshHostKeyVerdict::Unreadable(openssh_kh.display().to_string()),
             }
         }
     }
-
-    // 3. Check Kameleo's persistent ssh_known_hosts file
     let kh_path_owned = known_hosts_override
         .map(Path::to_path_buf)
         .or_else(default_kameleo_ssh_known_hosts_path);
     if let Some(ref kh_path) = kh_path_owned {
-        if let Some(matched) = lookup_host_in_known_hosts_file(kh_path, host, port, fp) {
-            return Ok(matched);
+        match read_known_hosts_file(kh_path) {
+            Ok(Some(content)) => {
+                lookups.push(lookup_known_hosts_content(&content, host, port, clean_kt, fp))
+            }
+            Ok(None) => {}
+            Err(_) => return SshHostKeyVerdict::Unreadable(kh_path.display().to_string()),
+        }
+    }
+    let canonical = canonical_ssh_host_token(host, port);
+    if known_hosts_override.is_none() {
+        let mem = ssh_pinned_keys_mem_content(&canonical);
+        if !mem.is_empty() {
+            lookups.push(lookup_known_hosts_content(&mem, host, port, clean_kt, fp));
         }
     }
 
-    // 4. Check in-memory TOFU pin table (only when using default store, not an isolated override path)
-    let canonical = canonical_ssh_host_token(host, port);
-    if known_hosts_override.is_none() {
-        let mem = SSH_PINNED_KEYS_MEM.get_or_init(|| Mutex::new(HashMap::new()));
-        let guard = mem.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing_fp) = guard.get(&canonical) {
-            return Ok(existing_fp == fp);
+    // 3. A revoked key is rejected no matter what any other source says.
+    if lookups.iter().any(|l| *l == KnownHostsLookup::Revoked) {
+        return SshHostKeyVerdict::Revoked;
+    }
+    // 4. First source with an entry of the presented key type decides; sources that only know
+    //    other key types are remembered (a later source may still have pinned this key type).
+    let mut other_types: Vec<String> = Vec::new();
+    for lookup in &lookups {
+        match lookup {
+            KnownHostsLookup::Match => return SshHostKeyVerdict::Trusted,
+            KnownHostsLookup::Mismatch => return SshHostKeyVerdict::Mismatch,
+            KnownHostsLookup::OtherTypesOnly(types) => {
+                for t in types {
+                    if !other_types.contains(t) {
+                        other_types.push(t.clone());
+                    }
+                }
+            }
+            KnownHostsLookup::NoEntry | KnownHostsLookup::Revoked => {}
         }
+    }
+    if !other_types.is_empty() {
+        return SshHostKeyVerdict::OtherTypesOnly(other_types);
     }
 
     // 5. Host never seen before: enforce strict mode or perform TOFU pin
@@ -1723,9 +2913,10 @@ pub fn verify_or_pin_ssh_host_key(
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     if strict || env_strict {
-        return Ok(false);
+        return SshHostKeyVerdict::UnknownStrict;
     }
 
+    let kt = if clean_kt.is_empty() { SSH_ANY_KEY_TYPE } else { clean_kt };
     if let Some(ref kh_path) = kh_path_owned {
         if let Some(parent) = kh_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1736,29 +2927,41 @@ pub fn verify_or_pin_ssh_host_key(
             .open(kh_path)
         {
             use std::io::Write;
-            let clean_kt = key_type.trim();
-            let kt = if clean_kt.is_empty() { "ssh-key" } else { clean_kt };
             let _ = writeln!(f, "{canonical} {kt} {fp}");
         }
     }
     if known_hosts_override.is_none() {
-        let mem = SSH_PINNED_KEYS_MEM.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = mem.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(canonical, fp.to_string());
+        let mut guard = ssh_pinned_keys_mem()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = guard.entry(canonical).or_default();
+        if !entries.iter().any(|(k, f)| k == kt && f == fp) {
+            entries.push((kt.to_string(), fp.to_string()));
+        }
     }
-    Ok(true)
+    SshHostKeyVerdict::PinnedNew
 }
 
 struct KameleoSshHandler {
     host: String,
     port: u16,
+    known_hosts_override: Option<PathBuf>,
+    /// Why the host key was rejected (surfaced instead of russh's generic `UnknownKey`).
+    rejection: Arc<Mutex<Option<String>>>,
 }
 
 impl KameleoSshHandler {
-    fn new(host: &str, port: u16) -> Self {
+    fn new(
+        host: &str,
+        port: u16,
+        known_hosts_override: Option<PathBuf>,
+        rejection: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             host: strip_host_brackets(host).trim().to_string(),
             port,
+            known_hosts_override,
+            rejection,
         }
     }
 }
@@ -1775,7 +2978,22 @@ impl russh::client::Handler for KameleoSshHandler {
             .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
             .to_string();
         let kt = server_public_key.algorithm().as_str().to_string();
-        Ok(verify_or_pin_ssh_host_key(&self.host, self.port, &kt, &fp, false, None).unwrap_or(false))
+        let verdict = evaluate_ssh_host_key(
+            &self.host,
+            self.port,
+            &kt,
+            &fp,
+            false,
+            self.known_hosts_override.as_deref(),
+        );
+        if !verdict.accepted() {
+            let msg = verdict.rejection_message(&self.host, self.port, &kt, &fp);
+            tracing::warn!("{msg}");
+            if let Ok(mut g) = self.rejection.lock() {
+                *g = Some(msg);
+            }
+        }
+        Ok(verdict.accepted())
     }
 }
 
@@ -1786,23 +3004,50 @@ async fn connect_ssh_session(
     password: &str,
     timeout_dur: Duration,
 ) -> Result<russh::client::Handle<KameleoSshHandler>> {
+    connect_ssh_session_with_known_hosts(ssh_host, ssh_port, username, password, timeout_dur, None).await
+}
+
+async fn connect_ssh_session_with_known_hosts(
+    ssh_host: &str,
+    ssh_port: u16,
+    username: &str,
+    password: &str,
+    timeout_dur: Duration,
+    known_hosts_override: Option<PathBuf>,
+) -> Result<russh::client::Handle<KameleoSshHandler>> {
+    let clean_host = strip_host_brackets(ssh_host);
+    // Prefer host key algorithms whose key type known_hosts already records for this host.
+    let known_types = ssh_known_host_key_types(clean_host, ssh_port, known_hosts_override.as_deref());
+    let mut preferred = russh::Preferred::default();
+    preferred.key = std::borrow::Cow::Owned(preferred_host_key_algorithms(&known_types));
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 3,
+        preferred,
         ..Default::default()
     });
-    let clean_host = strip_host_brackets(ssh_host);
-    let mut session = timeout(
+    let rejection: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let connect_res = timeout(
         timeout_dur,
         russh::client::connect(
             config,
             (clean_host, ssh_port),
-            KameleoSshHandler::new(clean_host, ssh_port),
+            KameleoSshHandler::new(clean_host, ssh_port, known_hosts_override, rejection.clone()),
         ),
     )
     .await
-    .context("SSH TCP/handshake timed out")??;
+    .context("SSH TCP/handshake timed out")?;
+    let mut session = match connect_res {
+        Ok(s) => s,
+        Err(err) => {
+            let reason = rejection.lock().ok().and_then(|g| g.clone());
+            if let Some(msg) = reason {
+                bail!("{msg}");
+            }
+            return Err(err.into());
+        }
+    };
 
     let auth_ok = timeout(timeout_dur, async {
         if !password.is_empty() {
@@ -1917,37 +3162,19 @@ pub async fn start_native_ssh_socks5_relay(
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();
-    let (tx, mut rx) = watch::channel(false);
+    let (tx, rx) = watch::channel(false);
+    let sink_port = spawn_udp_blackhole_sink(rx.clone()).await?;
 
-    tokio::spawn(async move {
-        loop {
-            if *rx.borrow() {
-                pool.disconnect().await;
-                break;
-            }
-            tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        pool.disconnect().await;
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
-                    let pool_c = pool.clone();
-                    let mut conn_rx = rx.clone();
-                    tokio::spawn(async move {
-                        if *conn_rx.borrow() {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = conn_rx.changed() => {}
-                            _ = handle_ssh_socks5_client(client, pool_c) => {}
-                        }
-                    });
-                }
-            }
+    let pool_c = pool.clone();
+    let handler = Arc::new(move |client: TcpStream| {
+        let pool = pool_c.clone();
+        async move {
+            let _ = handle_ssh_socks5_client(client, pool, sink_port).await;
         }
+    });
+    tokio::spawn(async move {
+        run_relay_accept_loop(listener, rx, "ssh", sink_port, handler).await;
+        pool.disconnect().await;
     });
 
     Ok(ProxyTunnelHandle {
@@ -1959,12 +3186,13 @@ pub async fn start_native_ssh_socks5_relay(
 async fn handle_ssh_socks5_client(
     mut client: TcpStream,
     pool: Arc<SshSessionPool>,
+    udp_sink_port: u16,
 ) -> Result<()> {
     let req = timeout(Duration::from_secs(15), accept_local_socks5_request(&mut client))
         .await
         .context("local socks5 handshake timeout")??;
     if req.cmd == 3 {
-        return serve_blackhole_udp_associate(client).await;
+        return serve_blackhole_udp_associate(client, udp_sink_port).await;
     }
     if req.cmd != 1 {
         let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
@@ -2466,47 +3694,12 @@ fn sanitize_geo_text(raw: &str, max_len: usize) -> String {
         .to_string()
 }
 
-/// Strictly validate an IANA timezone identifier (e.g. `America/New_York`, `Europe/London`, `UTC`).
+/// `true` when `tz` is a time zone of the bundled tzdata list ([`tzdb::canonical_iana_timezone`], matched
+/// case-insensitively). This is the same single validator the profile store and the runtime use; there is
+/// no separate syntactic check any more (that one was case-sensitive and accepted `Etc/Unknown` or
+/// `America/Anything`).
 pub fn is_valid_iana_timezone(tz: &str) -> bool {
-    let t = tz.trim();
-    if t.is_empty() || t.len() > 64 || t.contains("..") {
-        return false;
-    }
-    if !t
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
-    {
-        return false;
-    }
-    if t.starts_with('/') || t.ends_with('/') || t.contains("//") {
-        return false;
-    }
-    if matches!(t, "UTC" | "GMT" | "EST" | "CST" | "MST" | "PST" | "CET" | "EET" | "WET" | "HST") {
-        return true;
-    }
-    let parts: Vec<&str> = t.split('/').collect();
-    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
-        return false;
-    }
-    matches!(
-        parts[0],
-        "Africa"
-            | "America"
-            | "Antarctica"
-            | "Arctic"
-            | "Asia"
-            | "Atlantic"
-            | "Australia"
-            | "Brazil"
-            | "Canada"
-            | "Chile"
-            | "Etc"
-            | "Europe"
-            | "Indian"
-            | "Mexico"
-            | "Pacific"
-            | "US"
-    )
+    tzdb::is_known_iana_timezone(tz)
 }
 
 fn json_val_to_f64(v: &Value) -> Option<f64> {
@@ -2546,8 +3739,10 @@ fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    // Never invent a country: a response without a country code is a failed lookup (the caller
+    // tries the next provider) instead of silently becoming a US identity.
     let country_code = if cc_raw.is_empty() {
-        "US".to_string()
+        bail!("GeoIP JSON missing countryCode");
     } else if cc_raw.len() == 2 && cc_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
         cc_raw.to_ascii_uppercase()
     } else {
@@ -2578,12 +3773,19 @@ fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
                 .or_else(|| tz.get("id").and_then(Value::as_str).map(String::from))
         })
         .unwrap_or_default();
+    // Never invent a timezone (previously America/New_York): missing => failed lookup. The answer is
+    // checked against the one bundled tzdata list (case-insensitively) and stored in its canonical
+    // spelling (`europe/kyiv` -> `Europe/Kyiv`); an unknown id (`Etc/Unknown`, `Mars/Base`, `Factory`)
+    // rejects this provider's answer (the next provider is tried) and the error names the id.
     let timezone = if tz_raw.trim().is_empty() {
-        "America/New_York".to_string()
-    } else if is_valid_iana_timezone(&tz_raw) {
-        tz_raw.trim().to_string()
+        bail!("GeoIP JSON missing timezone");
+    } else if let Some(canon) = tzdb::canonical_iana_timezone(&tz_raw) {
+        canon.to_string()
     } else {
-        bail!("GeoIP JSON returned invalid IANA timezone");
+        bail!(
+            "GeoIP JSON returned the unknown timezone {:?} (not an IANA time zone)",
+            sanitize_geo_text(&tz_raw, 64)
+        );
     };
 
     let latitude = match v.get("lat").or_else(|| v.get("latitude")) {
@@ -2595,7 +3797,8 @@ fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
             }
             lat
         }
-        _ => 40.7128,
+        // Never invent coordinates (previously New York): missing => failed lookup.
+        _ => bail!("GeoIP JSON missing latitude"),
     };
     let longitude = match v.get("lon").or_else(|| v.get("longitude")) {
         Some(raw) if !raw.is_null() => {
@@ -2606,7 +3809,7 @@ fn parse_geo_json(v: &Value, latency_ms: f64) -> Result<ProxyGeoInfo> {
             }
             lon
         }
-        _ => -74.0060,
+        _ => bail!("GeoIP JSON missing longitude"),
     };
 
     let isp = sanitize_geo_text(
@@ -3028,14 +4231,20 @@ pub async fn test_proxy_connection_full(
                 // Drop initial probe TCP socket and perform a REAL SSH v2 KEX + authentication handshake via `russh`
                 // so wrong credentials or banner-only endpoints NEVER report `ok: true`.
                 drop(stream);
+                let known_types = ssh_known_host_key_types(clean_host, port, None);
+                let mut preferred = russh::Preferred::default();
+                preferred.key =
+                    std::borrow::Cow::Owned(preferred_host_key_algorithms(&known_types));
                 let config = Arc::new(russh::client::Config {
                     inactivity_timeout: Some(dur),
+                    preferred,
                     ..Default::default()
                 });
+                let rejection: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let mut sess = match russh::client::connect(
                     config,
                     resolved,
-                    KameleoSshHandler::new(clean_host, port),
+                    KameleoSshHandler::new(clean_host, port, None, rejection.clone()),
                 )
                 .await
                 {
@@ -3048,10 +4257,14 @@ pub async fn test_proxy_connection_full(
                         s
                     }
                     Err(err) => {
+                        let reason = rejection.lock().ok().and_then(|g| g.clone());
                         steps.push(DiagnosticStep {
                             step: "ssh_handshake".into(),
                             ok: false,
-                            detail: format!("SSH handshake failed: {err}"),
+                            detail: match reason {
+                                Some(msg) => msg,
+                                None => format!("SSH handshake failed: {err}"),
+                            },
                         });
                         return Ok(false);
                     }
@@ -3156,6 +4369,13 @@ pub async fn test_proxy_connection_full(
         steps,
     }
 }
+
+#[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
+mod repair_tests;
+#[cfg(test)]
+mod geoip_tz_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3778,7 +4998,12 @@ mod tests {
         ctrl_bad.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
         let mut rep_bad = [0u8; 10];
         ctrl_bad.read_exact(&mut rep_bad).await.unwrap();
-        assert_eq!(rep_bad[1], 8, "ATYP=0x03 UDP reply must be rejected with REP=0x08");
+        // proxy#0: an ATYP=0x03 upstream UDP reply is never resolved; the browser now gets a
+        // SUCCESS reply backed by a local blackhole (an error reply would make Chromium fall
+        // back to direct host UDP STUN).
+        assert_eq!(rep_bad[1], 0, "ATYP=0x03 UDP reply must be blackholed with REP=0x00");
+        assert_eq!(&rep_bad[4..8], &[127, 0, 0, 1]);
+        assert_ne!(u16::from_be_bytes([rep_bad[8], rep_bad[9]]), 0);
         bad_relay.stop();
 
         // 2. UDP client peer pinning: second local socket CANNOT hijack replies from pinned client!

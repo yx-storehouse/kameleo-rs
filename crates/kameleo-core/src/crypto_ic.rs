@@ -151,7 +151,37 @@ pub fn warm_cdb_caches(c_db_path: &Path) -> (usize, usize) {
     (visitors, canvases)
 }
 
+/// Profile JSON key holding the stable Intelligent Canvas seed of a profile identity.
+pub const CANVAS_SEED_KEY: &str = "canvasSeed";
+
+/// Validate a stored `canvasSeed`: non-empty after trimming, at most 128 bytes, no control characters.
+/// Returns the trimmed seed, or `None` when the value must be ignored.
+pub fn sanitize_canvas_seed(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Seed to feed into [`build_intelligent_canvas_dict`] for `profile`.
+///
+/// A profile carries a stored `canvasSeed` once it has been moved between installations
+/// (`.kprofile.zip` import, legacy Workspace import, ID migration) so its canvas output stays
+/// identical even though it received a new profile ID. Every other profile falls back to its
+/// own `profile_id`, which keeps existing profiles' canvas output unchanged.
+/// `duplicate` deliberately does NOT carry the seed over: a duplicate is a new identity.
+pub fn canvas_seed_for(profile: &serde_json::Value, profile_id: &str) -> String {
+    profile
+        .get(CANVAS_SEED_KEY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(sanitize_canvas_seed)
+        .unwrap_or_else(|| profile_id.to_string())
+}
+
 /// Deterministically synthesize `{decrypted_canvas_key: "data:image/png;base64,..."}` via 5-tier fallback.
+///
+/// `profile_id` is the seed: callers should pass [`canvas_seed_for`]`(profile, id)`.
 pub fn build_intelligent_canvas_dict(
     c_db_path: Option<&Path>,
     profile_id: &str,
@@ -318,5 +348,40 @@ mod tests {
             assert!(ic1.len() > 500, "expected synthesized IC dictionary");
             assert_eq!(ic1, ic2, "Intelligent Canvas must be 100% deterministic across calls");
         }
+    }
+}
+
+#[cfg(test)]
+mod canvas_seed_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_canvas_seed_for_prefers_valid_stored_seed() {
+        let id = "1b2efdca-0000-4000-8000-000000000000";
+        // No stored seed: fall back to the profile id (existing profiles keep their canvas).
+        assert_eq!(canvas_seed_for(&json!({"id": id}), id), id);
+        // Valid stored seed wins (imported profile keeps the original identity's canvas).
+        let orig = "6412d052-0000-4000-8000-000000000000";
+        assert_eq!(canvas_seed_for(&json!({"id": id, "canvasSeed": orig}), id), orig);
+        assert_eq!(canvas_seed_for(&json!({"canvasSeed": format!("  {orig} ")}), id), orig);
+        // Invalid stored seeds are ignored.
+        for bad in [json!(""), json!("   "), json!(42), json!(null), json!("a\u{0}b"), json!("x".repeat(129))] {
+            assert_eq!(canvas_seed_for(&json!({"canvasSeed": bad}), id), id, "bad seed {bad} must be ignored");
+        }
+        assert_eq!(sanitize_canvas_seed(&"y".repeat(128)).as_deref(), Some("y".repeat(128).as_str()));
+    }
+
+    #[test]
+    fn test_canvas_seed_drives_ic_determinism_if_cdb_present() {
+        let path = Path::new(r"D:\Program Files\Kameleo\c.db");
+        if !path.exists() {
+            return;
+        }
+        let orig = json!({"id": "6412d052-aaaa-4000-8000-000000000000"});
+        let imported = json!({"id": "1b2efdca-bbbb-4000-8000-000000000000", "canvasSeed": "6412d052-aaaa-4000-8000-000000000000"});
+        let a = build_intelligent_canvas_dict(Some(path), &canvas_seed_for(&orig, "6412d052-aaaa-4000-8000-000000000000"), "windows", "chrome", "", "");
+        let b = build_intelligent_canvas_dict(Some(path), &canvas_seed_for(&imported, "1b2efdca-bbbb-4000-8000-000000000000"), "windows", "chrome", "", "");
+        assert_eq!(a, b, "imported profile with canvasSeed must reproduce the original canvas dictionary");
     }
 }

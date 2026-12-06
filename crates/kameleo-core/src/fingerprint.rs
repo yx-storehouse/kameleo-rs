@@ -2,11 +2,18 @@
 //!
 //! Features:
 //! - Exact Chromium GREASE brand + 3-brand permutation algorithm (`components/embedder_support/user_agent_utils.cc`)
-//! - Real 60+ GPU PCI Device ID + Dawn/WebGPU microarchitecture mapper (plus explicit `0xXXXX` extraction)
+//! - Real Microsoft Edge build numbers for the `Microsoft Edge` brand / `Edg/` token (never the Chromium build)
+//! - Dawn/WebGPU vendor + architecture mapper restricted to architecture names Dawn really reports
+//!   (`GPUAdapterInfo.device` / `.description` stay empty, exactly like stock Chrome)
 //! - OS-strict `c.db` Visitor GPU filtering (rejects cross-OS Direct3D-on-macOS, NULL/Generic/SwiftShader)
-//! - Seeded per-profile variance across optional OS fonts, taskbar/dock metrics, OS builds, and secondary voices
+//! - Coherent hardware tuples: Apple Silicon chip <-> cores/memory/panel, Android model <-> SoC GPU <-> screen,
+//!   PC GPU class <-> cores/memory/screen, WebKit `hardwareConcurrency` clamping
+//! - Browser-specific SpeechSynthesis inventories (Chrome network voices, Edge online voices, WebKit, Gecko)
+//! - Per-installation salt mixed into every seeded synthesis so installations never share a fingerprint catalog
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -16,6 +23,94 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::crypto_ic::{load_visitor_catalog, VisitorEntry};
+
+// ---------------------------------------------------------------------------------------------
+// Per-installation seed salt (audit fingerprint#3)
+// ---------------------------------------------------------------------------------------------
+
+static INSTALL_SALT: AtomicU64 = AtomicU64::new(0);
+static INSTALL_SALT_SET: AtomicBool = AtomicBool::new(false);
+static PROCESS_SALT: OnceLock<u64> = OnceLock::new();
+
+/// Install the per-installation salt that is mixed into every seeded synthesis (the constant
+/// `/api/fingerprints/search` catalog seeds as well as explicit `GenerateFpParams::seed`s).
+///
+/// Without a salt every installation would derive the exact same finite fingerprint catalog from the
+/// constant search seeds. Call this once at startup with a random value persisted in the data
+/// directory; until it is called a random per-process salt is used (never a global constant).
+pub fn set_install_salt(salt: u64) {
+    INSTALL_SALT.store(salt, Ordering::SeqCst);
+    INSTALL_SALT_SET.store(true, Ordering::SeqCst);
+}
+
+/// Effective seed salt: the installed one, else a random per-process salt.
+pub fn install_salt() -> u64 {
+    if INSTALL_SALT_SET.load(Ordering::SeqCst) {
+        INSTALL_SALT.load(Ordering::SeqCst)
+    } else {
+        *PROCESS_SALT.get_or_init(rand::random::<u64>)
+    }
+}
+
+fn salted_seed_bytes(salt: u64, seed: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"kameleo-fp-seed-v2\0");
+    h.update(salt.to_le_bytes());
+    h.update([0u8]);
+    h.update(seed.as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Weighted pick over `(item, weight)` pairs (weights of 0 are never chosen unless all are 0).
+fn weighted_pick<T: Copy>(items: &[(T, u32)], rng: &mut StdRng) -> T {
+    let total: u32 = items.iter().map(|(_, w)| *w).sum();
+    if total == 0 {
+        return items[0].0;
+    }
+    let mut roll = rng.gen_range(0..total);
+    for (item, w) in items {
+        if roll < *w {
+            return *item;
+        }
+        roll -= *w;
+    }
+    items[items.len() - 1].0
+}
+
+/// Parse a dotted numeric version (`"158.0.8127.37"`) into its numeric components (empty on garbage).
+fn version_parts(v: &str) -> Vec<u32> {
+    let t = v.trim();
+    if t.is_empty() || t.len() > 32 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in t.split('.') {
+        match part.parse::<u32>() {
+            Ok(n) if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) => out.push(n),
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
+/// Strict dotted-version sanitizer (digits and single dots only, at most 4 components).
+fn sanitize_dotted_ver(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 32
+        || t.starts_with('.')
+        || t.ends_with('.')
+        || t.contains("..")
+        || t.split('.').count() > 4
+        || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
 
 // Authentic built-in OS system fonts guaranteed present on stock Windows 10/11 installations
 // (Never drop mandatory OS fonts — IPhey `cdn.iphey.com` FontFace `local(...)` & MixVisit check full stock coverage!)
@@ -67,7 +162,11 @@ const OPTIONAL_FONTS_WINDOWS: &[&str] = &[
     "Wingdings 2", "Wingdings 3",
 ];
 
-// Authentic built-in OS system fonts guaranteed present on stock macOS 13-15 installations
+
+// Authentic built-in OS system fonts present on every stock macOS 13+ installation.
+// The system UI faces ("San Francisco", "SF Pro*", "SF Mono", "New York") are deliberately absent:
+// they are hidden from font-family matching (only reachable via `system-ui` / `ui-*`), and SF Mono
+// lives inside Terminal.app rather than the system font library (audit fingerprint#21).
 const CORE_FONTS_MACOS: &[&str] = &[
     "American Typewriter", "American Typewriter Semibold", "Andale Mono", "Apple Braille",
     "Apple Chancery", "Apple Color Emoji", "Apple SD Gothic Neo", "Apple SD Gothic Neo ExtraBold",
@@ -94,25 +193,33 @@ const CORE_FONTS_MACOS: &[&str] = &[
     "Noto Sans Masaram Gondi", "Noto Sans Masaram Gondi Regular",
     "Noto Serif Yezidi", "Noto Serif Yezidi Regular",
     "Optima", "Palatino", "Papyrus", "Phosphate", "PingFang HK", "PingFang HK Light",
-    "PingFang SC", "PingFang TC", "Rockwell", "San Francisco", "Savoye LET", "Seravek",
-    "Seravek ExtraLight", "Seravek Light", "Seravek Medium", "SF Mono",
-    "SF Pro", "SF Pro Display", "SF Pro Text", "SignPainter", "SignPainter-HouseScript Semibold",
+    "PingFang SC", "PingFang TC", "Rockwell", "Savoye LET", "Seravek",
+    "Seravek ExtraLight", "Seravek Light", "Seravek Medium",
+    "SignPainter", "SignPainter-HouseScript Semibold",
     "Skia", "Snell Roundhand", "Songti SC", "STHeiti", "STIX Two Math", "STIX Two Math Regular",
     "STIX Two Text", "STIX Two Text Regular", "Tahoma", "Thonburi", "Times", "Times New Roman",
     "Trebuchet MS", "Verdana", "Zapf Dingbats", "Zapfino",
 ];
 
-const OPTIONAL_FONTS_MACOS: &[&str] = &[
+// Stock macOS "Supplemental" library fonts. They ship with every macOS install, so a real Mac exposes
+// ALL of them (a random 45-85% subset of stock fonts never occurs on a real machine).
+const STOCK_SUPPLEMENTAL_FONTS_MACOS: &[&str] = &[
     "Al Bayan", "Al Nile", "Al Tarikh", "Ayuthaya", "Baghdad", "Bangla MN", "Bangla Sangam MN",
     "Corsiva Hebrew", "Damascus", "DecoType Naskh", "Devanagari MT", "Devanagari Sangam MN",
-    "Diwan Kufi", "Diwan Thuluth", "Euphemia UCAS", "Farah", "Farisi", "Fira Code", "Gurmukhi MN",
-    "ITF Devanagari", "JetBrains Mono", "Kailasa", "Kannada MN", "Khmer MN", "Kokonor", "Krungthep",
+    "Diwan Kufi", "Diwan Thuluth", "Euphemia UCAS", "Farah", "Farisi", "Gurmukhi MN",
+    "ITF Devanagari", "Kailasa", "Kannada MN", "Khmer MN", "Kokonor", "Krungthep",
     "Lao MN", "Malayalam MN", "Mishafi", "Mshtakan", "Muna", "Nadeem", "New Peninim MT",
-    "New York", "Oriya MN", "Plantagenet Cherokee", "PT Mono", "PT Sans", "PT Serif",
+    "Oriya MN", "Plantagenet Cherokee", "PT Mono", "PT Sans", "PT Serif",
     "Sana", "Sathu", "Shree Devanagari 714", "Silom", "Sinhala MN", "Sukhumvit Set", "Tamil MN",
     "Telugu MN", "Trattatello", "Waseem",
 ];
 
+// Popular user-installed font families (developer / designer machines). Only Chromium/Gecko on macOS
+// can see them: WebKit never exposes user-installed fonts to web content.
+const USER_FONTS_MACOS: &[&str] = &[
+    "Fira Code", "Inter", "JetBrains Mono", "Lato", "Montserrat", "Open Sans", "Roboto",
+    "Source Code Pro",
+];
 const CORE_FONTS_LINUX: &[&str] = &[
     "Arimo", "Chilanka", "Cousine", "DejaVu Sans", "DejaVu Sans Mono", "DejaVu Serif",
     "FreeMono", "FreeSans", "FreeSerif", "Liberation Mono", "Liberation Sans", "Liberation Serif",
@@ -135,53 +242,601 @@ const OPTIONAL_FONTS_ANDROID: &[&str] = &[
     "Noto Sans CJK SC", "Noto Sans Devanagari", "Roboto Slab",
 ];
 
-const SCREEN_DESKTOP: &[(u32, u32, u32, u32)] = &[
-    (1920, 1080, 24, 40),
-    (1920, 1080, 24, 48),
-    (2560, 1440, 24, 40),
-    (2560, 1440, 24, 48),
-    (1536, 864, 24, 48),
-    (1440, 900, 24, 40),
-    (1680, 1050, 24, 40),
-    (1366, 768, 24, 40),
-    (1920, 1200, 24, 48),
-    (3440, 1440, 24, 48),
+
+// ---------------------------------------------------------------------------------------------
+// Hardware / panel catalogs (audit fingerprint#16, #18, #19, #20)
+// ---------------------------------------------------------------------------------------------
+
+/// Desktop Chrome/Edge 158 report `navigator.deviceMemory` well above the old 8 GB cap (a 32 GB host
+/// reports 32). We never emit more than 32 so the value stays inside what current Chrome reports.
+const DESKTOP_DEVICE_MEMORY_CAP_GB: f64 = 32.0;
+/// Android Chrome keeps the conservative 8 GB bucket ceiling.
+const ANDROID_DEVICE_MEMORY_CAP_GB: f64 = 8.0;
+
+/// Windows laptop panels in CSS px (`(w, h, devicePixelRatio)`): 125%/150% scaling is the OEM default,
+/// so 1920x1080 panels mostly surface as 1536x864@1.25 or 1280x720@1.5.
+const SCREEN_WIN_LAPTOP: &[((u32, u32, f64), u32)] = &[
+    ((1536, 864, 1.25), 30),
+    ((1920, 1080, 1.0), 22),
+    ((1366, 768, 1.0), 12),
+    ((1280, 720, 1.5), 10),
+    ((1536, 960, 1.25), 6),
+    ((1280, 800, 1.5), 6),
+    ((1600, 900, 1.0), 4),
+    ((1440, 900, 1.0), 3),
+    ((1707, 1067, 1.5), 2),
 ];
 
-const SCREEN_MAC: &[(u32, u32, u32, u32, f64)] = &[
-    (1728, 1117, 30, 67, 2.0),
-    (1512, 982, 30, 62, 2.0),
-    (1440, 900, 24, 55, 2.0),
-    (1470, 956, 30, 60, 2.0),
-    (1680, 1050, 24, 55, 2.0),
-    (2560, 1440, 30, 58, 1.0),
-    (2560, 1600, 30, 62, 2.0),
+/// Windows desktop monitors in CSS px.
+const SCREEN_WIN_DESKTOP: &[((u32, u32, f64), u32)] = &[
+    ((1920, 1080, 1.0), 44),
+    ((2560, 1440, 1.0), 20),
+    ((1536, 864, 1.25), 6),
+    ((3440, 1440, 1.0), 5),
+    ((1920, 1200, 1.0), 5),
+    ((1680, 1050, 1.0), 3),
+    ((1600, 900, 1.0), 3),
+    ((2048, 1152, 1.25), 3),
+    ((1707, 960, 1.5), 3),
+    ((1366, 768, 1.0), 3),
+    ((2560, 1080, 1.0), 2),
 ];
 
-const SCREEN_MOBILE: &[(u32, u32, u32, f64)] = &[
-    (412, 915, 24, 2.625),
-    (390, 844, 24, 3.0),
-    (393, 873, 24, 2.75),
-    (360, 800, 24, 3.0),
-    (412, 892, 24, 2.625),
-    (384, 854, 24, 2.8125),
+/// Linux desktops (GNOME/KDE fractional scaling is rare; 4K panels usually run at 200%).
+const SCREEN_LINUX: &[((u32, u32, f64), u32)] = &[
+    ((1920, 1080, 1.0), 50),
+    ((2560, 1440, 1.0), 15),
+    ((1366, 768, 1.0), 8),
+    ((1920, 1200, 1.0), 7),
+    ((1600, 900, 1.0), 5),
+    ((1920, 1080, 2.0), 4),
+    ((3440, 1440, 1.0), 3),
 ];
 
-const MOBILE_DEVICES: &[(&str, &str)] = &[
-    ("SM-S918B", "14"),
-    ("SM-S928B", "15"),
-    ("Pixel 8", "14"),
-    ("Pixel 9 Pro", "15"),
-    ("CPH2449", "14"),
-    ("23049PCD8G", "13"),
-    ("2311DRK48C", "14"),
+/// Top/bottom panel height reserved from `availHeight` on Linux (GNOME top bar, KDE, Cinnamon, Xfce).
+const LINUX_PANEL: &[(u32, u32)] = &[(32, 50), (44, 25), (40, 15), (28, 10)];
+
+/// Height the macOS Dock reserves at the bottom of the visible frame (0 = auto-hide).
+const MAC_DOCK_RESERVE: &[(u32, u32)] = &[(0, 35), (58, 20), (64, 25), (70, 15), (76, 5)];
+
+/// macOS panel: CSS size, Chrome colorDepth (30 on P3 panels), menu-bar height, devicePixelRatio.
+#[derive(Clone, Copy, Debug)]
+struct MacScreen {
+    w: u32,
+    h: u32,
+    depth: u32,
+    menu: u32,
+    dpr: f64,
+}
+
+const MAC_MBA13: MacScreen = MacScreen { w: 1440, h: 900, depth: 30, menu: 25, dpr: 2.0 }; // M1 Air / 13" MBP
+const MAC_MBA13_NOTCH: MacScreen = MacScreen { w: 1470, h: 956, depth: 30, menu: 37, dpr: 2.0 };
+const MAC_MBA15: MacScreen = MacScreen { w: 1710, h: 1112, depth: 30, menu: 37, dpr: 2.0 };
+const MAC_MBP14: MacScreen = MacScreen { w: 1512, h: 982, depth: 30, menu: 38, dpr: 2.0 };
+const MAC_MBP16: MacScreen = MacScreen { w: 1728, h: 1117, depth: 30, menu: 38, dpr: 2.0 };
+const MAC_IMAC24: MacScreen = MacScreen { w: 2240, h: 1260, depth: 30, menu: 25, dpr: 2.0 };
+const MAC_EXT_QHD: MacScreen = MacScreen { w: 2560, h: 1440, depth: 24, menu: 25, dpr: 1.0 };
+const MAC_EXT_4K: MacScreen = MacScreen { w: 1920, h: 1080, depth: 24, menu: 25, dpr: 2.0 };
+const MAC_STUDIO_DISPLAY: MacScreen = MacScreen { w: 2560, h: 1440, depth: 30, menu: 25, dpr: 2.0 };
+const MAC_MBP16_INTEL: MacScreen = MacScreen { w: 1536, h: 960, depth: 30, menu: 25, dpr: 2.0 };
+
+/// Mac hardware keyed by the GPU named in the WebGL renderer. Apple Silicon CPU core counts and memory
+/// options are fixed per chip (e.g. M1 = 8 cores / 8-16 GB, M3 Pro = 11-12 cores / 18-36 GB).
+struct MacModel {
+    /// Lower-case substring matched against the WebGL renderer.
+    pat: &'static str,
+    apple_silicon: bool,
+    cores: &'static [(u32, u32)],
+    mem_gb: &'static [(u32, u32)],
+    screens: &'static [(MacScreen, u32)],
+    min_macos: u32,
+    max_macos: u32,
+    /// Population weight when the chip is hidden (Safari "Apple GPU", Firefox "Apple M1, or similar").
+    weight: u32,
+}
+
+const MAC_MODELS: &[MacModel] = &[
+    MacModel { pat: "apple m1 max", apple_silicon: true, cores: &[(10, 1)], mem_gb: &[(32, 3), (64, 1)], screens: &[(MAC_MBP14, 2), (MAC_MBP16, 2), (MAC_STUDIO_DISPLAY, 2)], min_macos: 12, max_macos: 99, weight: 3 },
+    MacModel { pat: "apple m1 pro", apple_silicon: true, cores: &[(8, 1), (10, 3)], mem_gb: &[(16, 3), (32, 2)], screens: &[(MAC_MBP14, 1), (MAC_MBP16, 1)], min_macos: 12, max_macos: 99, weight: 5 },
+    MacModel { pat: "apple m1", apple_silicon: true, cores: &[(8, 1)], mem_gb: &[(8, 3), (16, 2)], screens: &[(MAC_MBA13, 5), (MAC_IMAC24, 2), (MAC_EXT_QHD, 1), (MAC_EXT_4K, 1)], min_macos: 11, max_macos: 99, weight: 14 },
+    MacModel { pat: "apple m2 max", apple_silicon: true, cores: &[(12, 1)], mem_gb: &[(32, 3), (64, 2), (96, 1)], screens: &[(MAC_MBP14, 1), (MAC_MBP16, 1), (MAC_STUDIO_DISPLAY, 1)], min_macos: 13, max_macos: 99, weight: 2 },
+    MacModel { pat: "apple m2 pro", apple_silicon: true, cores: &[(10, 1), (12, 2)], mem_gb: &[(16, 3), (32, 2)], screens: &[(MAC_MBP14, 2), (MAC_MBP16, 2), (MAC_EXT_QHD, 1)], min_macos: 13, max_macos: 99, weight: 4 },
+    MacModel { pat: "apple m2", apple_silicon: true, cores: &[(8, 1)], mem_gb: &[(8, 3), (16, 3), (24, 1)], screens: &[(MAC_MBA13_NOTCH, 4), (MAC_MBA15, 2), (MAC_MBA13, 1), (MAC_EXT_QHD, 1)], min_macos: 12, max_macos: 99, weight: 12 },
+    MacModel { pat: "apple m3 max", apple_silicon: true, cores: &[(14, 1), (16, 2)], mem_gb: &[(36, 2), (48, 2), (64, 1), (128, 1)], screens: &[(MAC_MBP14, 1), (MAC_MBP16, 2)], min_macos: 14, max_macos: 99, weight: 2 },
+    MacModel { pat: "apple m3 pro", apple_silicon: true, cores: &[(11, 2), (12, 1)], mem_gb: &[(18, 3), (36, 1)], screens: &[(MAC_MBP14, 2), (MAC_MBP16, 1)], min_macos: 14, max_macos: 99, weight: 4 },
+    MacModel { pat: "apple m3", apple_silicon: true, cores: &[(8, 1)], mem_gb: &[(8, 2), (16, 3), (24, 1)], screens: &[(MAC_MBA13_NOTCH, 3), (MAC_MBA15, 2), (MAC_MBP14, 1), (MAC_IMAC24, 1)], min_macos: 14, max_macos: 99, weight: 10 },
+    MacModel { pat: "apple m4 max", apple_silicon: true, cores: &[(14, 1), (16, 2)], mem_gb: &[(36, 2), (48, 2), (64, 1), (128, 1)], screens: &[(MAC_MBP14, 1), (MAC_MBP16, 2), (MAC_STUDIO_DISPLAY, 1)], min_macos: 15, max_macos: 99, weight: 2 },
+    MacModel { pat: "apple m4 pro", apple_silicon: true, cores: &[(12, 1), (14, 2)], mem_gb: &[(24, 3), (48, 2)], screens: &[(MAC_MBP14, 2), (MAC_MBP16, 1), (MAC_EXT_QHD, 1)], min_macos: 15, max_macos: 99, weight: 4 },
+    MacModel { pat: "apple m4", apple_silicon: true, cores: &[(10, 1)], mem_gb: &[(16, 3), (24, 2), (32, 1)], screens: &[(MAC_MBA13_NOTCH, 3), (MAC_MBA15, 2), (MAC_MBP14, 1), (MAC_IMAC24, 1), (MAC_EXT_QHD, 1)], min_macos: 15, max_macos: 99, weight: 10 },
+    // Intel Macs (16" MacBook Pro 2019 with Radeon Pro 5x00M, Mac mini 2018 with UHD 630, 13" Iris models)
+    MacModel { pat: "radeon", apple_silicon: false, cores: &[(12, 2), (16, 1)], mem_gb: &[(16, 2), (32, 1)], screens: &[(MAC_MBP16_INTEL, 1)], min_macos: 10, max_macos: 15, weight: 0 },
+    MacModel { pat: "uhd graphics 630", apple_silicon: false, cores: &[(4, 1), (6, 1), (12, 2)], mem_gb: &[(8, 2), (16, 2), (32, 1)], screens: &[(MAC_EXT_QHD, 1), (MAC_EXT_4K, 1)], min_macos: 10, max_macos: 15, weight: 0 },
+    MacModel { pat: "intel", apple_silicon: false, cores: &[(4, 1), (8, 2)], mem_gb: &[(8, 2), (16, 1)], screens: &[(MAC_MBA13, 1)], min_macos: 10, max_macos: 15, weight: 0 },
 ];
+
+/// Chrome-reported macOS versions (UA-CH `platformVersion`) with their major for chip gating.
+const MACOS_VERSIONS: &[(&str, u32, u32)] = &[
+    ("14.5.0", 14, 1),
+    ("14.6.1", 14, 2),
+    ("15.1.0", 15, 1),
+    ("15.3.1", 15, 2),
+    ("15.5.0", 15, 2),
+    ("26.1.0", 26, 2),
+];
+
+/// Every iPhone since the A12 has a 6-core CPU (2P + 4E).
+const IPHONE_CPU_CORES: u32 = 6;
+
+/// iPhone viewports in CSS px (all 3x panels).
+const IOS_SCREENS: &[((u32, u32, f64), u32)] = &[
+    ((393, 852, 3.0), 35),
+    ((390, 844, 3.0), 25),
+    ((430, 932, 3.0), 20),
+    ((402, 874, 3.0), 12),
+    ((440, 956, 3.0), 8),
+];
+
+/// iOS releases whose bundled Safari version equals the iOS version (`Version/x.y` == `iPhone OS x_y`).
+const IOS_RELEASES: &[(u32, &[&str])] = &[
+    (16, &["16.5", "16.6"]),
+    (17, &["17.5", "17.6"]),
+    (18, &["18.1", "18.2", "18.3", "18.4", "18.5", "18.6"]),
+    (26, &["26.0", "26.1"]),
+];
+
+/// A real Android handset: model, OS versions it ships/updates to, SoC GPU, Chrome viewport, CPU cores, RAM.
+#[derive(Debug)]
+struct AndroidDevice {
+    model: &'static str,
+    versions: &'static [&'static str],
+    gpu_vendor: &'static str,
+    gpu_renderer: &'static str,
+    w: u32,
+    h: u32,
+    dpr: f64,
+    cores: u32,
+    ram_gb: &'static [(u32, u32)],
+    weight: u32,
+}
+
+const ANDROID_DEVICES: &[AndroidDevice] = &[
+    // Galaxy S24 Ultra / S25 Ultra (Snapdragon for Galaxy; FHD+ default 1080x2340 => 384x832 @2.8125)
+    AndroidDevice { model: "SM-S928B", versions: &["14", "15", "16"], gpu_vendor: "Google Inc. (Qualcomm)", gpu_renderer: "ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)", w: 384, h: 832, dpr: 2.8125, cores: 8, ram_gb: &[(12, 1)], weight: 14 },
+    AndroidDevice { model: "SM-S938B", versions: &["15", "16"], gpu_vendor: "Google Inc. (Qualcomm)", gpu_renderer: "ANGLE (Qualcomm, Adreno (TM) 830, OpenGL ES 3.2)", w: 384, h: 832, dpr: 2.8125, cores: 8, ram_gb: &[(12, 1)], weight: 10 },
+    // Galaxy S23 / S25 (1080x2340 => 360x780 @3)
+    AndroidDevice { model: "SM-S911B", versions: &["13", "14", "15", "16"], gpu_vendor: "Google Inc. (Qualcomm)", gpu_renderer: "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)", w: 360, h: 780, dpr: 3.0, cores: 8, ram_gb: &[(8, 1)], weight: 12 },
+    AndroidDevice { model: "SM-S931B", versions: &["15", "16"], gpu_vendor: "Google Inc. (Qualcomm)", gpu_renderer: "ANGLE (Qualcomm, Adreno (TM) 830, OpenGL ES 3.2)", w: 360, h: 780, dpr: 3.0, cores: 8, ram_gb: &[(12, 1)], weight: 10 },
+    // Galaxy A54 (Exynos 1380, Mali-G68 MP5; 1080x2340 => 412x892 @2.625)
+    AndroidDevice { model: "SM-A546B", versions: &["13", "14", "15"], gpu_vendor: "Google Inc. (ARM)", gpu_renderer: "ANGLE (ARM, Mali-G68, OpenGL ES 3.2)", w: 412, h: 892, dpr: 2.625, cores: 8, ram_gb: &[(6, 1), (8, 2)], weight: 12 },
+    // Pixel 7 / 7a (Tensor G2, Mali-G710, octa-core; 1080x2400 => 412x915 @2.625)
+    AndroidDevice { model: "Pixel 7", versions: &["13", "14", "15", "16"], gpu_vendor: "Google Inc. (ARM)", gpu_renderer: "ANGLE (ARM, Mali-G710, OpenGL ES 3.2)", w: 412, h: 915, dpr: 2.625, cores: 8, ram_gb: &[(8, 1)], weight: 10 },
+    AndroidDevice { model: "Pixel 7a", versions: &["13", "14", "15", "16"], gpu_vendor: "Google Inc. (ARM)", gpu_renderer: "ANGLE (ARM, Mali-G710, OpenGL ES 3.2)", w: 412, h: 915, dpr: 2.625, cores: 8, ram_gb: &[(8, 1)], weight: 8 },
+    // Pixel 8 / 8a (Tensor G3, Mali-G715, nona-core 1+4+4)
+    AndroidDevice { model: "Pixel 8", versions: &["14", "15", "16"], gpu_vendor: "Google Inc. (ARM)", gpu_renderer: "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", w: 412, h: 915, dpr: 2.625, cores: 9, ram_gb: &[(8, 1)], weight: 10 },
+    AndroidDevice { model: "Pixel 8a", versions: &["14", "15", "16"], gpu_vendor: "Google Inc. (ARM)", gpu_renderer: "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)", w: 412, h: 915, dpr: 2.625, cores: 9, ram_gb: &[(8, 1)], weight: 6 },
+    // Xiaomi 13 (Snapdragon 8 Gen 2; 1080x2400 => 393x873 @2.75)
+    AndroidDevice { model: "2211133G", versions: &["13", "14", "15"], gpu_vendor: "Google Inc. (Qualcomm)", gpu_renderer: "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)", w: 393, h: 873, dpr: 2.75, cores: 8, ram_gb: &[(8, 1), (12, 1)], weight: 8 },
+];
+
+/// Coarse PC performance class inferred from the WebGL renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcClass {
+    HighEnd,
+    UpperMid,
+    Mid,
+    LowDgpu,
+    IgpuModern,
+    IgpuOld,
+    /// Atom-class Celeron/Pentium Silver iGPUs (Braswell / Apollo Lake / Gemini Lake): 2-4 cores, 4-8 GB.
+    IgpuAtom,
+    Unknown,
+}
+
+/// Atom-class Intel iGPU model names (matched as whole model numbers: `HD Graphics 400` but not `4000`).
+const ATOM_IGPU_MODELS: &[&str] = &["uhd graphics 600", "uhd graphics 605", "hd graphics 500", "hd graphics 505", "hd graphics 400", "hd graphics 405"];
+
+fn contains_model(r: &str, model: &str) -> bool {
+    r.match_indices(model).any(|(i, m)| {
+        !r[i + m.len()..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+    })
+}
+
+/// Mobile GPU model numbers carry an `M` suffix (`940M`, `Quadro M1000M`, `RX 6800M`, `Radeon 780M`).
+fn has_mobile_gpu_suffix(r: &str) -> bool {
+    r.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        let b = w.as_bytes();
+        b.len() >= 3 && b[b.len() - 1] == b'm' && b[b.len() - 2].is_ascii_digit()
+    })
+}
+
+/// Classify a PC GPU and return the probability that the machine is a laptop.
+fn pc_gpu_class(renderer: &str) -> (PcClass, f64) {
+    use PcClass::*;
+    let r = renderer.to_ascii_lowercase();
+    if r.contains("laptop") || r.contains("max-q") || r.contains("geforce mx") {
+        let class = if r.contains("geforce mx") { LowDgpu } else { pc_gpu_class_raw(&r).unwrap_or(Mid) };
+        return (class, 1.0);
+    }
+    if r.contains(", or similar") {
+        // Firefox-sanitized bucket: the real model is hidden, only the vendor survives.
+        if r.contains("geforce") || r.contains("nvidia") || r.contains("radeon") {
+            return (Mid, 0.3);
+        }
+        if r.contains("intel") {
+            return (IgpuModern, 0.75);
+        }
+        return (Unknown, 0.4);
+    }
+    if has_mobile_gpu_suffix(&r) {
+        return (pc_gpu_class_raw(&r).unwrap_or(PcClass::Mid), 0.95);
+    }
+    match pc_gpu_class_raw(&r) {
+        Some(c @ (HighEnd | UpperMid | Mid | LowDgpu)) => (c, 0.07),
+        Some(IgpuModern) => {
+            let desktop_igpu = r.contains("uhd graphics 7");
+            let generic_amd = r.contains("radeon(tm) graphics") || r.contains("radeon graphics");
+            (IgpuModern, if desktop_igpu { 0.15 } else if generic_amd { 0.6 } else { 0.85 })
+        }
+        Some(IgpuAtom) => (IgpuAtom, 0.8),
+        Some(IgpuOld) => {
+            let desktop_igpu = r.contains("uhd graphics 630") || r.contains("hd graphics 630") || r.contains("hd graphics 530");
+            (IgpuOld, if desktop_igpu { 0.35 } else { 0.75 })
+        }
+        _ => (Unknown, 0.3),
+    }
+}
+
+fn pc_gpu_class_raw(r: &str) -> Option<PcClass> {
+    use PcClass::*;
+    if ATOM_IGPU_MODELS.iter().any(|m| contains_model(r, m)) {
+        return Some(IgpuAtom);
+    }
+    const RULES: &[(&str, PcClass)] = &[
+        ("rtx 5090", HighEnd), ("rtx 5080", HighEnd), ("rtx 4090", HighEnd), ("rtx 4080", HighEnd),
+        ("rtx 3090", HighEnd), ("rtx 3080", HighEnd), ("rtx 4070 ti", HighEnd), ("titan", HighEnd),
+        ("rx 9070", HighEnd), ("rx 7900", HighEnd), ("rx 6950", HighEnd), ("rx 6900", HighEnd), ("rx 6800", HighEnd),
+        ("rtx 5070", UpperMid), ("rtx 4070", UpperMid), ("rtx 3070", UpperMid), ("rtx 2080", UpperMid),
+        ("rtx 4060 ti", UpperMid), ("rtx 5060 ti", UpperMid),
+        ("rx 9060", UpperMid), ("rx 7800", UpperMid), ("rx 7700", UpperMid), ("rx 6750", UpperMid), ("rx 6700", UpperMid),
+        ("rtx 5060", Mid), ("rtx 4060", Mid), ("rtx 3060", Mid), ("rtx 2070", Mid), ("rtx 2060", Mid),
+        ("rtx 4050", Mid), ("rtx 3050", Mid), ("gtx 1660", Mid), ("gtx 1080", Mid), ("gtx 1070", Mid),
+        ("gtx 1650", Mid), ("quadro", Mid), ("rtx a", Mid),
+        ("rx 7600", Mid), ("rx 6650", Mid), ("rx 6600", Mid), ("rx 5700", Mid), ("rx 5600", Mid),
+        ("rx 590", Mid), ("rx 580", Mid), ("vega 56", Mid), ("vega 64", Mid),
+        ("arc(tm) a", Mid), ("arc a", Mid), ("arc(tm) b", Mid), ("arc b", Mid),
+        ("gtx 1060", LowDgpu), ("gtx 1050", LowDgpu), ("gt 1030", LowDgpu), ("gtx 9", LowDgpu),
+        ("gtx 7", LowDgpu), ("gt 7", LowDgpu), ("gt 6", LowDgpu),
+        ("rx 6500", LowDgpu), ("rx 6400", LowDgpu), ("rx 5500", LowDgpu), ("rx 5300", LowDgpu),
+        ("rx 570", LowDgpu), ("rx 560", LowDgpu), ("rx 550", LowDgpu), ("r9 ", LowDgpu), ("r7 ", LowDgpu),
+        ("radeon hd", LowDgpu),
+        ("890m", IgpuModern), ("880m", IgpuModern), ("780m", IgpuModern), ("760m", IgpuModern),
+        ("740m", IgpuModern), ("680m", IgpuModern), ("660m", IgpuModern), ("610m", IgpuModern),
+        ("radeon(tm) graphics", IgpuModern), ("radeon graphics", IgpuModern),
+        ("arc(tm) graphics", IgpuModern), ("arc graphics", IgpuModern), ("arc(tm) 1", IgpuModern),
+        ("iris(r) xe", IgpuModern), ("iris xe", IgpuModern), ("uhd graphics 7", IgpuModern),
+        ("vega", IgpuOld), ("uhd graphics", IgpuOld), ("iris", IgpuOld), ("hd graphics", IgpuOld),
+    ];
+    RULES.iter().find(|(p, _)| r.contains(p)).map(|(_, c)| *c)
+}
+
+/// Logical-core and nominal-RAM distributions per PC class.
+fn pc_cores_ram(class: PcClass, laptop: bool) -> (&'static [(u32, u32)], &'static [(u32, u32)]) {
+    match class {
+        PcClass::HighEnd => (&[(16, 30), (24, 25), (20, 15), (32, 15), (12, 10), (28, 5)], &[(32, 55), (16, 25), (64, 20)]),
+        PcClass::UpperMid => (&[(12, 30), (16, 30), (20, 12), (24, 10), (8, 12), (14, 6)], &[(16, 45), (32, 45), (64, 10)]),
+        PcClass::Mid => (&[(12, 32), (16, 25), (8, 20), (6, 8), (20, 8), (24, 4), (4, 3)], &[(16, 55), (32, 28), (8, 17)]),
+        PcClass::LowDgpu => (&[(4, 30), (8, 38), (12, 16), (6, 10), (16, 6)], &[(8, 45), (16, 42), (4, 6), (32, 7)]),
+        PcClass::IgpuModern if laptop => (&[(8, 20), (12, 28), (16, 22), (14, 10), (22, 6), (4, 6), (20, 8)], &[(16, 52), (8, 22), (32, 26)]),
+        PcClass::IgpuModern => (&[(12, 25), (16, 25), (20, 20), (8, 15), (24, 10), (6, 5)], &[(16, 50), (32, 30), (8, 20)]),
+        PcClass::IgpuOld => (&[(4, 40), (8, 40), (12, 12), (2, 4), (6, 4)], &[(8, 50), (16, 25), (4, 25)]),
+        PcClass::IgpuAtom => (&[(2, 35), (4, 65)], &[(4, 55), (8, 45)]),
+        PcClass::Unknown => (&[(8, 30), (12, 20), (16, 25), (4, 15), (6, 5), (20, 5)], &[(16, 45), (8, 30), (32, 20), (4, 5)]),
+    }
+}
+
+/// Chromium `ApproximatedDeviceMemory`: round physical RAM to the nearest power of two (ties go down),
+/// then clamp to `[0.25, cap]`.
+fn chromium_approx_device_memory(physical_mb: u64, cap_gb: f64) -> f64 {
+    if physical_mb == 0 {
+        return 0.25;
+    }
+    let mut power = 0u32;
+    let mut v = physical_mb;
+    while v > 1 {
+        v >>= 1;
+        power += 1;
+    }
+    let lower = 1u64 << power;
+    let upper = 2u64 << power;
+    let approx_mb = if physical_mb - lower <= upper - physical_mb { lower } else { upper };
+    (approx_mb as f64 / 1024.0).clamp(0.25, cap_gb)
+}
+
+/// Snap an arbitrary (stored / user-entered) `navigator.deviceMemory` value in GB to what Chromium could
+/// report: the same nearest-power-of-two rule (ties go down) as the generator, clamped to `[0.25, cap_gb]`.
+/// Non-finite or non-positive input yields `8.0` (clamped to the cap). Already-valid values are unchanged.
+pub fn approx_device_memory_gb(raw_gb: f64, cap_gb: f64) -> f64 {
+    if !raw_gb.is_finite() || raw_gb <= 0.0 {
+        return 8.0f64.clamp(0.25, cap_gb);
+    }
+    let mb = (raw_gb * 1024.0).round().clamp(1.0, 1024.0 * 1024.0) as u64;
+    chromium_approx_device_memory(mb, cap_gb)
+}
+
+/// `navigator.deviceMemory` for a machine with `nominal_gb` of RAM (the OS sees ~3% less after
+/// firmware / iGPU reservations, e.g. a 32 GB host reports 31.7 GB => 32).
+fn device_memory_for_ram(nominal_gb: u32, cap_gb: f64) -> f64 {
+    let physical_mb = u64::from(nominal_gb) * 1024 * 97 / 100;
+    chromium_approx_device_memory(physical_mb, cap_gb)
+}
+
+/// WebKit's `navigator.hardwareConcurrency`: 8 when the device has 8+ logical cores, else 4
+/// (`Navigator::hardwareConcurrency`, fingerprinting mitigation). Every browser on iOS uses WebKit.
+pub fn webkit_hardware_concurrency(logical_cores: u32) -> u32 {
+    if logical_cores < 8 {
+        4
+    } else {
+        8
+    }
+}
+
+/// `navigator.hardwareConcurrency` of every iPhone: WebKit reports 4 below 8 logical cores and no
+/// iPhone has more than 6 (iPads and Macs with 8+ cores report 8).
+pub const IPHONE_HARDWARE_CONCURRENCY: u32 = 4;
+
+/// WebKit's reported `hardwareConcurrency` for a device: always [`IPHONE_HARDWARE_CONCURRENCY`] on an
+/// iPhone (whatever value was stored or entered manually), else [`webkit_hardware_concurrency`].
+pub fn webkit_hardware_concurrency_for_device(is_iphone: bool, logical_cores: u32) -> u32 {
+    if is_iphone {
+        IPHONE_HARDWARE_CONCURRENCY
+    } else {
+        webkit_hardware_concurrency(logical_cores)
+    }
+}
+
+/// True when a fingerprint describes an iPhone (platform `iPhone`, device name `iPhone`, or an
+/// `(iPhone; ...)` user agent). iPads (`iPad` / `MacIntel` platform) are not iPhones.
+pub fn is_iphone_fingerprint(fp: &Value) -> bool {
+    let platform = fp.pointer("/os/platform").and_then(Value::as_str).unwrap_or("");
+    let device = fp.pointer("/device/name").and_then(Value::as_str).unwrap_or("");
+    let ua = fp.pointer("/userAgent/full").and_then(Value::as_str).unwrap_or("");
+    platform.eq_ignore_ascii_case("iphone") || device.eq_ignore_ascii_case("iphone") || ua.contains("(iPhone;")
+}
+
+fn pick_mac_model(renderer: &str, is_safari: bool, rng: &mut StdRng) -> &'static MacModel {
+    let r = renderer.to_ascii_lowercase();
+    // Safari's "Apple GPU" and Firefox's sanitized "Apple M1, or similar" hide the real chip.
+    let hidden = is_safari || r.contains("apple gpu") || (r.contains("apple") && r.contains(", or similar"));
+    if !hidden {
+        if let Some(m) = MAC_MODELS.iter().find(|m| r.contains(m.pat)) {
+            return m;
+        }
+        if r.contains("amd") || r.contains("ati ") {
+            if let Some(m) = MAC_MODELS.iter().find(|m| m.pat == "radeon") {
+                return m;
+            }
+        }
+    }
+    let apple: Vec<(&'static MacModel, u32)> =
+        MAC_MODELS.iter().filter(|m| m.apple_silicon).map(|m| (m, m.weight)).collect();
+    weighted_pick(&apple, rng)
+}
+
+fn pick_macos_version(model: &MacModel, rng: &mut StdRng) -> String {
+    let allowed: Vec<(&'static str, u32)> = MACOS_VERSIONS
+        .iter()
+        .filter(|(_, major, _)| *major >= model.min_macos && *major <= model.max_macos)
+        .map(|(v, _, w)| (*v, *w))
+        .collect();
+    if allowed.is_empty() {
+        return "15.3.1".to_string();
+    }
+    weighted_pick(&allowed, rng).to_string()
+}
+
+fn pick_android_device(forced_renderer: Option<&str>, rng: &mut StdRng) -> &'static AndroidDevice {
+    let matching: Vec<(&'static AndroidDevice, u32)> = match forced_renderer {
+        Some(r) => ANDROID_DEVICES
+            .iter()
+            .filter(|d| d.gpu_renderer.eq_ignore_ascii_case(r.trim()))
+            .map(|d| (d, d.weight))
+            .collect(),
+        None => Vec::new(),
+    };
+    if !matching.is_empty() {
+        return weighted_pick(&matching, rng);
+    }
+    let all: Vec<(&'static AndroidDevice, u32)> = ANDROID_DEVICES.iter().map(|d| (d, d.weight)).collect();
+    weighted_pick(&all, rng)
+}
+
+/// `(major, full)` Safari version. iOS Safari ships with the OS, so on iOS this is also the iOS version.
+/// Safari jumped from 18 straight to 26, so 19..=25 never exist.
+fn resolve_safari_version(os_family: &str, major_in: u32, full_in: &str, rng: &mut StdRng) -> (u32, String) {
+    let ios = os_family == "ios";
+    let requested = major_in > 0 && major_in < 100;
+    let mut major = if requested {
+        major_in
+    } else if ios {
+        18
+    } else {
+        27
+    };
+    if (19..=25).contains(&major) {
+        major = 18;
+    }
+    let clean = sanitize_dotted_ver(full_in).filter(|s| s.split('.').count() <= 3);
+    let full_major = clean
+        .as_deref()
+        .and_then(|s| s.split('.').next())
+        .and_then(|s| s.parse::<u32>().ok());
+    let full = match clean {
+        Some(cf) if requested && full_major == Some(major) => {
+            if ios {
+                normalize_ios_version(&cf)
+            } else {
+                cf
+            }
+        }
+        _ => {
+            if ios {
+                default_ios_release(major, rng)
+            } else {
+                format!("{major}.0.1")
+            }
+        }
+    };
+    (major, full)
+}
+
+/// `"18"` -> `"18.0"`, `"18.3.0"` -> `"18.3"`; other values unchanged.
+fn normalize_ios_version(v: &str) -> String {
+    let parts: Vec<&str> = v.split('.').collect();
+    match parts.as_slice() {
+        [maj] => format!("{maj}.0"),
+        [maj, min, "0"] => format!("{maj}.{min}"),
+        _ => v.to_string(),
+    }
+}
+
+fn default_ios_release(major: u32, rng: &mut StdRng) -> String {
+    match IOS_RELEASES.iter().find(|(m, _)| *m == major) {
+        Some((_, list)) => list[rng.gen_range(0..list.len())].to_string(),
+        None => format!("{major}.0"),
+    }
+}
+
+/// iOS version for CriOS / EdgiOS (independent of the browser version).
+fn pick_ios_version_for_browser(browser_product: &str, rng: &mut StdRng) -> String {
+    let pool: &[(&str, u32)] = if browser_product == "edge" {
+        // EdgiOS carries a `Version/<iOS major>.0` token; stay on iOS 18 where both readings agree.
+        &[("18.5", 1), ("18.6", 2)]
+    } else {
+        &[("18.5", 1), ("18.6", 2), ("26.0", 1), ("26.1", 3)]
+    };
+    weighted_pick(pool, rng).to_string()
+}
+
+/// Launch-time repair of a stored WebKit user agent (Safari / every iOS browser), fingerprint#7: profiles
+/// created before the generator fix (or imported / hand-edited) may carry impossible combinations such as
+/// `iPhone OS 17_6 ... Version/27.0.1`. Rules (same as the generator):
+/// * iOS Safari `Version/X.Y`: X >= 26 => OS token `18_6` (frozen by WebKit); X <= 18 => the token's
+///   major.minor equals X.Y (a patch component like `17_6_1` is kept); X in 19..=25 never existed => 18.6.
+/// * Other iOS browsers (CriOS / EdgiOS / FxiOS): the token can never be above `18_6`.
+/// * macOS Safari: the OS token is frozen at `10_15_7`.
+/// Anything that is not one of these UA shapes is returned unchanged.
+pub fn normalize_webkit_user_agent(ua: &str) -> String {
+    fn token_span(ua: &str) -> Option<(usize, usize)> {
+        for tag in ["iPhone OS ", "CPU OS "] {
+            if let Some(p) = ua.find(tag) {
+                let start = p + tag.len();
+                let end = ua[start..].find(' ').map(|e| start + e)?;
+                return Some((start, end));
+            }
+        }
+        None
+    }
+    fn version_span(ua: &str) -> Option<(usize, usize)> {
+        let p = ua.find("Version/")? + "Version/".len();
+        let end = ua[p..].find(|c: char| c != '.' && !c.is_ascii_digit()).map(|e| p + e).unwrap_or(ua.len());
+        (end > p).then_some((p, end))
+    }
+    let mut out = ua.to_string();
+    let is_other_ios_browser = ["CriOS/", "EdgiOS/", "FxiOS/", "OPiOS/"].iter().any(|t| ua.contains(t));
+    if let Some((ts, te)) = token_span(ua) {
+        let token = &ua[ts..te];
+        let tok_parts: Vec<u32> = token.split('_').map(|x| x.parse::<u32>().unwrap_or(0)).collect();
+        let tok_major = tok_parts.first().copied().unwrap_or(0);
+        if is_other_ios_browser {
+            if tok_major >= 19 {
+                out.replace_range(ts..te, "18_6");
+                // EdgiOS carries `Version/<os major>.0`.
+                if ua.contains("EdgiOS/") {
+                    if let Some((vs, ve)) = version_span(&out) {
+                        out.replace_range(vs..ve, "18.0");
+                    }
+                }
+            }
+            return out;
+        }
+        let Some((vs, ve)) = version_span(ua) else { return out };
+        let version = ua[vs..ve].to_string();
+        let v_parts: Vec<u32> = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect();
+        let v_major = v_parts.first().copied().unwrap_or(0);
+        let v_minor = v_parts.get(1).copied().unwrap_or(0);
+        if v_major >= 26 {
+            if token != "18_6" {
+                out.replace_range(ts..te, "18_6");
+            }
+        } else if (19..=25).contains(&v_major) || v_major == 0 {
+            // Version/19..25 never existed: settle on iOS 18.6 / Safari 18.6 (Version first: it comes later).
+            out.replace_range(vs..ve, "18.6");
+            out.replace_range(ts..te, "18_6");
+        } else {
+            let tok_minor = tok_parts.get(1).copied().unwrap_or(0);
+            if tok_major != v_major || tok_minor != v_minor {
+                out.replace_range(ts..te, &format!("{v_major}_{v_minor}"));
+            }
+        }
+        return out;
+    }
+    if ua.contains("Macintosh") && ua.contains("Version/") && ua.contains("Safari/") && !ua.contains("Chrome/") {
+        if let Some(p) = ua.find("Mac OS X ") {
+            let start = p + "Mac OS X ".len();
+            if let Some(end) = ua[start..].find([')', ';']).map(|e| start + e) {
+                if &ua[start..end] != "10_15_7" {
+                    out.replace_range(start..end, "10_15_7");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// OS token WebKit puts in the UA. Since iOS 26 WebKit freezes it at `18_6` (like macOS `10_15_7`),
+/// while Safari's `Version/` keeps carrying the real version (26.x, 27.x, ...).
+fn ios_ua_os_token(ios_version: &str) -> String {
+    let major = ios_version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(18);
+    if major >= 26 {
+        "18_6".to_string()
+    } else {
+        ios_version.replace('.', "_")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Brand lists, Edge / Chrome build numbers (audit fingerprint#9, runtime-chromium#5, fingerprint#21)
+// ---------------------------------------------------------------------------------------------
 
 /// Exact Chromium GREASE brand + 3-brand permutation algorithm (`GenerateBrandVersionList`).
 /// Guarantees `Sec-CH-UA` & `navigator.userAgentData.brands` match real Chrome/Edge for any major version.
+///
+/// `full_version` is the **Chromium** build (e.g. the kernel's `158.0.8127.37`). For Edge the
+/// `Microsoft Edge` brand automatically receives the matching Edge build from
+/// [`edge_full_version_for`] (real Edge never reports the Chromium build for its own brand).
 pub fn build_chromium_brand_lists(
     major_version: u32,
     full_version: &str,
+    browser_product: &str,
+) -> (Value, Value) {
+    let product_full = if browser_product.eq_ignore_ascii_case("edge") {
+        edge_full_version_for(full_version)
+    } else {
+        full_version.to_string()
+    };
+    build_chromium_brand_lists_with_product_version(major_version, full_version, &product_full, browser_product)
+}
+
+/// Same as [`build_chromium_brand_lists`] but with an explicit full version for the product brand
+/// (`Google Chrome` / `Microsoft Edge`), while `Chromium` keeps `chromium_full_version`.
+pub fn build_chromium_brand_lists_with_product_version(
+    major_version: u32,
+    chromium_full_version: &str,
+    product_full_version: &str,
     browser_product: &str,
 ) -> (Value, Value) {
     const GREASE_CHARS: &[&str] = &[" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
@@ -216,8 +871,8 @@ pub fn build_chromium_brand_lists(
     ];
     let base_full = [
         json!({"brand": grease_brand, "version": grease_full}),
-        json!({"brand": "Chromium", "version": full_version}),
-        json!({"brand": product_brand, "version": full_version}),
+        json!({"brand": "Chromium", "version": chromium_full_version}),
+        json!({"brand": product_brand, "version": product_full_version}),
     ];
 
     let order = PERMS[seed % 6];
@@ -230,6 +885,167 @@ pub fn build_chromium_brand_lists(
     (Value::Array(short_arr.to_vec()), Value::Array(full_arr.to_vec()))
 }
 
+/// Microsoft Edge stable builds: `(major, Edge build, latest stable patch)`.
+/// 155-158 come from Microsoft Edge Update history (158.0.4370.61 is the current stable build);
+/// older rows follow the public Edge stable release history. Majors in between are interpolated.
+const EDGE_STABLE_BUILDS: &[(u32, u32, u32)] = &[
+    (109, 1518, 78),
+    (110, 1587, 69),
+    (111, 1661, 62),
+    (112, 1722, 64),
+    (113, 1774, 57),
+    (114, 1823, 67),
+    (115, 1901, 203),
+    (116, 1938, 81),
+    (117, 2045, 60),
+    (118, 2088, 76),
+    (119, 2151, 97),
+    (120, 2210, 91),
+    (121, 2277, 128),
+    (122, 2365, 92),
+    (123, 2420, 81),
+    (124, 2478, 80),
+    (125, 2535, 92),
+    (126, 2592, 113),
+    (127, 2651, 105),
+    (128, 2739, 79),
+    (129, 2792, 89),
+    (130, 2849, 80),
+    (131, 2903, 112),
+    (132, 2957, 140),
+    (133, 3065, 92),
+    (134, 3124, 95),
+    (135, 3179, 85),
+    (136, 3240, 76),
+    (137, 3296, 93),
+    (138, 3351, 95),
+    (139, 3405, 86),
+    (140, 3485, 54),
+    (141, 3537, 57),
+    (142, 3595, 53),
+    (143, 3650, 66),
+    (155, 4283, 45),
+    (156, 4314, 58),
+    (157, 4341, 60),
+    (158, 4370, 61),
+];
+
+/// Recent Edge cadence (155 -> 158) is ~29 builds per major.
+const EDGE_BUILDS_PER_MAJOR_RECENT: u32 = 29;
+/// Patch numbers used for majors without a known release (typical early/mid-cycle stable patches).
+const SYNTH_STABLE_PATCHES: &[u32] = &[45, 52, 58, 61, 64, 71];
+
+/// `(build, patch, exact)` of the Edge stable release for `major`.
+fn edge_build_for_major(major: u32) -> (u32, u32, bool) {
+    if let Some(&(_, b, p)) = EDGE_STABLE_BUILDS.iter().find(|(m, _, _)| *m == major) {
+        return (b, p, true);
+    }
+    let synth_patch = SYNTH_STABLE_PATCHES[(major as usize) % SYNTH_STABLE_PATCHES.len()];
+    let (first_m, first_b, _) = EDGE_STABLE_BUILDS[0];
+    let (last_m, last_b, _) = EDGE_STABLE_BUILDS[EDGE_STABLE_BUILDS.len() - 1];
+    if major < first_m {
+        let back = (first_m - major).saturating_mul(60);
+        return (first_b.saturating_sub(back).max(100), synth_patch, false);
+    }
+    if major > last_m {
+        let fwd = (major - last_m).saturating_mul(EDGE_BUILDS_PER_MAJOR_RECENT);
+        return (last_b.saturating_add(fwd), synth_patch, false);
+    }
+    // Linear interpolation between the surrounding known majors.
+    let lo = EDGE_STABLE_BUILDS.iter().filter(|(m, _, _)| *m < major).last().copied();
+    let hi = EDGE_STABLE_BUILDS.iter().find(|(m, _, _)| *m > major).copied();
+    match (lo, hi) {
+        (Some((lm, lb, _)), Some((hm, hb, _))) => {
+            let span = (hm - lm) as u64;
+            let b = lb as u64 + (hb.saturating_sub(lb) as u64) * ((major - lm) as u64) / span;
+            (b as u32, synth_patch, false)
+        }
+        _ => (last_b, synth_patch, false),
+    }
+}
+
+/// Realistic Microsoft Edge full version for a Chromium full version.
+///
+/// Edge's own build numbers are unrelated to Chromium's (Chromium `158.0.8127.x` ships as Edge
+/// `158.0.4370.x`), so `fullVersionList` / `uaFullVersion` / `Edg/` must never reuse the Chromium build.
+/// Known majors map to a real stable Edge release; unknown majors are interpolated/extrapolated from
+/// the release history. An input that already carries an Edge build for its major is returned as-is,
+/// so calling this twice is harmless.
+pub fn edge_full_version_for(chromium_full_version: &str) -> String {
+    let parts = version_parts(chromium_full_version);
+    let major = parts.first().copied().filter(|m| (1..=9999).contains(m)).unwrap_or(158);
+    let (build, patch, _exact) = edge_build_for_major(major);
+    if parts.len() == 4 && parts[1] == 0 && parts[2] > 0 && parts[2].abs_diff(build) < 1000 {
+        return format!("{}.0.{}.{}", parts[0], parts[2], parts[3]);
+    }
+    format!("{major}.0.{build}.{patch}")
+}
+
+/// Google Chrome stable build per major (desktop & iOS share the build number).
+/// 156/158 match the Chroma kernels (`156.0.8078.x`, `158.0.8127.x`).
+const CHROME_STABLE_BUILDS: &[(u32, u32)] = &[
+    (120, 6099),
+    (121, 6167),
+    (122, 6261),
+    (123, 6312),
+    (124, 6367),
+    (125, 6422),
+    (126, 6478),
+    (127, 6533),
+    (128, 6613),
+    (129, 6668),
+    (130, 6723),
+    (131, 6778),
+    (132, 6834),
+    (133, 6943),
+    (134, 6998),
+    (135, 7049),
+    (136, 7103),
+    (137, 7151),
+    (138, 7204),
+    (139, 7258),
+    (140, 7339),
+    (141, 7390),
+    (142, 7444),
+    (143, 7499),
+    (156, 8078),
+    (158, 8127),
+];
+
+fn chrome_build_for_major(major: u32) -> u32 {
+    if let Some(&(_, b)) = CHROME_STABLE_BUILDS.iter().find(|(m, _)| *m == major) {
+        return b;
+    }
+    let (first_m, first_b) = CHROME_STABLE_BUILDS[0];
+    let (last_m, last_b) = CHROME_STABLE_BUILDS[CHROME_STABLE_BUILDS.len() - 1];
+    if major < first_m {
+        return first_b.saturating_sub((first_m - major).saturating_mul(60)).max(100);
+    }
+    if major > last_m {
+        return last_b.saturating_add((major - last_m).saturating_mul(25));
+    }
+    let lo = CHROME_STABLE_BUILDS.iter().filter(|(m, _)| *m < major).last().copied();
+    let hi = CHROME_STABLE_BUILDS.iter().find(|(m, _)| *m > major).copied();
+    match (lo, hi) {
+        (Some((lm, lb)), Some((hm, hb))) => {
+            let b = lb as u64 + (hb.saturating_sub(lb) as u64) * ((major - lm) as u64) / ((hm - lm) as u64);
+            b as u32
+        }
+        _ => last_b,
+    }
+}
+
+/// A full 4-part Chrome version for `major`: the given one when it is a real build string,
+/// otherwise an estimated stable build (CriOS never uses the reduced `<major>.0.0.0` form).
+fn chrome_full_version_or_estimate(full: &str, major: u32) -> String {
+    let parts = version_parts(full);
+    if parts.len() == 4 && parts[0] == major && parts[2] > 0 {
+        return format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
+    }
+    const CRIOS_PATCHES: &[u32] = &[54, 69, 85, 102, 119];
+    let patch = CRIOS_PATCHES[(major as usize) % CRIOS_PATCHES.len()];
+    format!("{major}.0.{}.{patch}", chrome_build_for_major(major))
+}
 /// Build a deduplicated BCP-47 `languages` stack from a primary language tag without
 /// duplicating short tags (e.g. `"fr"` -> `"fr"`, `"fr-FR"` -> `"fr-FR,fr"`, `"en-US"` -> `"en-US,en"`).
 pub fn build_default_languages(language: &str) -> String {
@@ -244,6 +1060,11 @@ pub fn build_default_languages(language: &str) -> String {
         format!("{lang},{primary}")
     }
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// WebGPU adapter info (audit fingerprint#11)
+// ---------------------------------------------------------------------------------------------
 
 /// Extract an explicit PCI hex device ID like `(0x00001506)` or `0x2684` from a WebGL renderer string.
 fn extract_explicit_pci_id(renderer: &str) -> Option<String> {
@@ -272,286 +1093,466 @@ fn extract_explicit_pci_id(renderer: &str) -> Option<String> {
     None
 }
 
-fn clean_gpu_description(renderer: &str, default_desc: &str) -> String {
-    if let Some(inner) = renderer
-        .strip_prefix("ANGLE (")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        let raw = if parts.len() >= 2 { parts[1] } else { parts[0] };
-        let stripped = raw
-            .split("Direct3D")
-            .next()
-            .unwrap_or(raw)
-            .split("vs_")
-            .next()
-            .unwrap_or(raw)
-            .replace("ANGLE Metal Renderer: ", "")
-            .replace(" OpenGL Engine", "")
-            .replace("/PCIe/SSE2", "")
-            .trim()
-            .to_string();
-        if !stripped.is_empty() {
-            return stripped;
-        }
-    }
-    let cleaned = renderer
-        .replace(" OpenGL Engine", "")
-        .replace("/PCIe/SSE2", "")
-        .trim()
-        .to_string();
-    if cleaned.is_empty() {
-        default_desc.to_string()
-    } else {
-        cleaned
+fn explicit_pci_id(renderer: &str) -> Option<u32> {
+    extract_explicit_pci_id(renderer).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+}
+
+/// Dawn `gpu_info` NVIDIA families (device-id mask 0xFF00).
+fn nvidia_arch_from_pci(id: u32) -> Option<&'static str> {
+    match id & 0xFF00 {
+        0x0D00 => Some("fermi"),
+        0x0F00 | 0x1000 | 0x1100 | 0x1200 => Some("kepler"),
+        0x1300 | 0x1400 | 0x1600 | 0x1700 => Some("maxwell"),
+        0x1500 | 0x1B00 | 0x1C00 | 0x1D00 => Some("pascal"),
+        0x1E00 | 0x1F00 | 0x2100 => Some("turing"),
+        0x2000 | 0x2200 | 0x2400 | 0x2500 => Some("ampere"),
+        0x2600 | 0x2700 | 0x2800 => Some("lovelace"),
+        0x2B00 | 0x2C00 | 0x2D00 | 0x2F00 => Some("blackwell"),
+        _ => None,
     }
 }
 
-/// Model-accurate PCI Device ID & WebGPU microarchitecture mapper (60+ real GPUs + explicit `0xXXXX` parsing).
-pub fn infer_webgpu_from_webgl(vendor: &str, renderer: &str) -> Value {
+/// Dawn `gpu_info` Intel families (device-id mask 0xFF00, Apollo Lake exceptions first).
+fn intel_arch_from_pci(id: u32) -> Option<&'static str> {
+    if matches!(id, 0x0A84 | 0x1A84 | 0x1A85 | 0x5A84 | 0x5A85) {
+        return Some("gen-9");
+    }
+    match id & 0xFF00 {
+        0x0100 | 0x0400 | 0x0A00 | 0x0D00 | 0x0F00 => Some("gen-7"),
+        0x1600 | 0x2200 => Some("gen-8"),
+        0x1900 | 0x3100 | 0x3E00 | 0x5900 | 0x5A00 | 0x8700 | 0x9B00 => Some("gen-9"),
+        0x8A00 | 0x4E00 | 0x4500 => Some("gen-11"),
+        0x4600 | 0x4C00 | 0x4900 | 0x9A00 | 0xA700 => Some("gen-12lp"),
+        0x4F00 | 0x5600 => Some("gen-12hp"),
+        0x7D00 => Some("xe-lpg"),
+        0x6400 => Some("xe-2lpg"),
+        0xE200 => Some("xe-2hpg"),
+        0xB000 => Some("xe-3lpg"),
+        _ => None,
+    }
+}
+
+/// AMD device ids: well-known APU ids first, then Dawn-style 0xFFF0 family masks.
+fn amd_arch_from_pci(id: u32) -> Option<&'static str> {
+    match id {
+        0x15D8 | 0x15DD | 0x15E7 | 0x1636 | 0x1638 | 0x164C => return Some("gcn-5"),
+        0x164E | 0x1681 | 0x1506 => return Some("rdna-2"),
+        0x15BF | 0x15C8 | 0x150E => return Some("rdna-3"),
+        _ => {}
+    }
+    match id & 0xFFF0 {
+        0x6600 | 0x6610 | 0x6660 | 0x6790 | 0x6800 | 0x6810 | 0x6820 | 0x6830 => Some("gcn-1"),
+        // 0x1300 / 0x1310: Kaveri / Godavari APUs, 0x9830: Kabini, 0x9850: Mullins.
+        0x1300 | 0x1310 | 0x6640 | 0x6650 | 0x67A0 | 0x67B0 | 0x9830 | 0x9850 => Some("gcn-2"),
+        // 0x9870: Carrizo / Bristol Ridge APUs, 0x98E0: Stoney.
+        0x6900 | 0x6920 | 0x6930 | 0x7300 | 0x9870 | 0x98E0 => Some("gcn-3"),
+        0x67C0 | 0x67D0 | 0x67E0 | 0x67F0 | 0x6980 | 0x6990 => Some("gcn-4"),
+        0x6860 | 0x6870 | 0x6880 | 0x69A0 => Some("gcn-5"),
+        0x7310 | 0x7340 | 0x7360 => Some("rdna-1"),
+        0x73A0 | 0x73B0 | 0x73C0 | 0x73D0 | 0x73E0 | 0x73F0 | 0x7420 | 0x7430 => Some("rdna-2"),
+        0x7440 | 0x7470 | 0x7480 => Some("rdna-3"),
+        0x7550 | 0x7590 => Some("rdna-4"),
+        _ => None,
+    }
+}
+
+fn first_rule<'a>(t: &str, rules: &'a [(&'a str, &'static str)]) -> Option<&'static str> {
+    rules.iter().find(|(p, _)| t.contains(p)).map(|(_, a)| *a)
+}
+
+fn nvidia_arch_from_name(t: &str) -> Option<&'static str> {
+    const RULES: &[(&str, &str)] = &[
+        ("ada generation", "lovelace"),
+        (" ada ", "lovelace"),
+        ("rtx 50", "blackwell"),
+        ("rtx pro", "blackwell"),
+        ("rtx 40", "lovelace"),
+        ("rtx 30", "ampere"),
+        ("rtx a", "ampere"),
+        ("mx570", "ampere"),
+        ("titan rtx", "turing"),
+        ("quadro rtx", "turing"),
+        ("rtx 20", "turing"),
+        ("gtx 16", "turing"),
+        ("mx550", "turing"),
+        ("mx450", "turing"),
+        ("quadro t", "turing"),
+        (" t400", "turing"),
+        (" t500", "turing"),
+        (" t550", "turing"),
+        (" t600", "turing"),
+        (" t1000", "turing"),
+        (" t1200", "turing"),
+        ("titan xp", "pascal"),
+        ("titan x (pascal)", "pascal"),
+        ("gtx 10", "pascal"),
+        ("gt 1030", "pascal"),
+        ("mx350", "pascal"),
+        ("mx330", "pascal"),
+        ("mx250", "pascal"),
+        ("mx230", "pascal"),
+        ("mx150", "pascal"),
+        ("quadro p", "pascal"),
+        ("titan x", "maxwell"),
+        ("gtx 9", "maxwell"),
+        ("gtx 750", "maxwell"),
+        ("gtx 745", "maxwell"),
+        ("mx130", "maxwell"),
+        ("mx110", "maxwell"),
+        ("quadro m", "maxwell"),
+        ("940m", "maxwell"),
+        ("930m", "maxwell"),
+        ("920m", "maxwell"),
+        ("840m", "maxwell"),
+        ("830m", "maxwell"),
+        ("nvs 810", "maxwell"),
+        ("titan v", "volta"),
+        ("quadro gv100", "volta"),
+        ("titan black", "kepler"),
+        ("titan z", "kepler"),
+        ("gtx titan", "kepler"),
+        ("quadro 410", "kepler"),
+        ("nvs 510", "kepler"),
+        ("gtx 7", "kepler"),
+        ("gtx 6", "kepler"),
+        ("gt 7", "kepler"),
+        ("gt 6", "kepler"),
+        ("quadro k", "kepler"),
+        ("gtx 5", "fermi"),
+        ("gtx 4", "fermi"),
+        ("gt 5", "fermi"),
+        ("gt 4", "fermi"),
+        // Fermi Quadro / NVS boards (numbered without a K / M / P / T generation letter).
+        ("quadro 500m", "fermi"),
+        ("quadro 1000m", "fermi"),
+        ("quadro 2000", "fermi"),
+        ("quadro 3000m", "fermi"),
+        ("quadro 4000", "fermi"),
+        ("quadro 5000", "fermi"),
+        ("quadro 5010m", "fermi"),
+        ("quadro 6000", "fermi"),
+        ("quadro 600", "fermi"),
+        ("nvs 4200m", "fermi"),
+        ("nvs 5200m", "fermi"),
+        ("nvs 5400m", "fermi"),
+        ("nvs 310", "fermi"),
+        ("nvs 315", "fermi"),
+    ];
+    first_rule(t, RULES)
+}
+
+/// Lowercased AMD marketing name in the form the AMD rules expect: `(tm)` / `(r)` dropped, runs of
+/// spaces collapsed and a space after `rx` ("Radeon (TM) RX550/550 Series" -> "radeon rx 550/550 series").
+fn normalized_amd_name(t: &str) -> String {
+    let t = t.to_ascii_lowercase().replace("(tm)", " ").replace("(r)", " ").replace("rx", "rx ");
+    let mut out = String::with_capacity(t.len());
+    let mut last_space = false;
+    for c in t.chars() {
+        if c == ' ' {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out
+}
+
+/// Dawn architecture of an AMD GPU from its marketing name (the PCI id families of
+/// [`amd_arch_from_pci`], expressed as product names). Order matters: specific names first.
+fn amd_arch_from_name(t: &str) -> Option<&'static str> {
+    let t = normalized_amd_name(t);
+    const RULES: &[(&str, &str)] = &[
+        // RDNA 4 / 3 / 2 discrete and integrated parts.
+        ("rx 90", "rdna-4"),
+        ("8060s", "rdna-3"),
+        ("8050s", "rdna-3"),
+        ("8040s", "rdna-3"),
+        ("890m", "rdna-3"),
+        ("880m", "rdna-3"),
+        ("860m", "rdna-3"),
+        ("840m", "rdna-3"),
+        ("780m", "rdna-3"),
+        ("760m", "rdna-3"),
+        ("740m", "rdna-3"),
+        ("radeon pro w7", "rdna-3"),
+        ("rx 7", "rdna-3"),
+        ("680m", "rdna-2"),
+        ("660m", "rdna-2"),
+        ("610m", "rdna-2"),
+        ("radeon pro w6", "rdna-2"),
+        // RX 640 is a Polaris (Lexa) part, not an RX 6000.
+        ("rx 640", "gcn-4"),
+        ("rx 6", "rdna-2"),
+        ("5700", "rdna-1"),
+        ("5600", "rdna-1"),
+        ("5500", "rdna-1"),
+        ("5300", "rdna-1"),
+        // GCN 4 (Polaris).
+        ("rx 590", "gcn-4"),
+        ("rx 580", "gcn-4"),
+        ("rx 570", "gcn-4"),
+        ("rx 560", "gcn-4"),
+        ("rx 550", "gcn-4"),
+        ("rx 540", "gcn-4"),
+        ("rx 480", "gcn-4"),
+        ("rx 470", "gcn-4"),
+        ("rx 460", "gcn-4"),
+        ("pro wx 9100", "gcn-5"),
+        ("pro wx", "gcn-4"),
+        ("pro 5", "gcn-4"),
+        ("polaris", "gcn-4"),
+        // Radeon 500 / 600 OEM parts (no "RX"): Oland/Banks (gcn-1), Topaz/Weston (gcn-3), Lexa (gcn-4).
+        ("radeon 520", "gcn-1"),
+        ("radeon 530", "gcn-3"),
+        ("radeon 535", "gcn-3"),
+        ("radeon 540", "gcn-4"),
+        ("radeon 550", "gcn-4"),
+        ("radeon 610", "gcn-1"),
+        ("radeon 620", "gcn-3"),
+        ("radeon 625", "gcn-3"),
+        ("radeon 630", "gcn-4"),
+        // GCN 5 (Vega).
+        ("radeon vii", "gcn-5"),
+        ("vega", "gcn-5"),
+        // Kaveri / Kabini / Mullins / Carrizo / Bristol Ridge / Stoney APUs ("AMD Radeon R2 ... R7 Graphics");
+        // checked before the numbered R5 / R7 families. In "R7 Graphics + R7 200 Dual Graphics" the APU part
+        // is what Chrome / Dawn reports, and Dual Graphics with an R7 240 / 250 (200 series) board only exists
+        // for the FM2+ Kaveri / Godavari APUs (PCI 0x13xx), which Dawn maps to GCN 2. The bare R3-R7
+        // "Graphics" names are ambiguous between Kaveri (gcn-2) and Carrizo / Bristol Ridge (gcn-3).
+        ("200 dual graphics", "gcn-2"),
+        ("r1e graphics", "gcn-2"),
+        ("r2e graphics", "gcn-2"),
+        ("r2 graphics", "gcn-2"),
+        ("r3 graphics", "gcn-3"),
+        ("r4 graphics", "gcn-3"),
+        ("r5 graphics", "gcn-3"),
+        ("r6 graphics", "gcn-3"),
+        ("r7 graphics", "gcn-3"),
+        // FirePro workstation cards.
+        ("firepro w2100", "gcn-1"),
+        ("firepro w4100", "gcn-1"),
+        ("firepro w4170", "gcn-1"),
+        ("firepro w4300", "gcn-2"),
+        ("firepro w5000", "gcn-1"),
+        ("firepro w5100", "gcn-2"),
+        ("firepro w600", "gcn-1"),
+        ("firepro w7000", "gcn-1"),
+        ("firepro w7100", "gcn-3"),
+        ("firepro w8100", "gcn-2"),
+        ("firepro w9000", "gcn-1"),
+        ("firepro w9100", "gcn-2"),
+        // GCN 3 / 2 / 1 desktop R9 / R7 / R5 families.
+        ("fury", "gcn-3"),
+        ("r9 nano", "gcn-3"),
+        ("r9 380", "gcn-3"),
+        ("r9 285", "gcn-3"),
+        ("r9 m295", "gcn-3"),
+        ("r9 m3", "gcn-3"),
+        ("r9 m290", "gcn-1"),
+        ("r9 m2", "gcn-2"),
+        ("r9 390", "gcn-2"),
+        ("r9 290", "gcn-2"),
+        ("r9 200", "gcn-2"),
+        ("r9 360", "gcn-2"),
+        ("r9 370", "gcn-1"),
+        ("r9 280", "gcn-1"),
+        ("r9 270", "gcn-1"),
+        ("r9 255", "gcn-1"),
+        ("r7 360", "gcn-2"),
+        ("r7 260", "gcn-2"),
+        ("r7 m", "gcn-3"),
+        ("r7 370", "gcn-1"),
+        ("r7 265", "gcn-1"),
+        ("r7 250", "gcn-1"),
+        ("r7 240", "gcn-1"),
+        // R7 200 Series (R7 240 / 250 boards), R7 340 / 350, R7 430 / 435 / 450: Oland / Cape Verde.
+        ("r7 2", "gcn-1"),
+        ("r7 3", "gcn-1"),
+        ("r7 4", "gcn-1"),
+        ("r5 m315", "gcn-3"),
+        ("r5 m", "gcn-1"),
+        ("r5 240", "gcn-1"),
+        // R5 220 / 230 / 235 are Caicos (TeraScale 2) rebrands.
+        ("r5 2", "terascale-2"),
+        // R5 330 / 340 / 340X / 430 / 435: Oland.
+        ("r5 3", "gcn-1"),
+        ("r5 4", "gcn-1"),
+        // Radeon HD 7000 / 8000: Kabini / Temash APUs are gcn-2, HD 7790 is Bonaire, the 7700-7900 cards
+        // are GCN 1, the lower HD 7000 numbers are TeraScale 2 rebrands.
+        ("hd 8180", "gcn-2"),
+        ("hd 8210", "gcn-2"),
+        ("hd 8240", "gcn-2"),
+        ("hd 8250", "gcn-2"),
+        ("hd 8280", "gcn-2"),
+        ("hd 8330", "gcn-2"),
+        ("hd 8400", "gcn-2"),
+        ("hd 7790", "gcn-2"),
+        ("hd 77", "gcn-1"),
+        ("hd 78", "gcn-1"),
+        ("hd 79", "gcn-1"),
+        ("hd 7", "terascale-2"),
+        ("hd 8", "gcn-1"),
+        ("hd 6", "terascale-2"),
+        ("hd 5", "terascale-2"),
+    ];
+    first_rule(&t, RULES)
+}
+
+fn intel_arch_from_name(t: &str) -> Option<&'static str> {
+    const RULES: &[(&str, &str)] = &[
+        ("arc(tm) b", "xe-2hpg"),
+        ("arc b5", "xe-2hpg"),
+        ("140v", "xe-2lpg"),
+        ("130v", "xe-2lpg"),
+        ("140t", "xe-lpg"),
+        ("130t", "xe-lpg"),
+        ("arc(tm) a", "gen-12hp"),
+        ("arc a", "gen-12hp"),
+        ("arc(tm) graphics", "xe-lpg"),
+        ("arc graphics", "xe-lpg"),
+        ("iris(r) xe", "gen-12lp"),
+        ("iris xe", "gen-12lp"),
+        ("xe graphics", "gen-12lp"),
+        ("uhd graphics 7", "gen-12lp"),
+        ("(adl", "gen-12lp"),
+        ("(tgl", "gen-12lp"),
+        ("(rpl", "gen-12lp"),
+        ("plus graphics 6", "gen-9"),
+        // Skylake / Kaby Lake Xeon & Iris parts written with "(R)" / "P" spellings (all gen-9), and the
+        // Haswell / Broadwell Iris (Pro) parts (gen-7 / gen-8); checked before the generic Iris rules.
+        ("graphics 6100", "gen-8"),
+        ("graphics 6200", "gen-8"),
+        ("graphics 5100", "gen-7"),
+        ("pro graphics 5200", "gen-7"),
+        ("graphics 5200", "gen-7"),
+        ("pro graphics 6200", "gen-8"),
+        ("pro graphics 580", "gen-9"),
+        ("pro graphics p580", "gen-9"),
+        ("graphics p5", "gen-9"),
+        ("graphics p6", "gen-9"),
+        ("iris(r) graphics 5", "gen-9"),
+        ("iris(r) graphics 6", "gen-9"),
+        ("iris graphics 5", "gen-9"),
+        ("iris graphics 6", "gen-9"),
+        ("iris(r) plus", "gen-11"),
+        ("iris(tm) plus", "gen-11"),
+        ("iris plus", "gen-11"),
+        ("(icl", "gen-11"),
+        ("(jsl", "gen-11"),
+        ("(ehl", "gen-11"),
+        ("hd graphics 6000", "gen-8"),
+        ("hd graphics 5000", "gen-7"),
+        ("hd graphics 5300", "gen-8"),
+        ("hd graphics 5500", "gen-8"),
+        ("hd graphics 5600", "gen-8"),
+        ("graphics 6100", "gen-8"),
+        ("graphics 6200", "gen-8"),
+        ("hd graphics 400", "gen-8"),
+        ("hd graphics 405", "gen-8"),
+        ("uhd graphics 6", "gen-9"),
+        ("hd graphics 6", "gen-9"),
+        ("hd graphics 5", "gen-9"),
+        ("iris(tm) graphics 5", "gen-9"),
+        ("iris(tm) graphics 6", "gen-9"),
+        ("(cml", "gen-9"),
+        ("(cfl", "gen-9"),
+        ("(kbl", "gen-9"),
+        ("(whl", "gen-9"),
+        ("(glk", "gen-9"),
+        ("(skl", "gen-9"),
+        ("hd graphics 4", "gen-7"),
+        ("hd graphics 25", "gen-7"),
+        ("iris pro", "gen-7"),
+        ("iris(tm) pro", "gen-7"),
+        ("iris opengl", "gen-7"),
+    ];
+    first_rule(t, RULES).or_else(|| {
+        // Un-numbered "HD Graphics" / "HD Graphics Family" (never "UHD"): Bay Trail / Cherry Trail /
+        // Braswell era parts, never a gen-11 / gen-12 GPU.
+        let bare_hd = t.contains("hd graphics") && !t.contains("uhd") && {
+            let after = &t[t.find("hd graphics").unwrap_or(0) + "hd graphics".len()..];
+            !after.trim_start().starts_with(|c: char| c.is_ascii_digit() || c == 'p')
+        };
+        bare_hd.then_some("gen-8")
+    })
+}
+
+fn adreno_arch(t: &str) -> &'static str {
+    let Some(pos) = t.find("adreno") else { return "" };
+    let digits: String = t[pos..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    match digits.len() {
+        3 => match digits.as_bytes()[0] {
+            b'4' => "adreno-4xx",
+            b'5' => "adreno-5xx",
+            b'6' => "adreno-6xx",
+            b'7' => "adreno-7xx",
+            b'8' => "adreno-8xx",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+fn mali_arch(t: &str) -> &'static str {
+    if t.contains("mali-t") {
+        return "midgard";
+    }
+    let model: Option<u32> = ["mali-g", "immortalis-g"].iter().find_map(|tag| {
+        let pos = t.find(tag)?;
+        let digits: String = t[pos + tag.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok()
+    });
+    match model {
+        Some(720 | 620 | 925 | 725 | 625) => "gen-5",
+        Some(715 | 615 | 710 | 610 | 510 | 310 | 78 | 77 | 68 | 57) => "valhall",
+        Some(76 | 72 | 71 | 52 | 51 | 31) => "bifrost",
+        _ => "",
+    }
+}
+
+/// `(vendor, architecture)` exactly as Dawn reports them in `GPUAdapterInfo`.
+fn infer_webgpu_vendor_arch(vendor: &str, renderer: &str) -> (&'static str, &'static str) {
     let text = format!("{vendor} {renderer}").to_ascii_lowercase();
-    let explicit_id = extract_explicit_pci_id(renderer);
+    let pci = explicit_pci_id(renderer);
+    let h = Sha256::digest(text.as_bytes())[0] as usize;
 
-    // 1. Apple Silicon (macOS Metal reports device="" on WebGPU)
-    if text.contains("apple") || text.contains("apple m") {
-        let desc = if text.contains("m4") {
-            "Apple M4"
-        } else if text.contains("m3 max") {
-            "Apple M3 Max"
-        } else if text.contains("m3 pro") {
-            "Apple M3 Pro"
-        } else if text.contains("m3") {
-            "Apple M3"
-        } else if text.contains("m2 max") {
-            "Apple M2 Max"
-        } else if text.contains("m2 pro") {
-            "Apple M2 Pro"
-        } else if text.contains("m2") {
-            "Apple M2"
-        } else if text.contains("m1 max") {
-            "Apple M1 Max"
-        } else if text.contains("m1 pro") {
-            "Apple M1 Pro"
-        } else if text.contains("m1") {
-            "Apple M1"
-        } else {
-            "Apple GPU"
-        };
-        return json!({
-            "block": false,
-            "vendor": "apple",
-            "architecture": "metal-3",
-            "device": "",
-            "description": desc
-        });
+    // 1. Apple Silicon / Apple GPUs (Metal backend reports the GPU family).
+    if text.contains("apple") {
+        return ("apple", "metal-3");
     }
-
-    // 2. NVIDIA (exact PCI Device ID & microarchitecture per GPU model)
+    // 2. NVIDIA: PCI id family first, then model name; unknown models stay "" rather than a random family.
     if text.contains("nvidia") || text.contains("geforce") || text.contains("quadro") || text.contains("rtx") || text.contains("gtx") {
-        let desc = clean_gpu_description(renderer, "NVIDIA GeForce GPU");
-        let (arch, mapped_id): (&str, &str) = if text.contains("5090") {
-            ("blackwell", "0x2b85")
-        } else if text.contains("5080") {
-            ("blackwell", "0x2c02")
-        } else if text.contains("5070 ti") {
-            ("blackwell", "0x2c05")
-        } else if text.contains("5070") {
-            ("blackwell", "0x2f04")
-        } else if text.contains("5060") {
-            ("blackwell", "0x2f08")
-        } else if text.contains("4090") {
-            ("ada-lovelace", "0x2684")
-        } else if text.contains("4080") {
-            ("ada-lovelace", "0x2704")
-        } else if text.contains("4070 ti") {
-            ("ada-lovelace", "0x2782")
-        } else if text.contains("4070") {
-            ("ada-lovelace", "0x2786")
-        } else if text.contains("4060 ti") {
-            ("ada-lovelace", "0x2803")
-        } else if text.contains("4060") {
-            ("ada-lovelace", "0x2882")
-        } else if text.contains("4050") {
-            ("ada-lovelace", "0x28a1")
-        } else if text.contains("3090") {
-            ("ampere", "0x2204")
-        } else if text.contains("3080 ti") {
-            ("ampere", "0x2208")
-        } else if text.contains("3080") {
-            ("ampere", "0x2206")
-        } else if text.contains("3070 ti") {
-            ("ampere", "0x2482")
-        } else if text.contains("3070") {
-            ("ampere", "0x2484")
-        } else if text.contains("3060 ti") {
-            ("ampere", "0x2486")
-        } else if text.contains("3060") {
-            ("ampere", "0x2504")
-        } else if text.contains("3050") {
-            ("ampere", "0x2507")
-        } else if text.contains("2080 ti") {
-            ("turing", "0x1e07")
-        } else if text.contains("2080 super") {
-            ("turing", "0x1e81")
-        } else if text.contains("2080") {
-            ("turing", "0x1e87")
-        } else if text.contains("2070 super") {
-            ("turing", "0x1e84")
-        } else if text.contains("2070") {
-            ("turing", "0x1f07")
-        } else if text.contains("2060 super") {
-            ("turing", "0x1f06")
-        } else if text.contains("2060") {
-            ("turing", "0x1f08")
-        } else if text.contains("1660 super") {
-            ("turing", "0x21c4")
-        } else if text.contains("1660 ti") {
-            ("turing", "0x2182")
-        } else if text.contains("1660") {
-            ("turing", "0x2184")
-        } else if text.contains("1650") {
-            ("turing", "0x1f82")
-        } else if text.contains("1080 ti") {
-            ("pascal", "0x1b06")
-        } else if text.contains("1080") {
-            ("pascal", "0x1b80")
-        } else if text.contains("1070 ti") {
-            ("pascal", "0x1b82")
-        } else if text.contains("1070") {
-            ("pascal", "0x1b81")
-        } else if text.contains("1060") {
-            ("pascal", "0x1c03")
-        } else if text.contains("1050 ti") {
-            ("pascal", "0x1c82")
-        } else if text.contains("1050") {
-            ("pascal", "0x1c81")
-        } else if text.contains("1030") {
-            ("pascal", "0x1d01")
-        } else if text.contains("980 ti") {
-            ("maxwell", "0x17c8")
-        } else if text.contains("980") {
-            ("maxwell", "0x13c0")
-        } else if text.contains("970") {
-            ("maxwell", "0x13c2")
-        } else if text.contains("960") {
-            ("maxwell", "0x1401")
-        } else if text.contains("950") {
-            ("maxwell", "0x1402")
-        } else if text.contains("750") {
-            ("maxwell", "0x1380")
-        } else if text.contains("gt 6") || text.contains("gtx 6") || text.contains("gt 7") || text.contains("gtx 7") {
-            ("kepler", "0x1184")
-        } else if text.contains("mx450") || text.contains("mx350") || text.contains("mx250") || text.contains("mx150") {
-            ("pascal", "0x1d10")
-        } else {
-            // Deterministic modern pool fallback rather than always 0x2684
-            let h = Sha256::digest(text.as_bytes());
-            const NV_POOL: &[(&str, &str)] = &[
-                ("turing", "0x1f08"),
-                ("turing", "0x2184"),
-                ("pascal", "0x1c03"),
-                ("ampere", "0x2504"),
-            ];
-            NV_POOL[h[0] as usize % NV_POOL.len()]
-        };
-        return json!({
-            "block": false,
-            "vendor": "nvidia",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_else(|| mapped_id.to_string()),
-            "description": desc
-        });
+        let arch = pci.and_then(nvidia_arch_from_pci).or_else(|| nvidia_arch_from_name(&text)).unwrap_or("");
+        return ("nvidia", arch);
     }
-
-    // 3. AMD / ATI Radeon (exact PCI Device ID & RDNA/GCN microarchitecture)
+    // 3. AMD / ATI Radeon.
     if text.contains("amd") || text.contains("radeon") || text.contains("ati technologies") {
-        let desc = clean_gpu_description(renderer, "AMD Radeon(TM) Graphics");
-        let is_legacy_hd = text.contains("radeon hd") || text.contains("hd 5") || text.contains("hd 6") || text.contains("hd 7") || text.contains("hd 8");
-        let (arch, mapped_id): (&str, &str) = if is_legacy_hd {
-            ("gcn-1", "0x683d")
-        } else if text.contains("7900") {
-            ("rdna-3", "0x744c")
-        } else if text.contains("7800") || text.contains("7700") {
-            ("rdna-3", "0x747e")
-        } else if text.contains("7600") {
-            ("rdna-3", "0x7480")
-        } else if text.contains("6900") || text.contains("6800") {
-            ("rdna-2", "0x73bf")
-        } else if text.contains("6700") || text.contains("6750") {
-            ("rdna-2", "0x73df")
-        } else if text.contains("6600") || text.contains("6650") {
-            ("rdna-2", "0x73ff")
-        } else if text.contains("6500") || text.contains("6400") {
-            ("rdna-2", "0x743f")
-        } else if text.contains("5700") || text.contains("5600") {
-            ("rdna-1", "0x731f")
-        } else if text.contains("5500") || text.contains("5300") {
-            ("rdna-1", "0x7340")
-        } else if text.contains("590") || text.contains("580") || text.contains("570") || text.contains("575") || text.contains("560") || text.contains("polaris") {
-            ("gcn-4", "0x67df")
-        } else if text.contains("480") || text.contains("470") {
-            ("gcn-4", "0x67df")
-        } else if text.contains("460") || text.contains("555") {
-            ("gcn-4", "0x67ef")
-        } else if text.contains("r9 200") || text.contains("r9 290") || text.contains("r9 390") {
-            ("gcn-2", "0x67b1")
-        } else if text.contains("r9 m") || text.contains("r9 280") || text.contains("r9 380") {
-            ("gcn-3", "0x6939")
-        } else if text.contains("vega") {
-            ("gcn-5", "0x15d8")
-        } else if text.contains("680m") || text.contains("780m") {
-            ("rdna-3", "0x15bf")
-        } else {
-            let h = Sha256::digest(text.as_bytes());
-            const AMD_POOL: &[(&str, &str)] = &[
-                ("gcn-5", "0x1638"),
-                ("gcn-5", "0x15d8"),
-                ("rdna-2", "0x164d"),
-                ("gcn-4", "0x67df"),
-            ];
-            AMD_POOL[h[0] as usize % AMD_POOL.len()]
-        };
-        return json!({
-            "block": false,
-            "vendor": "amd",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_else(|| mapped_id.to_string()),
-            "description": desc
+        let arch = pci.and_then(amd_arch_from_pci).or_else(|| amd_arch_from_name(&text)).unwrap_or_else(|| {
+            if text.contains("radeon(tm) graphics") || text.contains("radeon graphics") {
+                // Generic APU name: Renoir/Cezanne (gcn-5), Rembrandt/Raphael (rdna-2) or Phoenix (rdna-3).
+                ["gcn-5", "rdna-2", "rdna-3"][h % 3]
+            } else {
+                ""
+            }
         });
+        return ("amd", arch);
     }
-
-    // 4. Mobile GPUs (Qualcomm Adreno / ARM Mali / PowerVR Imagination / Samsung Xclipse)
+    // 4. Mobile GPUs (Qualcomm Adreno / ARM Mali / PowerVR Imagination / Samsung Xclipse).
     if text.contains("qualcomm") || text.contains("adreno") {
-        let desc = clean_gpu_description(renderer, "Qualcomm Adreno");
-        return json!({
-            "block": false,
-            "vendor": "qualcomm",
-            "architecture": "adreno",
-            "device": explicit_id.unwrap_or_default(),
-            "description": desc
-        });
+        return ("qualcomm", adreno_arch(&text));
     }
-    if text.contains("mali")
-        || text.contains("immortalis")
-        || text.contains("(arm)")
-        || text.contains("(arm,")
-    {
-        let desc = clean_gpu_description(renderer, "ARM Mali");
-        let arch = if text.contains("immortalis") || text.contains("g720") || text.contains("g620") {
-            "5th-gen"
-        } else {
-            "valhall"
-        };
-        return json!({
-            "block": false,
-            "vendor": "arm",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_default(),
-            "description": desc
-        });
+    if text.contains("mali") || text.contains("immortalis") || text.contains("(arm)") || text.contains("(arm,") {
+        return ("arm", mali_arch(&text));
     }
     if text.contains("powervr") || text.contains("imagination") {
-        let desc = clean_gpu_description(renderer, "PowerVR Rogue");
         let arch = if text.contains("b-series") || text.contains("bxs") || text.contains("bxm") {
             "b-series"
         } else if text.contains("d-series") || text.contains("dxt") {
@@ -559,95 +1560,47 @@ pub fn infer_webgpu_from_webgl(vendor: &str, renderer: &str) -> Value {
         } else {
             "rogue"
         };
-        return json!({
-            "block": false,
-            "vendor": "img-tec",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_default(),
-            "description": desc
-        });
+        return ("img-tec", arch);
     }
     if text.contains("xclipse") || (text.contains("samsung") && !text.contains("intel")) {
-        let desc = clean_gpu_description(renderer, "Samsung Xclipse");
         let arch = if text.contains("940") || text.contains("950") || text.contains("540") {
             "rdna-3"
         } else {
             "rdna-2"
         };
-        return json!({
-            "block": false,
-            "vendor": "samsung",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_default(),
-            "description": desc
-        });
+        return ("samsung", arch);
     }
-
-    // 5. Intel (Arc / Iris Xe / UHD / Iris Plus / HD Graphics)
+    // 5. Intel (Arc / Iris Xe / UHD / Iris Plus / HD Graphics).
     if text.contains("intel")
         || text.contains("iris")
         || text.contains("uhd")
         || text.contains("hd graphics")
         || text.contains("arc ")
+        || text.contains("arc(tm)")
     {
-        let desc = clean_gpu_description(renderer, "Intel(R) UHD Graphics");
-        let (arch, mapped_id): (&str, &str) = if text.contains("arc a770") || text.contains("arc a750") {
-            ("xe-lpg", "0x56a0")
-        } else if text.contains("arc a380") || text.contains("arc") {
-            ("xe-lpg", "0x56a5")
-        } else if text.contains("iris(r) xe") || text.contains("iris xe") {
-            ("gen-12lp", "0x9a49")
-        } else if text.contains("uhd graphics 770") || text.contains("uhd graphics 750") || text.contains("uhd graphics 730") {
-            ("gen-12lp", "0x4680")
-        } else if text.contains("uhd graphics 630") {
-            ("gen-9", "0x3e92")
-        } else if text.contains("uhd graphics 620") {
-            ("gen-9", "0x5917")
-        } else if text.contains("uhd graphics 610") {
-            ("gen-9", "0x3e93")
-        } else if text.contains("uhd graphics 605") || text.contains("uhd graphics 600") {
-            ("gen-9", "0x3185")
-        } else if text.contains("iris") && (text.contains("655") || text.contains("645") || text.contains("640")) {
-            ("gen-9", "0x3ea5")
-        } else if text.contains("iris") && (text.contains("550") || text.contains("540")) {
-            ("gen-9", "0x1927")
-        } else if text.contains("hd graphics 630") {
-            ("gen-9", "0x5912")
-        } else if text.contains("hd graphics 620") {
-            ("gen-9", "0x5916")
-        } else if text.contains("hd graphics 530") {
-            ("gen-9", "0x1912")
-        } else if text.contains("hd graphics 520") {
-            ("gen-9", "0x1916")
-        } else if text.contains("hd graphics 5300") || text.contains("hd graphics 5500") {
-            ("gen-8", "0x1616")
-        } else {
-            let h = Sha256::digest(text.as_bytes());
-            const INTEL_POOL: &[(&str, &str)] = &[
-                ("gen-12lp", "0x46a6"),
-                ("gen-12lp", "0x9a49"),
-                ("gen-9", "0x3e92"),
-                ("gen-9", "0x5917"),
-            ];
-            INTEL_POOL[h[0] as usize % INTEL_POOL.len()]
-        };
-        return json!({
-            "block": false,
-            "vendor": "intel",
-            "architecture": arch,
-            "device": explicit_id.unwrap_or_else(|| mapped_id.to_string()),
-            "description": desc
+        let arch = pci.and_then(intel_arch_from_pci).or_else(|| intel_arch_from_name(&text)).unwrap_or_else(|| {
+            // Bare "Intel(R) UHD/HD Graphics": Comet Lake (gen-9), Jasper Lake (gen-11) or Tiger/Alder Lake (gen-12lp).
+            ["gen-9", "gen-11", "gen-12lp"][h % 3]
         });
+        return ("intel", arch);
     }
+    // 6. Unknown vendor: never invent a family.
+    ("", "")
+}
 
-    // 6. Unknown custom GPU vendor: never mis-map onto Intel gen-12lp / 0x46a6!
-    let desc = clean_gpu_description(renderer, "GPU");
+/// WebGPU `GPUAdapterInfo` derived from the WebGL vendor/renderer.
+///
+/// Stock Chrome exposes only `vendor` and `architecture`; `device` and `description` are empty strings
+/// unless the "WebGPU Developer Features" flag is on, so they are always empty here. Architecture names
+/// are restricted to the ones Dawn really reports (`lovelace`, `gen-12hp`, `adreno-7xx`, `gen-5`, ...).
+pub fn infer_webgpu_from_webgl(vendor: &str, renderer: &str) -> Value {
+    let (v, arch) = infer_webgpu_vendor_arch(vendor, renderer);
     json!({
         "block": false,
-        "vendor": "",
-        "architecture": "",
-        "device": explicit_id.unwrap_or_default(),
-        "description": desc
+        "vendor": v,
+        "architecture": arch,
+        "device": "",
+        "description": ""
     })
 }
 
@@ -791,9 +1744,28 @@ pub fn is_os_coherent_gpu(os_family: &str, vendor: &str, renderer: &str) -> bool
     }
 }
 
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn sample_os_fonts(os_family: &str, os_ver: &str, rng: &mut StdRng) -> Vec<&'static str> {
+    sample_os_fonts_for(os_family, os_ver, "chrome", rng)
+}
+
+fn sample_os_fonts_for(os_family: &str, os_ver: &str, browser_product: &str, rng: &mut StdRng) -> Vec<&'static str> {
+    if matches!(os_family, "macos" | "ios") {
+        // A Mac exposes the complete stock library; only genuinely user-installed families vary.
+        let mut out: Vec<&'static str> = CORE_FONTS_MACOS.to_vec();
+        out.extend_from_slice(STOCK_SUPPLEMENTAL_FONTS_MACOS);
+        if os_family == "macos" && browser_product != "safari" {
+            let mut pool: Vec<&'static str> = USER_FONTS_MACOS.to_vec();
+            pool.shuffle(rng);
+            let take = weighted_pick(&[(0usize, 45), (1, 25), (2, 18), (3, 12)], rng).min(pool.len());
+            out.extend_from_slice(&pool[..take]);
+        }
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
     let (core, opt): (&[&str], &[&str]) = match os_family {
-        "macos" | "ios" => (CORE_FONTS_MACOS, OPTIONAL_FONTS_MACOS),
         "linux" => (CORE_FONTS_LINUX, OPTIONAL_FONTS_LINUX),
         "android" => (CORE_FONTS_ANDROID, OPTIONAL_FONTS_ANDROID),
         _ => (CORE_FONTS_WINDOWS, OPTIONAL_FONTS_WINDOWS),
@@ -820,204 +1792,612 @@ fn sample_os_fonts(os_family: &str, os_ver: &str, rng: &mut StdRng) -> Vec<&'sta
     out
 }
 
+// ---------------------------------------------------------------------------------------------
+// SpeechSynthesis voice inventories (audit fingerprint#10)
+// ---------------------------------------------------------------------------------------------
+
+/// Windows OneCore voices as listed by Chromium-based browsers (`Microsoft <Name> - <Language>`).
+const WIN_ONECORE_VOICES: &[(&str, &str)] = &[
+    ("de-DE", "Microsoft Hedda - German (Germany)"),
+    ("de-DE", "Microsoft Katja - German (Germany)"),
+    ("de-DE", "Microsoft Stefan - German (Germany)"),
+    ("en-AU", "Microsoft Catherine - English (Australia)"),
+    ("en-AU", "Microsoft James - English (Australia)"),
+    ("en-CA", "Microsoft Linda - English (Canada)"),
+    ("en-CA", "Microsoft Richard - English (Canada)"),
+    ("en-GB", "Microsoft George - English (United Kingdom)"),
+    ("en-GB", "Microsoft Hazel - English (United Kingdom)"),
+    ("en-GB", "Microsoft Susan - English (United Kingdom)"),
+    ("en-IE", "Microsoft Sean - English (Ireland)"),
+    ("en-IN", "Microsoft Heera - English (India)"),
+    ("en-IN", "Microsoft Ravi - English (India)"),
+    ("en-US", "Microsoft David - English (United States)"),
+    ("en-US", "Microsoft Mark - English (United States)"),
+    ("en-US", "Microsoft Zira - English (United States)"),
+    ("es-ES", "Microsoft Helena - Spanish (Spain)"),
+    ("es-ES", "Microsoft Laura - Spanish (Spain)"),
+    ("es-ES", "Microsoft Pablo - Spanish (Spain)"),
+    ("es-MX", "Microsoft Raul - Spanish (Mexico)"),
+    ("es-MX", "Microsoft Sabina - Spanish (Mexico)"),
+    ("fr-CA", "Microsoft Caroline - French (Canada)"),
+    ("fr-CA", "Microsoft Claude - French (Canada)"),
+    ("fr-CA", "Microsoft Nathalie - French (Canada)"),
+    ("fr-FR", "Microsoft Hortense - French (France)"),
+    ("fr-FR", "Microsoft Julie - French (France)"),
+    ("fr-FR", "Microsoft Paul - French (France)"),
+    ("it-IT", "Microsoft Elsa - Italian (Italy)"),
+    ("it-IT", "Microsoft Cosimo - Italian (Italy)"),
+    ("ja-JP", "Microsoft Ayumi - Japanese (Japan)"),
+    ("ja-JP", "Microsoft Haruka - Japanese (Japan)"),
+    ("ja-JP", "Microsoft Ichiro - Japanese (Japan)"),
+    ("ja-JP", "Microsoft Sayaka - Japanese (Japan)"),
+    ("ko-KR", "Microsoft Heami - Korean (Korea)"),
+    ("nl-NL", "Microsoft Frank - Dutch (Netherlands)"),
+    ("pl-PL", "Microsoft Paulina - Polish (Poland)"),
+    ("pt-BR", "Microsoft Maria - Portuguese (Brazil)"),
+    ("pt-BR", "Microsoft Daniel - Portuguese (Brazil)"),
+    ("ru-RU", "Microsoft Irina - Russian (Russia)"),
+    ("ru-RU", "Microsoft Pavel - Russian (Russia)"),
+    ("zh-CN", "Microsoft Huihui - Chinese (Simplified, PRC)"),
+    ("zh-CN", "Microsoft Kangkang - Chinese (Simplified, PRC)"),
+    ("zh-CN", "Microsoft Yaoyao - Chinese (Simplified, PRC)"),
+    ("zh-HK", "Microsoft Tracy - Chinese (Traditional, Hong Kong S.A.R.)"),
+    ("zh-HK", "Microsoft Danny - Chinese (Traditional, Hong Kong S.A.R.)"),
+    ("zh-TW", "Microsoft Hanhan - Chinese (Traditional, Taiwan)"),
+    ("zh-TW", "Microsoft Yating - Chinese (Traditional, Taiwan)"),
+    ("zh-TW", "Microsoft Zhiwei - Chinese (Traditional, Taiwan)"),
+];
+
+/// Classic SAPI 5 desktop voices as enumerated by Firefox (`urn:moz-tts:sapi:` voices).
+const WIN_SAPI_DESKTOP_VOICES: &[(&str, &str)] = &[
+    ("de-DE", "Microsoft Hedda Desktop - German"),
+    ("en-GB", "Microsoft Hazel Desktop - English (Great Britain)"),
+    ("en-US", "Microsoft David Desktop - English (United States)"),
+    ("en-US", "Microsoft Zira Desktop - English (United States)"),
+    ("es-ES", "Microsoft Helena Desktop - Spanish (Spain)"),
+    ("fr-FR", "Microsoft Hortense Desktop - French"),
+    ("it-IT", "Microsoft Elsa Desktop - Italian (Italy)"),
+    ("ja-JP", "Microsoft Haruka Desktop - Japanese"),
+    ("ko-KR", "Microsoft Heami Desktop - Korean"),
+    ("pl-PL", "Microsoft Paulina Desktop - Polish"),
+    ("pt-BR", "Microsoft Maria Desktop - Portuguese(Brazil)"),
+    ("ru-RU", "Microsoft Irina Desktop - Russian"),
+    ("zh-CN", "Microsoft Huihui Desktop - Chinese (Simplified)"),
+    ("zh-HK", "Microsoft Tracy Desktop - Chinese(Traditional, HongKong SAR)"),
+    ("zh-TW", "Microsoft Hanhan Desktop - Chinese (Taiwan)"),
+];
+
+/// Google Chrome's bundled network TTS voices (desktop Windows/macOS/Linux only; never in Edge,
+/// Safari, Firefox, Android or iOS), in Chrome's listing order.
+const GOOGLE_NETWORK_VOICES: &[(&str, &str)] = &[
+    ("Google Deutsch", "de-DE"),
+    ("Google US English", "en-US"),
+    ("Google UK English Female", "en-GB"),
+    ("Google UK English Male", "en-GB"),
+    ("Google español", "es-ES"),
+    ("Google español de Estados Unidos", "es-US"),
+    ("Google français", "fr-FR"),
+    ("Google हिन्दी", "hi-IN"),
+    ("Google Bahasa Indonesia", "id-ID"),
+    ("Google italiano", "it-IT"),
+    ("Google 日本語", "ja-JP"),
+    ("Google 한국의", "ko-KR"),
+    ("Google Nederlands", "nl-NL"),
+    ("Google polski", "pl-PL"),
+    ("Google português do Brasil", "pt-BR"),
+    ("Google русский", "ru-RU"),
+    ("Google 普通话（中国大陆）", "zh-CN"),
+    ("Google 粤語（香港）", "zh-HK"),
+    ("Google 國語（臺灣）", "zh-TW"),
+];
+
+/// Microsoft Edge "Read aloud" online neural voices exposed through `speechSynthesis`
+/// (`Microsoft <Name> Online (Natural) - <Language>`): `(lang, name, language label)`.
+const EDGE_ONLINE_VOICES: &[(&str, &str, &str)] = &[
+    ("ar-SA", "Hamed", "Arabic (Saudi Arabia)"),
+    ("ar-SA", "Zariyah", "Arabic (Saudi Arabia)"),
+    ("cs-CZ", "Antonin", "Czech (Czechia)"),
+    ("cs-CZ", "Vlasta", "Czech (Czechia)"),
+    ("da-DK", "Christel", "Danish (Denmark)"),
+    ("da-DK", "Jeppe", "Danish (Denmark)"),
+    ("de-AT", "Ingrid", "German (Austria)"),
+    ("de-AT", "Jonas", "German (Austria)"),
+    ("de-CH", "Jan", "German (Switzerland)"),
+    ("de-CH", "Leni", "German (Switzerland)"),
+    ("de-DE", "Amala", "German (Germany)"),
+    ("de-DE", "Conrad", "German (Germany)"),
+    ("de-DE", "FlorianMultilingual", "German (Germany)"),
+    ("de-DE", "Katja", "German (Germany)"),
+    ("de-DE", "Killian", "German (Germany)"),
+    ("de-DE", "SeraphinaMultilingual", "German (Germany)"),
+    ("el-GR", "Athina", "Greek (Greece)"),
+    ("el-GR", "Nestoras", "Greek (Greece)"),
+    ("en-AU", "Natasha", "English (Australia)"),
+    ("en-AU", "William", "English (Australia)"),
+    ("en-CA", "Clara", "English (Canada)"),
+    ("en-CA", "Liam", "English (Canada)"),
+    ("en-GB", "Libby", "English (United Kingdom)"),
+    ("en-GB", "Maisie", "English (United Kingdom)"),
+    ("en-GB", "Ryan", "English (United Kingdom)"),
+    ("en-GB", "Sonia", "English (United Kingdom)"),
+    ("en-GB", "Thomas", "English (United Kingdom)"),
+    ("en-HK", "Sam", "English (Hong Kong SAR)"),
+    ("en-HK", "Yan", "English (Hong Kong SAR)"),
+    ("en-IE", "Connor", "English (Ireland)"),
+    ("en-IE", "Emily", "English (Ireland)"),
+    ("en-IN", "Neerja", "English (India)"),
+    ("en-IN", "Prabhat", "English (India)"),
+    ("en-KE", "Asilia", "English (Kenya)"),
+    ("en-KE", "Chilemba", "English (Kenya)"),
+    ("en-NG", "Abeo", "English (Nigeria)"),
+    ("en-NG", "Ezinne", "English (Nigeria)"),
+    ("en-NZ", "Mitchell", "English (New Zealand)"),
+    ("en-NZ", "Molly", "English (New Zealand)"),
+    ("en-PH", "James", "English (Philippines)"),
+    ("en-PH", "Rosa", "English (Philippines)"),
+    ("en-SG", "Luna", "English (Singapore)"),
+    ("en-SG", "Wayne", "English (Singapore)"),
+    ("en-TZ", "Elimu", "English (Tanzania)"),
+    ("en-TZ", "Imani", "English (Tanzania)"),
+    ("en-US", "Ana", "English (United States)"),
+    ("en-US", "Andrew", "English (United States)"),
+    ("en-US", "AndrewMultilingual", "English (United States)"),
+    ("en-US", "Aria", "English (United States)"),
+    ("en-US", "Ava", "English (United States)"),
+    ("en-US", "AvaMultilingual", "English (United States)"),
+    ("en-US", "Brian", "English (United States)"),
+    ("en-US", "BrianMultilingual", "English (United States)"),
+    ("en-US", "Christopher", "English (United States)"),
+    ("en-US", "Emma", "English (United States)"),
+    ("en-US", "EmmaMultilingual", "English (United States)"),
+    ("en-US", "Eric", "English (United States)"),
+    ("en-US", "Guy", "English (United States)"),
+    ("en-US", "Jenny", "English (United States)"),
+    ("en-US", "Michelle", "English (United States)"),
+    ("en-US", "Roger", "English (United States)"),
+    ("en-US", "Steffan", "English (United States)"),
+    ("en-ZA", "Leah", "English (South Africa)"),
+    ("en-ZA", "Luke", "English (South Africa)"),
+    ("es-AR", "Elena", "Spanish (Argentina)"),
+    ("es-AR", "Tomas", "Spanish (Argentina)"),
+    ("es-CO", "Gonzalo", "Spanish (Colombia)"),
+    ("es-CO", "Salome", "Spanish (Colombia)"),
+    ("es-ES", "Alvaro", "Spanish (Spain)"),
+    ("es-ES", "Elvira", "Spanish (Spain)"),
+    ("es-ES", "Ximena", "Spanish (Spain)"),
+    ("es-MX", "Dalia", "Spanish (Mexico)"),
+    ("es-MX", "Jorge", "Spanish (Mexico)"),
+    ("es-US", "Alonso", "Spanish (United States)"),
+    ("es-US", "Paloma", "Spanish (United States)"),
+    ("fi-FI", "Harri", "Finnish (Finland)"),
+    ("fi-FI", "Noora", "Finnish (Finland)"),
+    ("fr-BE", "Charline", "French (Belgium)"),
+    ("fr-BE", "Gerard", "French (Belgium)"),
+    ("fr-CA", "Antoine", "French (Canada)"),
+    ("fr-CA", "Jean", "French (Canada)"),
+    ("fr-CA", "Sylvie", "French (Canada)"),
+    ("fr-CA", "Thierry", "French (Canada)"),
+    ("fr-CH", "Ariane", "French (Switzerland)"),
+    ("fr-CH", "Fabrice", "French (Switzerland)"),
+    ("fr-FR", "Denise", "French (France)"),
+    ("fr-FR", "Eloise", "French (France)"),
+    ("fr-FR", "Henri", "French (France)"),
+    ("fr-FR", "RemyMultilingual", "French (France)"),
+    ("fr-FR", "VivienneMultilingual", "French (France)"),
+    ("he-IL", "Avri", "Hebrew (Israel)"),
+    ("he-IL", "Hila", "Hebrew (Israel)"),
+    ("hi-IN", "Madhur", "Hindi (India)"),
+    ("hi-IN", "Swara", "Hindi (India)"),
+    ("hu-HU", "Noemi", "Hungarian (Hungary)"),
+    ("hu-HU", "Tamas", "Hungarian (Hungary)"),
+    ("id-ID", "Ardi", "Indonesian (Indonesia)"),
+    ("id-ID", "Gadis", "Indonesian (Indonesia)"),
+    ("it-IT", "Diego", "Italian (Italy)"),
+    ("it-IT", "Elsa", "Italian (Italy)"),
+    ("it-IT", "GiuseppeMultilingual", "Italian (Italy)"),
+    ("it-IT", "Isabella", "Italian (Italy)"),
+    ("ja-JP", "Keita", "Japanese (Japan)"),
+    ("ja-JP", "Nanami", "Japanese (Japan)"),
+    ("ko-KR", "HyunsuMultilingual", "Korean (Korea)"),
+    ("ko-KR", "InJoon", "Korean (Korea)"),
+    ("ko-KR", "SunHi", "Korean (Korea)"),
+    ("nb-NO", "Finn", "Norwegian Bokmål (Norway)"),
+    ("nb-NO", "Pernille", "Norwegian Bokmål (Norway)"),
+    ("nl-BE", "Arnaud", "Dutch (Belgium)"),
+    ("nl-BE", "Dena", "Dutch (Belgium)"),
+    ("nl-NL", "Colette", "Dutch (Netherlands)"),
+    ("nl-NL", "Fenna", "Dutch (Netherlands)"),
+    ("nl-NL", "Maarten", "Dutch (Netherlands)"),
+    ("pl-PL", "Marek", "Polish (Poland)"),
+    ("pl-PL", "Zofia", "Polish (Poland)"),
+    ("pt-BR", "Antonio", "Portuguese (Brazil)"),
+    ("pt-BR", "Francisca", "Portuguese (Brazil)"),
+    ("pt-BR", "ThalitaMultilingual", "Portuguese (Brazil)"),
+    ("pt-PT", "Duarte", "Portuguese (Portugal)"),
+    ("pt-PT", "Raquel", "Portuguese (Portugal)"),
+    ("ro-RO", "Alina", "Romanian (Romania)"),
+    ("ro-RO", "Emil", "Romanian (Romania)"),
+    ("ru-RU", "Dmitry", "Russian (Russia)"),
+    ("ru-RU", "Svetlana", "Russian (Russia)"),
+    ("sv-SE", "Mattias", "Swedish (Sweden)"),
+    ("sv-SE", "Sofie", "Swedish (Sweden)"),
+    ("th-TH", "Niwat", "Thai (Thailand)"),
+    ("th-TH", "Premwadee", "Thai (Thailand)"),
+    ("uk-UA", "Ostap", "Ukrainian (Ukraine)"),
+    ("uk-UA", "Polina", "Ukrainian (Ukraine)"),
+    ("vi-VN", "HoaiMy", "Vietnamese (Vietnam)"),
+    ("vi-VN", "NamMinh", "Vietnamese (Vietnam)"),
+    ("zh-CN", "Xiaoxiao", "Chinese (Mainland)"),
+    ("zh-CN", "Xiaoyi", "Chinese (Mainland)"),
+    ("zh-CN", "Yunjian", "Chinese (Mainland)"),
+    ("zh-CN", "Yunxi", "Chinese (Mainland)"),
+    ("zh-CN", "Yunxia", "Chinese (Mainland)"),
+    ("zh-CN", "Yunyang", "Chinese (Mainland)"),
+    ("zh-HK", "HiuGaai", "Chinese (Cantonese Traditional)"),
+    ("zh-HK", "HiuMaan", "Chinese (Cantonese Traditional)"),
+    ("zh-HK", "WanLung", "Chinese (Cantonese Traditional)"),
+    ("zh-TW", "HsiaoChen", "Chinese (Taiwan)"),
+    ("zh-TW", "HsiaoYu", "Chinese (Taiwan)"),
+    ("zh-TW", "YunJhe", "Chinese (Taiwan)"),
+];
+
+/// Stock macOS / iOS compact voices: `(display name, lang, identifier suffix)`.
+const APPLE_COMPACT_VOICES: &[(&str, &str, &str)] = &[
+    ("Majed", "ar-001", "Maged"),
+    ("Daria", "bg-BG", "Daria"),
+    ("Montse", "ca-ES", "Montserrat"),
+    ("Zuzana", "cs-CZ", "Zuzana"),
+    ("Sara", "da-DK", "Sara"),
+    ("Anna", "de-DE", "Anna"),
+    ("Melina", "el-GR", "Melina"),
+    ("Karen", "en-AU", "Karen"),
+    ("Daniel", "en-GB", "Daniel"),
+    ("Moira", "en-IE", "Moira"),
+    ("Rishi", "en-IN", "Rishi"),
+    ("Samantha", "en-US", "Samantha"),
+    ("Tessa", "en-ZA", "Tessa"),
+    ("Mónica", "es-ES", "Monica"),
+    ("Paulina", "es-MX", "Paulina"),
+    ("Satu", "fi-FI", "Satu"),
+    ("Amélie", "fr-CA", "Amelie"),
+    ("Thomas", "fr-FR", "Thomas"),
+    ("Carmit", "he-IL", "Carmit"),
+    ("Lekha", "hi-IN", "Lekha"),
+    ("Lana", "hr-HR", "Lana"),
+    ("Tünde", "hu-HU", "Mariska"),
+    ("Damayanti", "id-ID", "Damayanti"),
+    ("Alice", "it-IT", "Alice"),
+    ("Kyoko", "ja-JP", "Kyoko"),
+    ("Yuna", "ko-KR", "Yuna"),
+    ("Amira", "ms-MY", "Amira"),
+    ("Nora", "nb-NO", "Nora"),
+    ("Ellen", "nl-BE", "Ellen"),
+    ("Xander", "nl-NL", "Xander"),
+    ("Zosia", "pl-PL", "Zosia"),
+    ("Luciana", "pt-BR", "Luciana"),
+    ("Joana", "pt-PT", "Joana"),
+    ("Ioana", "ro-RO", "Ioana"),
+    ("Milena", "ru-RU", "Milena"),
+    ("Laura", "sk-SK", "Laura"),
+    ("Alva", "sv-SE", "Alva"),
+    ("Kanya", "th-TH", "Kanya"),
+    ("Yelda", "tr-TR", "Yelda"),
+    ("Lesya", "uk-UA", "Lesya"),
+    ("Linh", "vi-VN", "Linh"),
+    ("Tingting", "zh-CN", "Tingting"),
+    ("Sinji", "zh-HK", "Sinji"),
+    ("Meijia", "zh-TW", "Meijia"),
+];
+
+/// Classic Apple novelty voices (all en-US): `(display name, identifier suffix)`.
+const APPLE_NOVELTY_VOICES: &[(&str, &str)] = &[
+    ("Albert", "Albert"),
+    ("Bad News", "BadNews"),
+    ("Bahh", "Bahh"),
+    ("Bells", "Bells"),
+    ("Boing", "Boing"),
+    ("Bubbles", "Bubbles"),
+    ("Cellos", "Cellos"),
+    ("Fred", "Fred"),
+    ("Good News", "GoodNews"),
+    ("Jester", "Hysterical"),
+    ("Junior", "Junior"),
+    ("Kathy", "Kathy"),
+    ("Organ", "Organ"),
+    ("Ralph", "Ralph"),
+    ("Superstar", "Princess"),
+    ("Trinoids", "Trinoids"),
+    ("Whisper", "Whisper"),
+    ("Wobble", "Deranged"),
+    ("Zarvox", "Zarvox"),
+];
+
+const APPLE_ELOQUENCE_VOICES: &[&str] = &["Eddy", "Flo", "Grandma", "Grandpa", "Reed", "Rocko", "Sandy", "Shelley"];
+
+/// Android system TTS locales as surfaced by Chrome on Android (`<language> <country>` names).
+const ANDROID_TTS_VOICES: &[(&str, &str)] = &[
+    ("de-DE", "Deutsch Deutschland"),
+    ("en-AU", "English Australia"),
+    ("en-GB", "English United Kingdom"),
+    ("en-IN", "English India"),
+    ("en-US", "English United States"),
+    ("es-ES", "español España"),
+    ("es-US", "español Estados Unidos"),
+    ("fr-CA", "français Canada"),
+    ("fr-FR", "français France"),
+    ("hi-IN", "हिन्दी भारत"),
+    ("it-IT", "italiano Italia"),
+    ("ja-JP", "日本語 日本"),
+    ("ko-KR", "한국어 대한민국"),
+    ("nl-NL", "Nederlands Nederland"),
+    ("pl-PL", "polski Polska"),
+    ("pt-BR", "português Brasil"),
+    ("pt-PT", "português Portugal"),
+    ("ru-RU", "русский Россия"),
+    ("th-TH", "ไทย ไทย"),
+    ("tr-TR", "Türkçe Türkiye"),
+    ("vi-VN", "Tiếng Việt Việt Nam"),
+    ("zh-CN", "中文 中国"),
+    ("zh-TW", "中文 台灣"),
+];
+
+struct VoiceSpec {
+    name: String,
+    lang: String,
+    uri: String,
+    local: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppleVoiceUri {
+    /// Chromium on macOS: `voiceURI == name`.
+    Name,
+    /// WebKit (Safari, every iOS browser): the voice identifier.
+    Identifier,
+    /// Firefox on macOS: `urn:moz-tts:osx:<identifier>`.
+    MozOsx,
+}
+
+/// Canonical locale used to pick OS voices for a profile language (`"fr"` -> `"fr-FR"`, `"zh-Hant-TW"` -> `"zh-TW"`).
+fn voice_locale(language: &str) -> String {
+    let norm = language.trim().replace('_', "-").to_ascii_lowercase();
+    let mut it = norm.split('-');
+    let primary = it.next().unwrap_or("en").to_string();
+    let rest: Vec<&str> = it.collect();
+    let has = |r: &str| rest.iter().any(|x| *x == r);
+    let loc = match primary.as_str() {
+        "en" => {
+            if has("gb") || has("uk") {
+                "en-GB"
+            } else if has("au") {
+                "en-AU"
+            } else if has("in") {
+                "en-IN"
+            } else if has("ca") {
+                "en-CA"
+            } else if has("ie") {
+                "en-IE"
+            } else if has("za") {
+                "en-ZA"
+            } else {
+                "en-US"
+            }
+        }
+        "zh" => {
+            if has("tw") || has("hant") {
+                "zh-TW"
+            } else if has("hk") || has("mo") {
+                "zh-HK"
+            } else {
+                "zh-CN"
+            }
+        }
+        "pt" => if has("pt") { "pt-PT" } else { "pt-BR" },
+        "es" => if has("mx") || has("419") || has("us") || has("ar") || has("co") { "es-MX" } else { "es-ES" },
+        "fr" => if has("ca") { "fr-CA" } else { "fr-FR" },
+        "nl" => if has("be") { "nl-BE" } else { "nl-NL" },
+        "de" => "de-DE",
+        "it" => "it-IT",
+        "ja" => "ja-JP",
+        "ko" => "ko-KR",
+        "ru" => "ru-RU",
+        "pl" => "pl-PL",
+        "sv" => "sv-SE",
+        "da" => "da-DK",
+        "fi" => "fi-FI",
+        "nb" | "no" => "nb-NO",
+        "tr" => "tr-TR",
+        "cs" => "cs-CZ",
+        "el" => "el-GR",
+        "he" | "iw" => "he-IL",
+        "hi" => "hi-IN",
+        "hu" => "hu-HU",
+        "id" | "in" => "id-ID",
+        "ro" => "ro-RO",
+        "sk" => "sk-SK",
+        "th" => "th-TH",
+        "uk" => "uk-UA",
+        "vi" => "vi-VN",
+        "ar" => "ar-SA",
+        _ => "en-US",
+    };
+    loc.to_string()
+}
+
+fn primary_lang(locale: &str) -> &str {
+    locale.split('-').next().unwrap_or("en")
+}
+
+/// Windows voices with the profile language's default voice first (it becomes `default: true`),
+/// then the remaining installed voices in token-key order; en-US voices ship on every Windows SKU.
+fn windows_voice_list(table: &'static [(&'static str, &'static str)], locale: &str) -> Vec<(&'static str, &'static str)> {
+    let lang_of = |want: &str| -> Vec<(&'static str, &'static str)> {
+        table.iter().filter(|(l, _)| l.eq_ignore_ascii_case(want)).copied().collect()
+    };
+    let mut group = lang_of(locale);
+    if group.is_empty() && primary_lang(locale) != "en" {
+        if let Some((first_lang, _)) = table.iter().find(|(l, _)| primary_lang(l) == primary_lang(locale)) {
+            group = lang_of(first_lang);
+        }
+    }
+    if group.is_empty() {
+        group = lang_of("en-US");
+    }
+    let mut rest: Vec<(&'static str, &'static str)> = group[1..].to_vec();
+    if !group[0].0.eq_ignore_ascii_case("en-US") {
+        rest.extend(lang_of("en-US"));
+    }
+    rest.sort_by(|a, b| {
+        (a.0.replace('-', "").to_ascii_lowercase(), a.1).cmp(&(b.0.replace('-', "").to_ascii_lowercase(), b.1))
+    });
+    let mut out = vec![group[0]];
+    out.extend(rest);
+    out
+}
+
+fn apple_voice_list(locale: &str, style: AppleVoiceUri) -> Vec<VoiceSpec> {
+    // (name, lang, identifier, is_compact)
+    let mut all: Vec<(String, String, String, bool)> = Vec::new();
+    for (name, lang, id) in APPLE_COMPACT_VOICES {
+        all.push((name.to_string(), lang.to_string(), format!("com.apple.voice.compact.{lang}.{id}"), true));
+    }
+    for (name, id) in APPLE_NOVELTY_VOICES {
+        all.push((name.to_string(), "en-US".into(), format!("com.apple.speech.synthesis.voice.{id}"), false));
+    }
+    for base in APPLE_ELOQUENCE_VOICES {
+        for (lang, label) in [("en-US", "English (US)"), ("en-GB", "English (UK)")] {
+            all.push((format!("{base} ({label})"), lang.into(), format!("com.apple.eloquence.{lang}.{base}"), false));
+        }
+    }
+    all.sort_by(|a, b| a.2.cmp(&b.2));
+    let primary = primary_lang(locale).to_string();
+    let default_idx = all
+        .iter()
+        .position(|v| v.3 && v.1.eq_ignore_ascii_case(locale))
+        .or_else(|| if primary == "en" { None } else { all.iter().position(|v| v.3 && primary_lang(&v.1) == primary) })
+        .or_else(|| all.iter().position(|v| v.3 && v.0 == "Samantha"))
+        .unwrap_or(0);
+    let def = all.remove(default_idx);
+    all.insert(0, def);
+    all.into_iter()
+        .map(|(name, lang, id, _)| {
+            let uri = match style {
+                AppleVoiceUri::Name => name.clone(),
+                AppleVoiceUri::Identifier => id,
+                AppleVoiceUri::MozOsx => format!("urn:moz-tts:osx:{id}"),
+            };
+            VoiceSpec { name, lang, uri, local: true }
+        })
+        .collect()
+}
+
+fn google_network_voices() -> Vec<VoiceSpec> {
+    GOOGLE_NETWORK_VOICES
+        .iter()
+        .map(|(name, lang)| VoiceSpec { name: name.to_string(), lang: lang.to_string(), uri: name.to_string(), local: false })
+        .collect()
+}
+
+fn edge_online_voices() -> Vec<VoiceSpec> {
+    let mut v: Vec<&(&str, &str, &str)> = EDGE_ONLINE_VOICES.iter().collect();
+    v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    v.into_iter()
+        .map(|(lang, n, label)| {
+            let name = format!("Microsoft {n} Online (Natural) - {label}");
+            VoiceSpec { uri: name.clone(), name, lang: lang.to_string(), local: false }
+        })
+        .collect()
+}
+
+fn android_voice_list(locale: &str) -> Vec<VoiceSpec> {
+    let mut all: Vec<(&str, &str)> = ANDROID_TTS_VOICES.to_vec();
+    let idx = all
+        .iter()
+        .position(|(l, _)| l.eq_ignore_ascii_case(locale))
+        .or_else(|| all.iter().position(|(l, _)| primary_lang(l) == primary_lang(locale)))
+        .or_else(|| all.iter().position(|(l, _)| *l == "en-US"))
+        .unwrap_or(0);
+    let first = all.remove(idx);
+    all.insert(0, first);
+    all.into_iter()
+        .map(|(lang, name)| VoiceSpec { name: name.to_string(), lang: lang.to_string(), uri: name.to_string(), local: true })
+        .collect()
+}
+
+fn voices_to_json(list: Vec<VoiceSpec>) -> Value {
+    // Chromium & WebKit flag the first listed voice (the OS default voice) as `default`.
+    Value::Array(
+        list.into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                json!({"default": i == 0, "name": v.name, "lang": v.lang, "voiceURI": v.uri, "localService": v.local})
+            })
+            .collect(),
+    )
+}
+
 pub fn default_speech_voices(language: &str) -> Value {
     default_speech_voices_for_os("windows", language)
 }
 
-/// OS-authentic SpeechSynthesis voice list so macOS / Linux / Android profiles NEVER leak Microsoft voices,
-/// and non-English languages dynamically receive authentic locale-matched voices.
+/// OS-authentic SpeechSynthesis voice list (Chrome flavour, kept for existing callers).
+/// Prefer [`default_speech_voices_for`], which also matches the browser.
 pub fn default_speech_voices_for_os(os_family: &str, language: &str) -> Value {
-    let os = os_family.trim().to_ascii_lowercase();
-    let short = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
+    default_speech_voices_for(os_family, "chrome", language)
+}
 
-    match os.as_str() {
-        "macos" | "ios" => match short.as_str() {
-            "ja" => json!([
-                {"default": true, "name": "Kyoko", "lang": "ja-JP", "voiceURI": "Kyoko", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google 日本語", "lang": "ja-JP", "voiceURI": "Google 日本語", "localService": false}
-            ]),
-            "de" => json!([
-                {"default": true, "name": "Anna", "lang": "de-DE", "voiceURI": "Anna", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google Deutsch", "lang": "de-DE", "voiceURI": "Google Deutsch", "localService": false}
-            ]),
-            "zh" if language.eq_ignore_ascii_case("zh-TW") || language.eq_ignore_ascii_case("zh-HK") => json!([
-                {"default": true, "name": "Meijia", "lang": "zh-TW", "voiceURI": "Meijia", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google 國語（臺灣）", "lang": "zh-TW", "voiceURI": "Google 國語（臺灣）", "localService": false}
-            ]),
-            "zh" => json!([
-                {"default": true, "name": "Tingting", "lang": "zh-CN", "voiceURI": "Tingting", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google 普通话（中国大陆）", "lang": "zh-CN", "voiceURI": "Google 普通话（中国大陆）", "localService": false}
-            ]),
-            "fr" => json!([
-                {"default": true, "name": "Thomas", "lang": "fr-FR", "voiceURI": "Thomas", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google français", "lang": "fr-FR", "voiceURI": "Google français", "localService": false}
-            ]),
-            "es" => json!([
-                {"default": true, "name": "Mónica", "lang": "es-ES", "voiceURI": "Mónica", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google español", "lang": "es-ES", "voiceURI": "Google español", "localService": false}
-            ]),
-            "ko" => json!([
-                {"default": true, "name": "Yuna", "lang": "ko-KR", "voiceURI": "Yuna", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google 한국의", "lang": "ko-KR", "voiceURI": "Google 한국의", "localService": false}
-            ]),
-            "it" => json!([
-                {"default": true, "name": "Alice", "lang": "it-IT", "voiceURI": "Alice", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google italiano", "lang": "it-IT", "voiceURI": "Google italiano", "localService": false}
-            ]),
-            "pt" => json!([
-                {"default": true, "name": "Luciana", "lang": "pt-BR", "voiceURI": "Luciana", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google português do Brasil", "lang": "pt-BR", "voiceURI": "Google português do Brasil", "localService": false}
-            ]),
-            "ru" => json!([
-                {"default": true, "name": "Milena", "lang": "ru-RU", "voiceURI": "Milena", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google русский", "lang": "ru-RU", "voiceURI": "Google русский", "localService": false}
-            ]),
-            "nl" => json!([
-                {"default": true, "name": "Xander", "lang": "nl-NL", "voiceURI": "Xander", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google Nederlands", "lang": "nl-NL", "voiceURI": "Google Nederlands", "localService": false}
-            ]),
-            "pl" => json!([
-                {"default": true, "name": "Zosia", "lang": "pl-PL", "voiceURI": "Zosia", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google polski", "lang": "pl-PL", "voiceURI": "Google polski", "localService": false}
-            ]),
-            _ if language.eq_ignore_ascii_case("en-GB") => json!([
-                {"default": true, "name": "Daniel", "lang": "en-GB", "voiceURI": "Daniel", "localService": true},
-                {"default": false, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Google UK English Female", "lang": "en-GB", "voiceURI": "Google UK English Female", "localService": false}
-            ]),
-            _ => json!([
-                {"default": true, "name": "Samantha", "lang": "en-US", "voiceURI": "Samantha", "localService": true},
-                {"default": false, "name": "Eddy (English (US))", "lang": "en-US", "voiceURI": "Eddy (English (US))", "localService": true},
-                {"default": false, "name": "Daniel", "lang": "en-GB", "voiceURI": "Daniel", "localService": true},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-        },
-        "linux" | "android" => match short.as_str() {
-            "ja" => json!([
-                {"default": true, "name": "Google 日本語", "lang": "ja-JP", "voiceURI": "Google 日本語", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "de" => json!([
-                {"default": true, "name": "Google Deutsch", "lang": "de-DE", "voiceURI": "Google Deutsch", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "zh" => json!([
-                {"default": true, "name": "Google 普通话（中国大陆）", "lang": "zh-CN", "voiceURI": "Google 普通话（中国大陆）", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "fr" => json!([
-                {"default": true, "name": "Google français", "lang": "fr-FR", "voiceURI": "Google français", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "es" => json!([
-                {"default": true, "name": "Google español", "lang": "es-ES", "voiceURI": "Google español", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "ko" => json!([
-                {"default": true, "name": "Google 한국의", "lang": "ko-KR", "voiceURI": "Google 한국의", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "it" => json!([
-                {"default": true, "name": "Google italiano", "lang": "it-IT", "voiceURI": "Google italiano", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "pt" => json!([
-                {"default": true, "name": "Google português do Brasil", "lang": "pt-BR", "voiceURI": "Google português do Brasil", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "ru" => json!([
-                {"default": true, "name": "Google русский", "lang": "ru-RU", "voiceURI": "Google русский", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "nl" => json!([
-                {"default": true, "name": "Google Nederlands", "lang": "nl-NL", "voiceURI": "Google Nederlands", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            "pl" => json!([
-                {"default": true, "name": "Google polski", "lang": "pl-PL", "voiceURI": "Google polski", "localService": false},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-            _ if language.eq_ignore_ascii_case("en-GB") => json!([
-                {"default": true, "name": "Google UK English Female", "lang": "en-GB", "voiceURI": "Google UK English Female", "localService": false},
-                {"default": false, "name": "Google UK English Male", "lang": "en-GB", "voiceURI": "Google UK English Male", "localService": false}
-            ]),
-            _ => json!([
-                {"default": true, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false},
-                {"default": false, "name": "Google UK English Female", "lang": "en-GB", "voiceURI": "Google UK English Female", "localService": false}
-            ]),
-        },
-        _ => match short.as_str() {
-            "ja" => json!([
-                {"default": true, "name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "voiceURI": "Microsoft Ayumi - Japanese (Japan)", "localService": true},
-                {"default": false, "name": "Google 日本語", "lang": "ja-JP", "voiceURI": "Google 日本語", "localService": false}
-            ]),
-            "de" => json!([
-                {"default": true, "name": "Microsoft Hedda - German (Germany)", "lang": "de-DE", "voiceURI": "Microsoft Hedda - German (Germany)", "localService": true},
-                {"default": false, "name": "Google Deutsch", "lang": "de-DE", "voiceURI": "Google Deutsch", "localService": false}
-            ]),
-            "zh" if language.eq_ignore_ascii_case("zh-TW") || language.eq_ignore_ascii_case("zh-HK") => json!([
-                {"default": true, "name": "Microsoft Hanhan - Chinese (Traditional, Taiwan)", "lang": "zh-TW", "voiceURI": "Microsoft Hanhan - Chinese (Traditional, Taiwan)", "localService": true},
-                {"default": false, "name": "Google 國語（臺灣）", "lang": "zh-TW", "voiceURI": "Google 國語（臺灣）", "localService": false}
-            ]),
-            "zh" => json!([
-                {"default": true, "name": "Microsoft Huihui - Chinese (Simplified, PRC)", "lang": "zh-CN", "voiceURI": "Microsoft Huihui - Chinese (Simplified, PRC)", "localService": true},
-                {"default": false, "name": "Google 普通话（中国大陆）", "lang": "zh-CN", "voiceURI": "Google 普通话（中国大陆）", "localService": false}
-            ]),
-            "fr" => json!([
-                {"default": true, "name": "Microsoft Hortense - French (France)", "lang": "fr-FR", "voiceURI": "Microsoft Hortense - French (France)", "localService": true},
-                {"default": false, "name": "Google français", "lang": "fr-FR", "voiceURI": "Google français", "localService": false}
-            ]),
-            "es" => json!([
-                {"default": true, "name": "Microsoft Helena - Spanish (Spain)", "lang": "es-ES", "voiceURI": "Microsoft Helena - Spanish (Spain)", "localService": true},
-                {"default": false, "name": "Google español", "lang": "es-ES", "voiceURI": "Google español", "localService": false}
-            ]),
-            "ko" => json!([
-                {"default": true, "name": "Microsoft Heami - Korean (Korea)", "lang": "ko-KR", "voiceURI": "Microsoft Heami - Korean (Korea)", "localService": true},
-                {"default": false, "name": "Google 한국의", "lang": "ko-KR", "voiceURI": "Google 한국의", "localService": false}
-            ]),
-            "it" => json!([
-                {"default": true, "name": "Microsoft Elsa - Italian (Italy)", "lang": "it-IT", "voiceURI": "Microsoft Elsa - Italian (Italy)", "localService": true},
-                {"default": false, "name": "Google italiano", "lang": "it-IT", "voiceURI": "Google italiano", "localService": false}
-            ]),
-            "pt" => json!([
-                {"default": true, "name": "Microsoft Maria - Portuguese (Brazil)", "lang": "pt-BR", "voiceURI": "Microsoft Maria - Portuguese (Brazil)", "localService": true},
-                {"default": false, "name": "Google português do Brasil", "lang": "pt-BR", "voiceURI": "Google português do Brasil", "localService": false}
-            ]),
-            "ru" => json!([
-                {"default": true, "name": "Microsoft Irina - Russian (Russia)", "lang": "ru-RU", "voiceURI": "Microsoft Irina - Russian (Russia)", "localService": true},
-                {"default": false, "name": "Google русский", "lang": "ru-RU", "voiceURI": "Google русский", "localService": false}
-            ]),
-            "nl" => json!([
-                {"default": true, "name": "Microsoft Frank - Dutch (Netherlands)", "lang": "nl-NL", "voiceURI": "Microsoft Frank - Dutch (Netherlands)", "localService": true},
-                {"default": false, "name": "Google Nederlands", "lang": "nl-NL", "voiceURI": "Google Nederlands", "localService": false}
-            ]),
-            "pl" => json!([
-                {"default": true, "name": "Microsoft Paulina - Polish (Poland)", "lang": "pl-PL", "voiceURI": "Microsoft Paulina - Polish (Poland)", "localService": true},
-                {"default": false, "name": "Google polski", "lang": "pl-PL", "voiceURI": "Google polski", "localService": false}
-            ]),
-            _ if language.eq_ignore_ascii_case("en-GB") => json!([
-                {"default": true, "name": "Microsoft George - English (United Kingdom)", "lang": "en-GB", "voiceURI": "Microsoft George - English (United Kingdom)", "localService": true},
-                {"default": false, "name": "Google UK English Female", "lang": "en-GB", "voiceURI": "Google UK English Female", "localService": false}
-            ]),
-            _ => json!([
-                {"default": true, "name": "Microsoft David - English (United States)", "lang": "en-US", "voiceURI": "Microsoft David - English (United States)", "localService": true},
-                {"default": false, "name": "Microsoft Zira - English (United States)", "lang": "en-US", "voiceURI": "Microsoft Zira - English (United States)", "localService": true},
-                {"default": false, "name": "Google US English", "lang": "en-US", "voiceURI": "Google US English", "localService": false}
-            ]),
-        },
-    }
+/// SpeechSynthesis voices matching OS **and** browser:
+/// - Chrome desktop: OS voices + Google's 19 network voices (Linux Chrome has only the network voices)
+/// - Edge: OS voices + Microsoft `... Online (Natural)` voices, never Google voices
+/// - Safari / any iOS browser (WebKit): Apple voices with identifier `voiceURI`s, never Google voices
+/// - Firefox: OS voices only (`urn:moz-tts:*` URIs; none on stock Linux without speech-dispatcher)
+/// - Android: the system TTS locales
+pub fn default_speech_voices_for(os_family: &str, browser_product: &str, language: &str) -> Value {
+    let os = os_family.trim().to_ascii_lowercase();
+    let browser = browser_product.trim().to_ascii_lowercase();
+    let locale = voice_locale(language);
+    let win_specs = |table: &'static [(&'static str, &'static str)], moz: bool| -> Vec<VoiceSpec> {
+        windows_voice_list(table, &locale)
+            .into_iter()
+            .map(|(lang, name)| VoiceSpec {
+                uri: if moz { format!("urn:moz-tts:sapi:{name}?{lang}") } else { name.to_string() },
+                name: name.to_string(),
+                lang: lang.to_string(),
+                local: true,
+            })
+            .collect()
+    };
+    let list: Vec<VoiceSpec> = match (os.as_str(), browser.as_str()) {
+        ("ios", _) | ("macos", "safari") => apple_voice_list(&locale, AppleVoiceUri::Identifier),
+        ("macos", "firefox") => apple_voice_list(&locale, AppleVoiceUri::MozOsx),
+        ("macos", "edge") => {
+            let mut v = apple_voice_list(&locale, AppleVoiceUri::Name);
+            v.extend(edge_online_voices());
+            v
+        }
+        ("macos", _) => {
+            let mut v = apple_voice_list(&locale, AppleVoiceUri::Name);
+            v.extend(google_network_voices());
+            v
+        }
+        ("android", _) => android_voice_list(&locale),
+        ("linux", "firefox") => Vec::new(),
+        ("linux", "edge") => edge_online_voices(),
+        ("linux", _) => google_network_voices(),
+        (_, "firefox") => win_specs(WIN_SAPI_DESKTOP_VOICES, true),
+        (_, "safari") => apple_voice_list(&locale, AppleVoiceUri::Identifier),
+        (_, "edge") => {
+            let mut v = win_specs(WIN_ONECORE_VOICES, false);
+            v.extend(edge_online_voices());
+            v
+        }
+        _ => {
+            let mut v = win_specs(WIN_ONECORE_VOICES, false);
+            v.extend(google_network_voices());
+            v
+        }
+    };
+    voices_to_json(list)
 }
 
 /// Curated modern ANGLE GPU pools per OS (used directly for macOS/Linux/Android where `c.db` is
@@ -1055,19 +2435,14 @@ fn curated_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str)] 
             ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 (radeonsi, navi23, LLVM 16.0.6), OpenGL 4.6)"),
             ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon 780M (radeonsi, gfx1103_r1, LLVM 17.0.6), OpenGL 4.6)"),
         ],
+        // Only SoC GPUs of the handsets in `ANDROID_DEVICES`, so model <-> GPU <-> screen stay one real device.
         "android" => &[
+            ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 830, OpenGL ES 3.2)"),
             ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)"),
             ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)"),
-            ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 730, OpenGL ES 3.2)"),
-            ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 725, OpenGL ES 3.2)"),
-            ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 660, OpenGL ES 3.2)"),
-            ("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 650, OpenGL ES 3.2)"),
-            ("Google Inc. (ARM)", "ANGLE (ARM, Immortalis-G720, OpenGL ES 3.2)"),
             ("Google Inc. (ARM)", "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)"),
             ("Google Inc. (ARM)", "ANGLE (ARM, Mali-G710, OpenGL ES 3.2)"),
-            ("Google Inc. (ARM)", "ANGLE (ARM, Mali-G615, OpenGL ES 3.2)"),
-            ("Google Inc. (Samsung)", "ANGLE (Samsung, Samsung Xclipse 940, OpenGL ES 3.2)"),
-            ("Google Inc. (Imagination Technologies)", "ANGLE (Imagination Technologies, PowerVR BXS-4-64, OpenGL ES 3.2)"),
+            ("Google Inc. (ARM)", "ANGLE (ARM, Mali-G68, OpenGL ES 3.2)"),
         ],
         _ => &[
             ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)"),
@@ -1082,30 +2457,26 @@ fn curated_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str)] 
     }
 }
 
-fn curated_firefox_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str)] {
+/// Firefox (`webgl.sanitize-unmasked-renderer`, on by default) only ever reports one of a few
+/// representative "bucket" GPUs per vendor, suffixed with `, or similar`: `(vendor, renderer, weight)`.
+fn curated_firefox_gpu_pool(os_family: &str) -> &'static [(&'static str, &'static str, u32)] {
     match os_family {
         "macos" => &[
-            ("Apple", "Apple M3, or similar"),
-            ("Apple", "Apple M2, or similar"),
-            ("Apple", "Apple M1, or similar"),
-            ("Apple", "Apple M1 Pro, or similar"),
-            ("Intel Inc.", "Intel(R) Iris(TM) Plus Graphics, or similar"),
+            ("Apple", "Apple M1, or similar", 8),
+            ("Intel Inc.", "Intel(R) HD Graphics 400, or similar", 1),
+            ("ATI Technologies Inc.", "Radeon R9 200 Series, or similar", 1),
         ],
         "linux" => &[
-            ("Intel", "Mesa Intel(R) Iris(R) Xe Graphics (ADL GT2), or similar"),
-            ("Intel", "Mesa Intel(R) UHD Graphics 630 (CML GT2), or similar"),
-            ("AMD", "AMD Radeon RX 6700 XT (radeonsi, navi22), or similar"),
-            ("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"),
+            ("Intel", "Intel(R) HD Graphics 400, or similar", 3),
+            ("Intel", "Intel(R) HD Graphics, or similar", 2),
+            ("AMD", "Radeon R9 200 Series, or similar", 2),
+            ("NVIDIA Corporation", "NVIDIA GeForce GTX 980/PCIe/SSE2, or similar", 3),
         ],
         _ => &[
-            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0), or similar"),
-            ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0), or similar"),
+            ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar", 4),
+            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar", 3),
+            ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) HD Graphics Direct3D11 vs_5_0 ps_5_0), or similar", 1),
+            ("Google Inc. (AMD)", "ANGLE (AMD, Radeon R9 200 Series Direct3D11 vs_5_0 ps_5_0), or similar", 2),
         ],
     }
 }
@@ -1126,8 +2497,11 @@ fn pick_gpu_for_browser(
         return ("Apple Inc.".to_string(), "Apple GPU".to_string());
     }
     if browser_product == "firefox" {
-        let pool = curated_firefox_gpu_pool(os_family);
-        let (v, r) = pool[rng.gen_range(0..pool.len())];
+        let pool: Vec<((&str, &str), u32)> = curated_firefox_gpu_pool(os_family)
+            .iter()
+            .map(|(v, r, w)| ((*v, *r), *w))
+            .collect();
+        let (v, r) = weighted_pick(&pool, rng);
         return (v.to_string(), r.to_string());
     }
     pick_gpu(c_db_path, os_family, rng)
@@ -1186,12 +2560,203 @@ impl Default for GenerateFpParams {
     }
 }
 
+/// OS / device half of a fingerprint: everything that must agree with the picked hardware.
+struct OsShape {
+    platform: &'static str,
+    os_ver: String,
+    ua_os: String,
+    ch_platform: &'static str,
+    ch_arch: &'static str,
+    ch_model: String,
+    mobile: bool,
+    dpr: f64,
+    w: u32,
+    h: u32,
+    aw: u32,
+    ah: u32,
+    cd: u32,
+    hw: u32,
+    mem: f64,
+    touch: u32,
+    dev_name: String,
+    os_cpu: String,
+}
+
+/// Windows UA-CH `platformVersion` (`10.0.0` = Windows 10, `>= 13` = Windows 11 releases).
+const WINDOWS_PLATFORM_VERSIONS: &[(&str, u32)] = &[("10.0.0", 35), ("14.0.0", 3), ("15.0.0", 17), ("19.0.0", 45)];
+const LINUX_KERNELS: &[(&str, u32)] = &[("6.8.0", 30), ("6.11.0", 15), ("6.12.0", 20), ("6.14.0", 20), ("6.6.0", 15)];
+
+fn pick_screen(table: &[((u32, u32, f64), u32)], rng: &mut StdRng) -> (u32, u32, f64) {
+    weighted_pick(table, rng)
+}
+
+fn shape_windows(gpu_renderer: &str, rng: &mut StdRng) -> OsShape {
+    let ver = weighted_pick(WINDOWS_PLATFORM_VERSIONS, rng).to_string();
+    let win11 = ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(10) >= 13;
+    let (class, laptop_p) = pc_gpu_class(gpu_renderer);
+    let laptop = rng.gen_bool(laptop_p.clamp(0.0, 1.0));
+    let (w, h, dpr) = pick_screen(if laptop { SCREEN_WIN_LAPTOP } else { SCREEN_WIN_DESKTOP }, rng);
+    // Taskbar height in DIPs: 40 on Windows 10, 48 on Windows 11.
+    let taskbar = if win11 { 48 } else { 40 };
+    let (cores_t, ram_t) = pc_cores_ram(class, laptop);
+    let hw = weighted_pick(cores_t, rng);
+    let mem = device_memory_for_ram(weighted_pick(ram_t, rng), DESKTOP_DEVICE_MEMORY_CAP_GB);
+    OsShape {
+        platform: "Win32",
+        os_ver: ver,
+        ua_os: "Windows NT 10.0; Win64; x64".into(),
+        ch_platform: "Windows",
+        ch_arch: "x86",
+        ch_model: String::new(),
+        mobile: false,
+        dpr,
+        w,
+        h,
+        aw: w,
+        ah: h.saturating_sub(taskbar),
+        cd: 24,
+        hw,
+        mem,
+        touch: 0,
+        dev_name: String::new(),
+        os_cpu: "Windows NT 10.0; Win64; x64".into(),
+    }
+}
+
+fn shape_linux(gpu_renderer: &str, rng: &mut StdRng) -> OsShape {
+    let ver = weighted_pick(LINUX_KERNELS, rng).to_string();
+    let (class, laptop_p) = pc_gpu_class(gpu_renderer);
+    let laptop = rng.gen_bool(laptop_p.clamp(0.0, 1.0));
+    let (w, h, dpr) = pick_screen(SCREEN_LINUX, rng);
+    let panel = weighted_pick(LINUX_PANEL, rng);
+    let (cores_t, ram_t) = pc_cores_ram(class, laptop);
+    let hw = weighted_pick(cores_t, rng);
+    let mem = device_memory_for_ram(weighted_pick(ram_t, rng), DESKTOP_DEVICE_MEMORY_CAP_GB);
+    OsShape {
+        platform: "Linux x86_64",
+        os_ver: ver,
+        ua_os: "X11; Linux x86_64".into(),
+        ch_platform: "Linux",
+        ch_arch: "x86",
+        ch_model: String::new(),
+        mobile: false,
+        dpr,
+        w,
+        h,
+        aw: w,
+        ah: h.saturating_sub(panel),
+        cd: 24,
+        hw,
+        mem,
+        touch: 0,
+        dev_name: String::new(),
+        os_cpu: "Linux x86_64".into(),
+    }
+}
+
+fn shape_macos(gpu_renderer: &str, browser_product: &str, rng: &mut StdRng) -> OsShape {
+    let is_safari = browser_product == "safari";
+    let model = pick_mac_model(gpu_renderer, is_safari, rng);
+    let ver = if is_safari {
+        // Safari exposes no UA-CH; keep the frozen UA token's version.
+        "10.15.7.0".to_string()
+    } else {
+        pick_macos_version(model, rng)
+    };
+    let screen = weighted_pick(model.screens, rng);
+    let dock = weighted_pick(MAC_DOCK_RESERVE, rng);
+    let cores = weighted_pick(model.cores, rng);
+    let ram = weighted_pick(model.mem_gb, rng);
+    let hw = if is_safari { webkit_hardware_concurrency(cores) } else { cores };
+    let mem = device_memory_for_ram(ram, DESKTOP_DEVICE_MEMORY_CAP_GB);
+    OsShape {
+        platform: "MacIntel",
+        os_ver: ver,
+        ua_os: "Macintosh; Intel Mac OS X 10_15_7".into(),
+        ch_platform: "macOS",
+        ch_arch: if model.apple_silicon { "arm" } else { "x86" },
+        ch_model: String::new(),
+        mobile: false,
+        dpr: screen.dpr,
+        w: screen.w,
+        h: screen.h,
+        aw: screen.w,
+        ah: screen.h.saturating_sub(screen.menu + dock),
+        // Safari always reports 24 for screen.colorDepth; Chromium reports 30 on wide-gamut panels.
+        cd: if is_safari { 24 } else { screen.depth },
+        hw,
+        mem,
+        touch: 0,
+        dev_name: if is_safari { "Mac".into() } else { String::new() },
+        os_cpu: "Intel Mac OS X 10.15".into(),
+    }
+}
+
+fn shape_android(dev: &AndroidDevice, rng: &mut StdRng) -> OsShape {
+    let ver = dev.versions[rng.gen_range(0..dev.versions.len())];
+    let ram = weighted_pick(dev.ram_gb, rng);
+    OsShape {
+        platform: "Linux armv8l",
+        os_ver: format!("{ver}.0.0"),
+        ua_os: format!("Linux; Android {ver}; {}", dev.model),
+        ch_platform: "Android",
+        ch_arch: "arm",
+        ch_model: dev.model.to_string(),
+        mobile: true,
+        dpr: dev.dpr,
+        w: dev.w,
+        h: dev.h,
+        aw: dev.w,
+        ah: dev.h,
+        cd: 24,
+        hw: dev.cores,
+        mem: device_memory_for_ram(ram, ANDROID_DEVICE_MEMORY_CAP_GB),
+        touch: 5,
+        dev_name: dev.model.to_string(),
+        os_cpu: "Linux armv8l".into(),
+    }
+}
+
+fn shape_ios(ios_version: &str, rng: &mut StdRng) -> OsShape {
+    let tok = ios_ua_os_token(ios_version);
+    let (w, h, dpr) = pick_screen(IOS_SCREENS, rng);
+    OsShape {
+        platform: "iPhone",
+        os_ver: ios_version.to_string(),
+        ua_os: format!("iPhone; CPU iPhone OS {tok} like Mac OS X"),
+        ch_platform: "iOS",
+        ch_arch: "arm",
+        ch_model: "iPhone".into(),
+        mobile: true,
+        dpr,
+        w,
+        h,
+        aw: w,
+        ah: h,
+        cd: 24,
+        hw: webkit_hardware_concurrency_for_device(true, IPHONE_CPU_CORES),
+        mem: 4.0,
+        touch: 5,
+        dev_name: "iPhone".into(),
+        os_cpu: format!("iPhone OS {tok}"),
+    }
+}
+
 pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Value {
-    let seed_str = p.seed.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let hash = Sha256::digest(seed_str.as_bytes());
-    let mut seed_arr = [0u8; 32];
-    seed_arr.copy_from_slice(&hash);
-    let mut rng = StdRng::from_seed(seed_arr);
+    generate_fingerprint_impl(c_db_path, p, None, install_salt())
+}
+
+/// Generator core. `forced_gpu` pins the WebGL vendor/renderer (catalog search) so that every
+/// hardware attribute is derived from it instead of being overwritten afterwards; `salt` is the
+/// per-installation seed salt.
+fn generate_fingerprint_impl(
+    c_db_path: Option<&Path>,
+    p: GenerateFpParams,
+    forced_gpu: Option<(&str, &str)>,
+    salt: u64,
+) -> Value {
+    let seed_str = p.seed.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut rng = StdRng::from_seed(salted_seed_bytes(salt, &seed_str));
 
     let mut os_family = p.os_family.trim().to_ascii_lowercase();
     if os_family.is_empty() {
@@ -1222,110 +2787,75 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
     } else if device_type == "mobile" && os_family != "android" && os_family != "ios" {
         os_family = "android".into();
     }
-
-    let (gpu_vendor, gpu_renderer) =
-        pick_gpu_for_browser(c_db_path, &os_family, &browser_product, &mut rng);
-    let webgpu = infer_webgpu_from_webgl(&gpu_vendor, &gpu_renderer);
-
-    let (platform_str, os_ver, ua_os, ch_platform, ch_arch, ch_model, mobile, dpr, w, h, aw, ah, cd, hw, mem, touch, mut dev_name): (
-        &str, String, String, &str, &str, String, bool, f64, u32, u32, u32, u32, u32, u32, f64, u32, String
-    ) = match os_family.as_str() {
-        "macos" => {
-            let ver = if browser_product == "safari" {
-                "10.15.7.0".to_string()
-            } else {
-                ["14.5.0", "14.6.1", "15.1.0", "15.3.1"][rng.gen_range(0..4)].to_string()
-            };
-            let arch = if gpu_renderer.contains("Apple M") || gpu_renderer.contains("Apple GPU") {
-                "arm"
-            } else {
-                "x86"
-            };
-            let (w, h, cd, dock, dpr) = SCREEN_MAC[rng.gen_range(0..SCREEN_MAC.len())];
-            let hw = [8, 10, 12, 16][rng.gen_range(0..4)];
-            // W3C Device Memory spec in Chromium hard-caps navigator.deviceMemory at 8 GB
-            let mem = [8.0, 8.0, 4.0][rng.gen_range(0..3)];
-            (
-                "MacIntel", ver, "Macintosh; Intel Mac OS X 10_15_7".into(), "macOS", arch,
-                String::new(), false, dpr, w, h, w, h.saturating_sub(dock), cd, hw, mem, 0, String::new(),
-            )
-        }
-        "linux" => {
-            let (w, h, cd, bar) = SCREEN_DESKTOP[rng.gen_range(0..SCREEN_DESKTOP.len())];
-            let hw = [4, 8, 12, 16][rng.gen_range(0..4)];
-            let mem = [4.0, 8.0, 8.0][rng.gen_range(0..3)];
-            let ver = ["6.6.0", "6.8.0", "6.11.0"][rng.gen_range(0..3)].to_string();
-            (
-                "Linux x86_64", ver, "X11; Linux x86_64".into(), "Linux", "x86",
-                String::new(), false, 1.0, w, h, w, h.saturating_sub(bar), cd, hw, mem, 0, String::new(),
-            )
-        }
-        "android" => {
-            let (dev, ver) = MOBILE_DEVICES[rng.gen_range(0..MOBILE_DEVICES.len())];
-            device_type = "mobile".into();
-            let (w, h, cd, dpr) = SCREEN_MOBILE[rng.gen_range(0..SCREEN_MOBILE.len())];
-            let hw = [6, 8][rng.gen_range(0..2)];
-            let mem = [4.0, 8.0][rng.gen_range(0..2)];
-            (
-                "Linux armv8l", format!("{ver}.0.0"), format!("Linux; Android {ver}; {dev}"), "Android", "arm",
-                dev.into(), true, dpr, w, h, w, h, cd, hw, mem, 5, dev.into(),
-            )
-        }
-        "ios" => {
-            const IOS_SCREENS: &[(u32, u32, u32, f64)] = &[
-                (390, 844, 24, 3.0),
-                (393, 852, 24, 3.0),
-                (430, 932, 24, 3.0),
-            ];
-            let ver = ["17.6", "18.1", "18.2", "18.3"][rng.gen_range(0..4)].to_string();
-            let ver_us = ver.replace('.', "_");
-            device_type = "mobile".into();
-            let (w, h, cd, dpr) = IOS_SCREENS[rng.gen_range(0..IOS_SCREENS.len())];
-            (
-                "iPhone", ver, format!("iPhone; CPU iPhone OS {ver_us} like Mac OS X"), "iOS", "arm",
-                "iPhone".into(), true, dpr, w, h, w, h, cd, 6, 4.0, 5, "iPhone".into(),
-            )
-        }
-        _ => {
-            os_family = "windows".into();
-            let ver = ["10.0.0", "14.0.0", "15.0.0", "19.0.0"][rng.gen_range(0..4)].to_string();
-            let (w, h, cd, bar) = SCREEN_DESKTOP[rng.gen_range(0..SCREEN_DESKTOP.len())];
-            let hw = [4, 8, 12, 16][rng.gen_range(0..4)];
-            let mem = [4.0, 8.0, 8.0][rng.gen_range(0..3)];
-            (
-                "Win32", ver, "Windows NT 10.0; Win64; x64".into(), "Windows", "x86",
-                String::new(), false, 1.0, w, h, w, h.saturating_sub(bar), cd, hw, mem, 0, String::new(),
-            )
-        }
-    };
-    if browser_product == "safari" && dev_name.is_empty() {
-        dev_name = "Mac".into();
+    if !matches!(os_family.as_str(), "windows" | "macos" | "linux" | "android" | "ios") {
+        os_family = "windows".into();
+    }
+    if matches!(os_family.as_str(), "android" | "ios") {
+        device_type = "mobile".into();
     }
 
-    let fonts = sample_os_fonts(&os_family, &os_ver, &mut rng);
-
-    let os_cpu = match os_family.as_str() {
-        "macos" => "Intel Mac OS X 10.15",
-        "ios" => "iPhone OS 18_2",
-        "linux" => "Linux x86_64",
-        _ => "Windows NT 10.0; Win64; x64",
+    // Safari on iOS ships with the OS: the Safari version IS the iOS version.
+    let safari_ver = if browser_product == "safari" {
+        Some(resolve_safari_version(&os_family, p.major_version, &p.full_version, &mut rng))
+    } else {
+        None
     };
 
-    let sanitize_dotted_ver = |raw: &str| -> Option<String> {
-        let t = raw.trim();
-        if t.is_empty()
-            || t.len() > 32
-            || t.starts_with('.')
-            || t.ends_with('.')
-            || t.contains("..")
-            || t.split('.').count() > 4
-            || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            return None;
+    // GPU first: every other hardware attribute is derived from it.
+    let android_dev = if os_family == "android" {
+        Some(pick_android_device(forced_gpu.map(|(_, r)| r), &mut rng))
+    } else {
+        None
+    };
+    let (gpu_vendor, gpu_renderer) = if let Some(d) = android_dev {
+        (d.gpu_vendor.to_string(), d.gpu_renderer.to_string())
+    } else if browser_product == "safari" || os_family == "ios" {
+        ("Apple Inc.".to_string(), "Apple GPU".to_string())
+    } else if let Some((v, r)) = forced_gpu {
+        (v.to_string(), r.to_string())
+    } else {
+        pick_gpu_for_browser(c_db_path, &os_family, &browser_product, &mut rng)
+    };
+    let webgpu = infer_webgpu_from_webgl(&gpu_vendor, &gpu_renderer);
+
+    let shape = match os_family.as_str() {
+        "macos" => shape_macos(&gpu_renderer, &browser_product, &mut rng),
+        "linux" => shape_linux(&gpu_renderer, &mut rng),
+        "android" => shape_android(android_dev.expect("android device picked above"), &mut rng),
+        "ios" => {
+            let ios_version = match &safari_ver {
+                Some((_, full)) => full.clone(),
+                None => pick_ios_version_for_browser(&browser_product, &mut rng),
+            };
+            shape_ios(&ios_version, &mut rng)
         }
-        Some(t.to_string())
+        _ => shape_windows(&gpu_renderer, &mut rng),
     };
+    let OsShape {
+        platform: platform_str,
+        os_ver,
+        ua_os,
+        ch_platform,
+        ch_arch,
+        ch_model,
+        mobile,
+        dpr,
+        w,
+        h,
+        aw,
+        ah,
+        cd,
+        hw,
+        mem,
+        touch,
+        dev_name,
+        os_cpu,
+    } = shape;
 
+    let fonts = sample_os_fonts_for(&os_family, &os_ver, &browser_product, &mut rng);
+
+    let no_chromium_apis =
+        json!({"hasConnection": false, "hasGetBattery": false, "devicePosture": false, "bluetooth": "no-api"});
     let (eff_major, full_v, ua_full, ua_reduced, ua_metadata, has_screen_details, nav_caps, dev_mem_val) =
         if browser_product == "firefox" {
             let ff_major = if p.major_version == 0 { 158 } else { p.major_version };
@@ -1336,84 +2866,42 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 _ => "Windows NT 10.0; Win64; x64",
             };
             let ua = format!("Mozilla/5.0 ({ff_os_tok}; rv:{ff_major}.0) Gecko/20100101 Firefox/{ff_major}.0");
-            (
-                ff_major,
-                ff_full,
-                ua.clone(),
-                ua,
-                Value::Null,
-                false,
-                json!({"hasConnection": false, "hasGetBattery": false, "devicePosture": false, "bluetooth": "no-api"}),
-                Value::Null,
-            )
-        } else if browser_product == "safari" {
-            let saf_major = if p.major_version == 0 || p.major_version >= 100 {
-                if os_family == "ios" { 18 } else { 27 }
-            } else {
-                p.major_version
-            };
-            let clean_full = sanitize_dotted_ver(&p.full_version);
-            let full_major = clean_full
-                .as_deref()
-                .and_then(|s| s.split('.').next())
-                .and_then(|s| s.parse::<u32>().ok());
-            let saf_full = match clean_full {
-                Some(cf) if p.major_version > 0 && p.major_version < 100 && full_major == Some(saf_major) => cf,
-                _ => {
-                    if os_family == "ios" {
-                        os_ver.clone()
-                    } else {
-                        format!("{saf_major}.0.1")
-                    }
-                }
-            };
+            (ff_major, ff_full, ua.clone(), ua, Value::Null, false, no_chromium_apis, Value::Null)
+        } else if let Some((saf_major, saf_full)) = safari_ver {
             let ua = if os_family == "ios" {
                 format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Mobile/15E148 Safari/604.1")
             } else {
                 format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{saf_full} Safari/605.1.15")
             };
-            (
-                saf_major,
-                saf_full,
-                ua.clone(),
-                ua,
-                Value::Null,
-                false,
-                json!({"hasConnection": false, "hasGetBattery": false, "devicePosture": false, "bluetooth": "no-api"}),
-                Value::Null,
-            )
+            (saf_major, saf_full, ua.clone(), ua, Value::Null, false, no_chromium_apis, Value::Null)
         } else {
             let eff_major = if p.major_version == 0 { 158 } else { p.major_version };
             let major_s = eff_major.to_string();
-            let full_v = sanitize_dotted_ver(&p.full_version)
-                .unwrap_or_else(|| format!("{major_s}.0.0.0"));
+            let full_v = sanitize_dotted_ver(&p.full_version).unwrap_or_else(|| format!("{major_s}.0.0.0"));
+            let is_edge = browser_product == "edge";
+            // Edge's own build (`158.0.4370.61`) differs from the Chromium build (`158.0.8127.37`).
+            let edge_full = edge_full_version_for(&full_v);
             let ua_reduced_os = if mobile && os_family == "android" {
                 "Linux; Android 10; K".to_string()
             } else {
                 ua_os.clone()
             };
             let mobile_tok = if mobile { " Mobile" } else { "" };
-            let (brand_list, brand_full_list) =
-                build_chromium_brand_lists(eff_major, &full_v, &browser_product);
+            let (brand_list, brand_full_list) = build_chromium_brand_lists(eff_major, &full_v, &browser_product);
             let (ua_full, ua_reduced) = if os_family == "ios" {
-                let ios_ver_tok = if browser_product == "edge" {
-                    format!("EdgiOS/{full_v}")
+                // Chrome/Edge on iOS are WebKit shells whose UA is NOT reduced: full build numbers.
+                let ua = if is_edge {
+                    let ios_major = os_ver.split('.').next().unwrap_or("18");
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{ios_major}.0 EdgiOS/{edge_full} Mobile/15E148 Safari/605.1.15")
                 } else {
-                    format!("CriOS/{full_v}")
+                    let crios_full = chrome_full_version_or_estimate(&full_v, eff_major);
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/{crios_full} Mobile/15E148 Safari/604.1")
                 };
-                let ios_red_tok = if browser_product == "edge" {
-                    format!("EdgiOS/{major_s}.0.0.0")
-                } else {
-                    format!("CriOS/{major_s}.0.0.0")
-                };
-                (
-                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) {ios_ver_tok} Mobile/15E148 Safari/604.1"),
-                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/605.1.15 (KHTML, like Gecko) {ios_red_tok} Mobile/15E148 Safari/604.1"),
-                )
-            } else if browser_product == "edge" {
+                (ua.clone(), ua)
+            } else if is_edge {
                 let edg_tok = if mobile && os_family == "android" { "EdgA" } else { "Edg" };
                 (
-                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36 {edg_tok}/{full_v}"),
+                    format!("Mozilla/5.0 ({ua_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{full_v}{mobile_tok} Safari/537.36 {edg_tok}/{edge_full}"),
                     format!("Mozilla/5.0 ({ua_reduced_os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_s}.0.0.0{mobile_tok} Safari/537.36 {edg_tok}/{major_s}.0.0.0"),
                 )
             } else {
@@ -1426,7 +2914,7 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 "brandVersionList": brand_list,
                 "brandFullVersionList": brand_full_list,
                 "formFactors": if mobile { json!(["Mobile"]) } else { json!(["Desktop"]) },
-                "fullVersion": full_v,
+                "fullVersion": if is_edge { edge_full.clone() } else { full_v.clone() },
                 "platform": ch_platform,
                 "platformVersion": os_ver,
                 "architecture": ch_arch,
@@ -1435,20 +2923,22 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
                 "bitness": "64",
                 "wow64": false
             });
+            let ios = os_family == "ios";
             (
                 eff_major,
                 full_v,
                 ua_full,
                 ua_reduced,
-                if os_family == "ios" { Value::Null } else { meta },
-                os_family != "ios",
+                if ios { Value::Null } else { meta },
+                // getScreenDetails() (Window Management API) does not exist on Android or iOS.
+                !mobile && !ios,
                 json!({
-                    "hasConnection": os_family != "ios",
-                    "hasGetBattery": os_family != "ios",
-                    "devicePosture": os_family != "ios",
-                    "bluetooth": if os_family == "ios" { "no-api" } else { "available" }
+                    "hasConnection": !ios,
+                    "hasGetBattery": !ios,
+                    "devicePosture": !ios,
+                    "bluetooth": if ios { "no-api" } else { "available" }
                 }),
-                if os_family == "ios" { Value::Null } else { json!(mem) },
+                if ios { Value::Null } else { json!(mem) },
             )
         };
 
@@ -1470,6 +2960,7 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
     } else {
         p.timezone
     };
+    let voices = default_speech_voices_for(&os_family, &browser_product, &lang);
 
     json!({
         "id": fp_id,
@@ -1502,7 +2993,7 @@ pub fn generate_fingerprint(c_db_path: Option<&Path>, p: GenerateFpParams) -> Va
         "language": lang,
         "languages": lang_stack,
         "timezone": tz,
-        "speechSynthesisVoice": default_speech_voices_for_os(&os_family, &lang)
+        "speechSynthesisVoice": voices
     })
 }
 
@@ -1555,6 +3046,36 @@ pub fn search_c_db_fingerprints_with_version(
     major_version: u32,
     full_version: &str,
 ) -> Vec<Value> {
+    search_impl(
+        c_db_path,
+        device_type,
+        os_family,
+        browser_product,
+        query,
+        limit,
+        major_version,
+        full_version,
+        install_salt(),
+    )
+}
+
+/// Variants generated per Firefox GPU bucket (the sanitized bucket list itself is tiny).
+const FIREFOX_SEARCH_VARIANTS: usize = 4;
+/// Upper bound of Safari (macOS) search results per call.
+const SAFARI_SEARCH_MAX: usize = 24;
+
+#[allow(clippy::too_many_arguments)]
+fn search_impl(
+    c_db_path: Option<&Path>,
+    device_type: Option<&str>,
+    os_family: Option<&str>,
+    browser_product: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    major_version: u32,
+    full_version: &str,
+    salt: u64,
+) -> Vec<Value> {
     let q = query.unwrap_or("").trim().to_ascii_lowercase();
     let dt = device_type.unwrap_or("").trim().to_ascii_lowercase();
     let osf = os_family.unwrap_or("").trim().to_ascii_lowercase();
@@ -1572,28 +3093,31 @@ pub fn search_c_db_fingerprints_with_version(
             vec!["windows", "macos", "linux"]
         };
         let mut idx = 0usize;
-        for &c_os in &os_list {
-            for &(v, r) in curated_firefox_gpu_pool(c_os) {
-                if !q.is_empty() && !format!("firefox {c_os} {v} {r}").to_ascii_lowercase().contains(&q) {
-                    continue;
-                }
-                let mut fp = generate_fingerprint(
-                    None,
-                    GenerateFpParams {
-                        device_type: "desktop".into(),
-                        os_family: c_os.into(),
-                        browser_product: "firefox".into(),
-                        major_version,
-                        full_version: full_version.to_string(),
-                        seed: Some(format!("firefox|{c_os}|{r}|{idx}")),
-                        ..Default::default()
-                    },
-                );
-                fp["webglMeta"] = json!({"vendor": v, "renderer": r});
-                results.push(fp);
-                idx += 1;
-                if results.len() >= limit {
-                    return results;
+        for variant in 0..FIREFOX_SEARCH_VARIANTS {
+            for &c_os in &os_list {
+                for &(v, r, _) in curated_firefox_gpu_pool(c_os) {
+                    if !q.is_empty() && !format!("firefox {c_os} {v} {r}").to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let fp = generate_fingerprint_impl(
+                        None,
+                        GenerateFpParams {
+                            device_type: "desktop".into(),
+                            os_family: c_os.into(),
+                            browser_product: "firefox".into(),
+                            major_version,
+                            full_version: full_version.to_string(),
+                            seed: Some(format!("firefox|{c_os}|{r}|{variant}|{idx}")),
+                            ..Default::default()
+                        },
+                        Some((v, r)),
+                        salt,
+                    );
+                    results.push(fp);
+                    idx += 1;
+                    if results.len() >= limit {
+                        return results;
+                    }
                 }
             }
         }
@@ -1603,31 +3127,14 @@ pub fn search_c_db_fingerprints_with_version(
         if (!osf.is_empty() && osf != "macos") || dt == "mobile" {
             return Vec::new();
         }
-        let saf_major = if major_version == 0 || major_version >= 100 {
-            27
-        } else {
-            major_version
-        };
-        let full_major = full_version
-            .trim()
-            .split('.')
-            .next()
-            .and_then(|s| s.parse::<u32>().ok());
-        let saf_full = if major_version == 0
-            || major_version >= 100
-            || full_version.trim().is_empty()
-            || full_major != Some(saf_major)
-        {
-            format!("{saf_major}.0.1")
-        } else {
-            full_version.to_string()
-        };
+        if !q.is_empty() && !"safari macos apple gpu".contains(&q) {
+            return Vec::new();
+        }
+        let mut seed_rng = StdRng::seed_from_u64(0);
+        let (saf_major, saf_full) = resolve_safari_version("macos", major_version, full_version, &mut seed_rng);
         let mut results = Vec::new();
-        for idx in 0..limit.min(8) {
-            if !q.is_empty() && !"safari macos apple gpu".contains(&q) {
-                break;
-            }
-            results.push(generate_fingerprint(
+        for idx in 0..limit.min(SAFARI_SEARCH_MAX) {
+            results.push(generate_fingerprint_impl(
                 None,
                 GenerateFpParams {
                     device_type: "desktop".into(),
@@ -1638,6 +3145,8 @@ pub fn search_c_db_fingerprints_with_version(
                     seed: Some(format!("safari|macos|{saf_major}|{idx}")),
                     ..Default::default()
                 },
+                None,
+                salt,
             ));
         }
         return results;
@@ -1715,7 +3224,9 @@ pub fn search_c_db_fingerprints_with_version(
     if !candidates.is_empty() {
         candidates.shuffle(&mut rng);
         for (idx, item) in candidates.into_iter().take(limit).enumerate() {
-            let mut fp = generate_fingerprint(
+            // The candidate GPU is passed INTO the generator so cores/memory/screen/model are derived
+            // from it (Apple chip tables, Android device tuples) instead of patched in afterwards.
+            let fp = generate_fingerprint_impl(
                 None,
                 GenerateFpParams {
                     device_type: if item.os_family == "android" {
@@ -1734,19 +3245,9 @@ pub fn search_c_db_fingerprints_with_version(
                     seed: Some(format!("{}|{}|{idx}", item.os_family, item.gpu_renderer)),
                     ..Default::default()
                 },
+                Some((item.gpu_vendor.as_str(), item.gpu_renderer.as_str())),
+                salt,
             );
-            fp["webglMeta"] = json!({"vendor": item.gpu_vendor, "renderer": item.gpu_renderer});
-            fp["webGPUAdapterInfo"] = infer_webgpu_from_webgl(&item.gpu_vendor, &item.gpu_renderer);
-            if item.os_family == "macos" {
-                let arch = if item.gpu_renderer.contains("Apple M") || item.gpu_renderer.contains("Apple GPU") {
-                    "arm"
-                } else {
-                    "x86"
-                };
-                if let Some(meta) = fp.pointer_mut("/userAgent/metadata").and_then(Value::as_object_mut) {
-                    meta.insert("architecture".into(), json!(arch));
-                }
-            }
             results.push(fp);
         }
     } else {
@@ -1758,7 +3259,7 @@ pub fn search_c_db_fingerprints_with_version(
             "windows".into()
         };
         for i in 0..limit.min(10) {
-            results.push(generate_fingerprint(
+            results.push(generate_fingerprint_impl(
                 c_db_path,
                 GenerateFpParams {
                     device_type: if dt.is_empty() { "desktop".into() } else { dt.clone() },
@@ -1769,10 +3270,91 @@ pub fn search_c_db_fingerprints_with_version(
                     seed: Some(format!("fallback-{target_os}-{i}")),
                     ..Default::default()
                 },
+                None,
+                salt,
             ));
         }
     }
     results
+}
+/// Repair round: launch-time WebKit UA normalization, Intel / AMD architecture names.
+#[cfg(test)]
+mod webkit_gpu_repair_tests {
+    use super::*;
+
+    #[test]
+    fn stored_impossible_ios_uas_are_repaired() {
+        let old = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0.1 Mobile/15E148 Safari/604.1";
+        assert_eq!(
+            normalize_webkit_user_agent(old),
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0.1 Mobile/15E148 Safari/604.1"
+        );
+        let mism = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1";
+        assert!(normalize_webkit_user_agent(mism).contains("iPhone OS 17_6 like"));
+        let never = "Mozilla/5.0 (iPhone; CPU iPhone OS 21_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/21.0 Mobile/15E148 Safari/604.1";
+        let fixed = normalize_webkit_user_agent(never);
+        assert!(fixed.contains("iPhone OS 18_6 like") && fixed.contains("Version/18.6 Mobile"), "{fixed}");
+        // Already-valid UAs (incl. a patch token) are unchanged.
+        for ok in [
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.8127.37 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0.1 Safari/605.1.15",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        ] {
+            assert_eq!(normalize_webkit_user_agent(ok), ok);
+        }
+        let crios = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.8127.37 Mobile/15E148 Safari/604.1";
+        assert!(normalize_webkit_user_agent(crios).contains("iPhone OS 18_6 like"));
+        let edg = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 EdgiOS/158.0.4370.61 Mobile/15E148 Safari/605.1.15";
+        let e = normalize_webkit_user_agent(edg);
+        assert!(e.contains("iPhone OS 18_6 like") && e.contains("Version/18.0 EdgiOS"), "{e}");
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+        assert!(normalize_webkit_user_agent(mac).contains("Intel Mac OS X 10_15_7)"));
+        // Every generated iOS / macOS Safari UA is a fixed point.
+        for seed in 0..60u64 {
+            for (os, br) in [("ios", "safari"), ("ios", "chrome"), ("ios", "edge"), ("macos", "safari")] {
+                let fp = generate_fingerprint(
+                    None,
+                    GenerateFpParams {
+                        os_family: os.into(),
+                        browser_product: br.into(),
+                        device_type: if os == "ios" { "mobile".into() } else { "desktop".into() },
+                        major_version: 0,
+                        full_version: String::new(),
+                        seed: Some(format!("wk-{seed}")),
+                        ..Default::default()
+                    },
+                );
+                let ua = fp["userAgent"]["full"].as_str().unwrap();
+                assert_eq!(normalize_webkit_user_agent(ua), ua, "{os}/{br} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn intel_and_amd_names_map_to_their_real_generation() {
+        let arch = |r: &str| infer_webgpu_vendor_arch("Google Inc. (Intel)", r).1;
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(R) Graphics 540 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(R) Graphics 650 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(TM) Pro Graphics 5200 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-7");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(R) Graphics 5100 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-7");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(R) Pro Graphics 6200 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-8");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) HD Graphics P530 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) UHD Graphics P630 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) HD Graphics Family Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-8");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) HD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-8");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) HD Graphics 520 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-12lp");
+        let amd = |r: &str| infer_webgpu_vendor_arch("Google Inc. (AMD)", r).1;
+        assert_eq!(amd("ANGLE (AMD, Radeon RX550/550 Series Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gcn-4");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon RX 580 Series Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gcn-4");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R7 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gcn-3");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R5 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gcn-3");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)"), "rdna-2");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon RX Vega 11 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gcn-5");
+    }
 }
 
 #[cfg(test)]
@@ -1797,13 +3379,17 @@ mod tests {
         let rx6700 = infer_webgpu_from_webgl("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)");
         let explicit = infer_webgpu_from_webgl("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)");
 
-        assert_eq!(rtx3060["device"], "0x2504");
+        // Stock Chrome exposes neither a PCI device id nor a description in GPUAdapterInfo
+        // (audit fingerprint#11): only vendor + Dawn architecture survive.
+        assert_eq!(rtx3060["device"], "");
+        assert_eq!(rtx3060["description"], "");
         assert_eq!(rtx3060["architecture"], "ampere");
-        assert_eq!(gtx1080["device"], "0x1b06");
+        assert_eq!(gtx1080["device"], "");
         assert_eq!(gtx1080["architecture"], "pascal");
-        assert_eq!(rx6700["device"], "0x73df");
+        assert_eq!(rx6700["device"], "");
         assert_eq!(rx6700["architecture"], "rdna-2");
-        assert_eq!(explicit["device"], "0x46a6");
+        assert_eq!(explicit["device"], "");
+        assert_eq!(explicit["architecture"], "gen-12lp");
     }
 
     #[test]
@@ -1886,7 +3472,7 @@ mod tests {
         // RTX 50-series Blackwell mapping & Traditional Chinese voices
         let rtx5070 = infer_webgpu_from_webgl("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Direct3D11 vs_5_0 ps_5_0, D3D11)");
         assert_eq!(rtx5070["architecture"], "blackwell");
-        assert_eq!(rtx5070["device"], "0x2f04");
+        assert_eq!(rtx5070["device"], "");
         assert_eq!(default_speech_voices_for_os("windows", "zh-TW")[0]["lang"], "zh-TW");
         assert_eq!(default_speech_voices_for_os("macos", "zh-TW")[0]["lang"], "zh-TW");
 
@@ -1930,5 +3516,1021 @@ mod tests {
         assert_eq!(saf15[0].pointer("/browser/major").and_then(Value::as_u64), Some(15));
         assert_eq!(saf15[0].pointer("/browser/version").and_then(Value::as_str), Some("15.6"));
         assert!(saf15[0].pointer("/userAgent/full").and_then(Value::as_str).unwrap().contains("Version/15.6 Safari/605.1.15"));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    const TEST_SALT: u64 = 0x5EED_0F_F1A6;
+
+    /// Architecture names Dawn can report (string table of the Chroma 158 `chrome.dll`).
+    pub(super) const DAWN_ARCHS: &[&str] = &[
+        "", "terascale-2", "gcn-1", "gcn-2", "gcn-3", "gcn-4", "gcn-5", "rdna-1", "rdna-2", "rdna-3",
+        "rdna-4", "cdna-1", "midgard", "bifrost", "valhall", "gen-5", "videocore", "rogue", "furian",
+        "b-series", "d-series", "gen-7", "gen-8", "gen-9", "gen-11", "gen-12lp", "gen-12hp", "xe-lpg",
+        "xe-2lpg", "xe-2hpg", "xe-3lpg", "xe-3lpg-xs", "warp", "fermi", "kepler", "maxwell", "pascal",
+        "volta", "turing", "ampere", "lovelace", "blackwell", "adreno-4xx", "adreno-5xx", "adreno-6xx",
+        "adreno-7xx", "adreno-8xx", "maleoon", "metal-3",
+    ];
+    const DAWN_VENDORS: &[&str] = &[
+        "", "amd", "apple", "arm", "broadcom", "img-tec", "intel", "mesa", "microsoft", "nvidia",
+        "qualcomm", "samsung", "huawei", "verisilicon",
+    ];
+
+    fn gen(os: &str, browser: &str, device: &str, major: u32, full: &str, seed: &str) -> Value {
+        generate_fingerprint_impl(
+            None,
+            GenerateFpParams {
+                device_type: device.into(),
+                os_family: os.into(),
+                browser_product: browser.into(),
+                major_version: major,
+                full_version: full.into(),
+                seed: Some(seed.into()),
+                ..Default::default()
+            },
+            None,
+            TEST_SALT,
+        )
+    }
+
+    fn gen_gpu(os: &str, browser: &str, vendor: &str, renderer: &str, seed: &str) -> Value {
+        generate_fingerprint_impl(
+            None,
+            GenerateFpParams {
+                device_type: if os == "android" { "mobile".into() } else { "desktop".into() },
+                os_family: os.into(),
+                browser_product: browser.into(),
+                seed: Some(seed.into()),
+                ..Default::default()
+            },
+            Some((vendor, renderer)),
+            TEST_SALT,
+        )
+    }
+
+    fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
+        v.pointer(ptr).and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn u(v: &Value, ptr: &str) -> u64 {
+        v.pointer(ptr).and_then(Value::as_u64).unwrap_or(u64::MAX)
+    }
+
+    fn f(v: &Value, ptr: &str) -> f64 {
+        v.pointer(ptr).and_then(Value::as_f64).unwrap_or(-1.0)
+    }
+
+    fn ids(list: &[Value]) -> Vec<String> {
+        list.iter().map(|fp| s(fp, "/id").to_string()).collect()
+    }
+
+    fn mac_model_for(renderer: &str) -> &'static MacModel {
+        let r = renderer.to_ascii_lowercase();
+        MAC_MODELS.iter().find(|m| r.contains(m.pat)).unwrap_or_else(|| panic!("no Mac model for {renderer}"))
+    }
+
+    // ---- fingerprint#3: per-installation salt ----
+
+    #[test]
+    fn salt_is_mixed_into_generation_and_search_seeds() {
+        let p = || GenerateFpParams { seed: Some("constant-seed".into()), ..Default::default() };
+        let a1 = generate_fingerprint_impl(None, p(), None, 1);
+        let a2 = generate_fingerprint_impl(None, p(), None, 1);
+        let b = generate_fingerprint_impl(None, p(), None, 2);
+        assert_eq!(a1, a2, "same salt + seed must stay deterministic");
+        assert_ne!(a1["id"], b["id"], "different installs must not share the seeded fingerprint");
+
+        let saf = |salt| ids(&search_impl(None, None, Some("macos"), Some("safari"), None, 8, 27, "27.0.1", salt));
+        assert_eq!(saf(7), saf(7));
+        let (x, y) = (saf(7), saf(8));
+        assert_eq!(x.len(), 8);
+        assert!(x.iter().all(|id| !y.contains(id)), "Safari catalog must differ per install");
+
+        let ff = |salt| ids(&search_impl(None, None, Some("windows"), Some("firefox"), None, 6, 158, "158.0", salt));
+        let (x, y) = (ff(7), ff(8));
+        assert!(x.iter().all(|id| !y.contains(id)), "Firefox catalog must differ per install");
+
+        let fb = |salt| ids(&search_impl(None, None, Some("windows"), Some("chrome"), Some("zz-no-such-gpu"), 3, 158, "158.0.8127.37", salt));
+        let (x, y) = (fb(7), fb(8));
+        assert_eq!(x.len(), 3);
+        assert!(x.iter().all(|id| !y.contains(id)), "fallback catalog must differ per install");
+
+        // Safari search is no longer capped at 8 fingerprints.
+        assert_eq!(search_impl(None, None, Some("macos"), Some("safari"), None, 20, 27, "27.0.1", 1).len(), 20);
+
+        set_install_salt(0xABCD_1234_5678);
+        assert_eq!(install_salt(), 0xABCD_1234_5678);
+        let g1 = generate_fingerprint(None, p());
+        let g2 = generate_fingerprint_impl(None, p(), None, 0xABCD_1234_5678);
+        assert_eq!(g1["id"], g2["id"], "public generator must use the installed salt");
+    }
+
+    // ---- fingerprint#9 / runtime-chromium#5: Edge build numbers ----
+
+    #[test]
+    fn edge_full_version_uses_real_edge_builds() {
+        assert_eq!(edge_full_version_for("158.0.8127.37"), "158.0.4370.61");
+        assert_eq!(edge_full_version_for("157.0.8100.12"), "157.0.4341.60");
+        assert_eq!(edge_full_version_for("156.0.8078.36"), "156.0.4314.58");
+        assert_eq!(edge_full_version_for("158.0.0.0"), "158.0.4370.61");
+        assert_eq!(edge_full_version_for("158"), "158.0.4370.61");
+        assert_eq!(edge_full_version_for("garbage\r\n"), "158.0.4370.61");
+        // Idempotent: an Edge build passes through unchanged.
+        assert_eq!(edge_full_version_for("158.0.4370.61"), "158.0.4370.61");
+        assert_eq!(edge_full_version_for("158.0.4370.44"), "158.0.4370.44");
+
+        let mut prev_build = 0;
+        for major in 140u32..=175 {
+            let v = edge_full_version_for(&format!("{major}.0.{}.10", chrome_build_for_major(major)));
+            let parts = version_parts(&v);
+            assert_eq!(parts.len(), 4, "{v}");
+            assert_eq!(parts[0], major, "{v}");
+            assert_eq!(parts[1], 0, "{v}");
+            assert!(parts[2] > prev_build, "Edge builds must increase with the major: {v}");
+            assert!(parts[2] + 1500 < chrome_build_for_major(major), "Edge build must not be Chromium's: {v}");
+            assert!((40..=210).contains(&parts[3]), "unrealistic patch: {v}");
+            prev_build = parts[2];
+        }
+
+        let (_, full_edge) = build_chromium_brand_lists(158, "158.0.8127.37", "edge");
+        let brand_ver = |list: &Value, brand: &str| -> String {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["brand"] == brand)
+                .map(|b| b["version"].as_str().unwrap().to_string())
+                .unwrap()
+        };
+        assert_eq!(brand_ver(&full_edge, "Microsoft Edge"), "158.0.4370.61");
+        assert_eq!(brand_ver(&full_edge, "Chromium"), "158.0.8127.37");
+        let (_, full_chrome) = build_chromium_brand_lists(158, "158.0.8127.37", "chrome");
+        assert_eq!(brand_ver(&full_chrome, "Google Chrome"), "158.0.8127.37");
+
+        let fp = gen("windows", "edge", "desktop", 158, "158.0.8127.37", "edge-1");
+        assert!(s(&fp, "/userAgent/full").ends_with("Chrome/158.0.8127.37 Safari/537.36 Edg/158.0.4370.61"), "{}", s(&fp, "/userAgent/full"));
+        assert!(s(&fp, "/userAgent/reduced").ends_with("Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"));
+        assert_eq!(s(&fp, "/userAgent/metadata/fullVersion"), "158.0.4370.61");
+        assert_eq!(brand_ver(&fp["userAgent"]["metadata"]["brandFullVersionList"], "Microsoft Edge"), "158.0.4370.61");
+        assert_eq!(brand_ver(&fp["userAgent"]["metadata"]["brandFullVersionList"], "Chromium"), "158.0.8127.37");
+        assert_eq!(s(&fp, "/browser/version"), "158.0.8127.37");
+
+        let fpa = gen("android", "edge", "mobile", 158, "158.0.8127.37", "edge-a");
+        assert!(s(&fpa, "/userAgent/full").contains("EdgA/158.0.4370.61"));
+        assert!(!s(&fpa, "/userAgent/full").contains("EdgA/158.0.8127.37"));
+    }
+
+    // ---- fingerprint#7: iOS UA internal consistency ----
+
+    #[test]
+    fn ios_os_token_agrees_with_safari_version() {
+        let cases: &[(u32, &str)] = &[(0, ""), (17, "17.6"), (18, "18.3"), (26, "26.1"), (27, "27.0.1"), (158, "158.0.8127.37"), (21, "21.0")];
+        for &(major, full) in cases {
+            for seed in 0..8 {
+                let fp = gen("ios", "safari", "mobile", major, full, &format!("ios-{major}-{seed}"));
+                let ua = s(&fp, "/userAgent/full");
+                let tok = ua.split("iPhone OS ").nth(1).and_then(|r| r.split(' ').next()).unwrap();
+                let ver = ua.split("Version/").nth(1).and_then(|r| r.split(' ').next()).unwrap();
+                let vmaj: u32 = ver.split('.').next().unwrap().parse().unwrap();
+                assert!(vmaj <= 18 || vmaj >= 26, "Safari 19-25 never existed: {ua}");
+                if vmaj >= 26 {
+                    assert_eq!(tok, "18_6", "iOS 26+ freezes the OS token: {ua}");
+                } else {
+                    assert_eq!(tok, ver.replace('.', "_"), "iOS <=18 token must equal Version/: {ua}");
+                }
+                assert_eq!(s(&fp, "/os/version"), ver, "{ua}");
+                assert!(ua.ends_with("Mobile/15E148 Safari/604.1"), "{ua}");
+            }
+        }
+        let fp27 = gen("ios", "safari", "mobile", 27, "27.0.1", "ios27");
+        let ua27 = s(&fp27, "/userAgent/full");
+        assert!(ua27.contains("iPhone OS 18_6 like Mac OS X") && ua27.contains("Version/27.0.1 Mobile/15E148"), "{ua27}");
+        let fp17 = gen("ios", "safari", "mobile", 17, "17.6", "ios17");
+        assert!(s(&fp17, "/userAgent/full").contains("iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 "));
+
+        for seed in 0..12 {
+            let c = gen("ios", "chrome", "mobile", 158, "158.0.8127.37", &format!("crios-{seed}"));
+            let ua = s(&c, "/userAgent/full");
+            let tok = ua.split("iPhone OS ").nth(1).and_then(|r| r.split(' ').next()).unwrap();
+            let os_major: u32 = s(&c, "/os/version").split('.').next().unwrap().parse().unwrap();
+            if os_major >= 26 {
+                assert_eq!(tok, "18_6", "{ua}");
+            } else {
+                assert_eq!(tok, s(&c, "/os/version").replace('.', "_"), "{ua}");
+            }
+            let e = gen("ios", "edge", "mobile", 158, "158.0.8127.37", &format!("edgios-{seed}"));
+            let eua = s(&e, "/userAgent/full");
+            let etok = eua.split("iPhone OS ").nth(1).and_then(|r| r.split(' ').next()).unwrap();
+            let tok_major = etok.split('_').next().unwrap();
+            assert!(eua.contains(&format!("Version/{tok_major}.0 EdgiOS/158.0.4370.61 Mobile/15E148 Safari/605.1.15")), "{eua}");
+        }
+    }
+
+    // ---- fingerprint#8: WebKit hardwareConcurrency ----
+
+    #[test]
+    fn webkit_reports_only_4_or_8_cores() {
+        assert_eq!(webkit_hardware_concurrency(6), 4);
+        assert_eq!(webkit_hardware_concurrency(4), 4);
+        assert_eq!(webkit_hardware_concurrency(8), 8);
+        assert_eq!(webkit_hardware_concurrency(16), 8);
+        for seed in 0..40 {
+            let mac = gen("macos", "safari", "desktop", 27, "27.0.1", &format!("saf-{seed}"));
+            assert!(matches!(u(&mac, "/hardwareConcurrency"), 4 | 8), "{}", mac["hardwareConcurrency"]);
+            assert_eq!(u(&mac, "/screen/colorDepth"), 24);
+            for browser in ["safari", "chrome", "edge"] {
+                let ios = gen("ios", browser, "mobile", 0, "", &format!("ios-hw-{browser}-{seed}"));
+                assert_eq!(u(&ios, "/hardwareConcurrency"), 4, "every iOS browser is WebKit on a 6-core iPhone");
+            }
+        }
+    }
+
+    // ---- fingerprint#16: Apple Silicon chip <-> cores / memory ----
+
+    #[test]
+    fn mac_chip_determines_cores_memory_and_panel() {
+        let check = |fp: &Value| {
+            let renderer = s(fp, "/webglMeta/renderer");
+            let m = mac_model_for(renderer);
+            let hw = u(fp, "/hardwareConcurrency") as u32;
+            assert!(m.cores.iter().any(|(c, _)| *c == hw), "{renderer}: {hw} cores impossible");
+            let mem = f(fp, "/deviceMemory");
+            assert!(
+                m.mem_gb.iter().any(|(g, _)| device_memory_for_ram(*g, DESKTOP_DEVICE_MEMORY_CAP_GB) == mem),
+                "{renderer}: deviceMemory {mem} impossible"
+            );
+            let (w, h) = (u(fp, "/screen/width") as u32, u(fp, "/screen/height") as u32);
+            assert!(m.screens.iter().any(|(sc, _)| sc.w == w && sc.h == h), "{renderer}: panel {w}x{h}");
+            let arch = s(fp, "/userAgent/metadata/architecture");
+            assert_eq!(arch, if m.apple_silicon { "arm" } else { "x86" });
+        };
+        for seed in 0..80 {
+            check(&gen("macos", "chrome", "desktop", 158, "158.0.8127.37", &format!("mac-{seed}")));
+        }
+        let m1 = gen_gpu("macos", "chrome", "Google Inc. (Apple)", "ANGLE (Apple, Apple M1, OpenGL 4.1)", "m1");
+        assert_eq!(u(&m1, "/hardwareConcurrency"), 8);
+        assert!(matches!(f(&m1, "/deviceMemory") as u32, 8 | 16));
+        for seed in 0..20 {
+            let m3p = gen_gpu("macos", "chrome", "Google Inc. (Apple)", "ANGLE (Apple, Apple M3 Pro, OpenGL 4.1)", &format!("m3p-{seed}"));
+            assert!(matches!(u(&m3p, "/hardwareConcurrency"), 11 | 12));
+            assert!(matches!(f(&m3p, "/deviceMemory") as u32, 16 | 32));
+        }
+        for fp in search_impl(None, None, Some("macos"), Some("chrome"), None, 40, 158, "158.0.8127.37", TEST_SALT) {
+            check(&fp);
+        }
+    }
+
+    // ---- fingerprint#10: SpeechSynthesis voices per browser ----
+
+    #[test]
+    fn speech_voices_match_the_browser() {
+        fn names(v: &Value) -> Vec<String> {
+            v.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+        }
+        fn uris(v: &Value) -> Vec<String> {
+            v.as_array().unwrap().iter().map(|x| x["voiceURI"].as_str().unwrap().to_string()).collect()
+        }
+        fn one_default_first(v: &Value) {
+            let a = v.as_array().unwrap();
+            if a.is_empty() {
+                return;
+            }
+            assert_eq!(a[0]["default"], true);
+            assert_eq!(a.iter().filter(|x| x["default"] == true).count(), 1);
+        }
+
+        let chrome_win = default_speech_voices_for("windows", "chrome", "en-US");
+        let n = names(&chrome_win);
+        assert!(n.contains(&"Microsoft David - English (United States)".to_string()));
+        assert!(n.contains(&"Google US English".to_string()));
+        assert_eq!(n.iter().filter(|x| x.starts_with("Google ")).count(), GOOGLE_NETWORK_VOICES.len());
+        assert!(!n.iter().any(|x| x.contains("Online (Natural)")));
+        assert_eq!(chrome_win, default_speech_voices_for_os("windows", "en-US"), "legacy fn keeps the Chrome flavour");
+        assert_eq!(default_speech_voices("en-US"), chrome_win);
+
+        let edge_win = default_speech_voices_for("windows", "edge", "en-US");
+        let n = names(&edge_win);
+        assert!(n.contains(&"Microsoft Aria Online (Natural) - English (United States)".to_string()));
+        assert!(n.contains(&"Microsoft Zira - English (United States)".to_string()));
+        assert!(!n.iter().any(|x| x.starts_with("Google")), "Edge never ships Google voices");
+
+        let saf = default_speech_voices_for("macos", "safari", "en-US");
+        assert!(!names(&saf).iter().any(|x| x.starts_with("Google") || x.starts_with("Microsoft")));
+        assert!(uris(&saf).iter().all(|x| x.starts_with("com.apple.")));
+        assert_eq!(saf[0]["name"], "Samantha");
+        assert_eq!(saf[0]["voiceURI"], "com.apple.voice.compact.en-US.Samantha");
+
+        let chrome_mac = default_speech_voices_for("macos", "chrome", "en-US");
+        assert!(names(&chrome_mac).contains(&"Google US English".to_string()));
+        assert_eq!(chrome_mac[0]["voiceURI"], "Samantha");
+
+        let ff_win = default_speech_voices_for("windows", "firefox", "en-US");
+        assert!(!ff_win.as_array().unwrap().is_empty());
+        assert!(uris(&ff_win).iter().all(|x| x.starts_with("urn:moz-tts:sapi:")));
+        assert!(!names(&ff_win).iter().any(|x| x.starts_with("Google")));
+        assert!(uris(&default_speech_voices_for("macos", "firefox", "en-US")).iter().all(|x| x.starts_with("urn:moz-tts:osx:com.apple.")));
+        assert!(default_speech_voices_for("linux", "firefox", "en-US").as_array().unwrap().is_empty());
+        assert!(!names(&default_speech_voices_for("linux", "edge", "en-US")).iter().any(|x| x.starts_with("Google")));
+
+        let android = default_speech_voices_for("android", "chrome", "de-DE");
+        assert_eq!(android[0]["lang"], "de-DE");
+        assert!(!names(&android).iter().any(|x| x.starts_with("Google") || x.starts_with("Microsoft")));
+
+        let ios = default_speech_voices_for("ios", "chrome", "ja");
+        assert_eq!(ios[0]["lang"], "ja-JP");
+        assert!(uris(&ios).iter().all(|x| x.starts_with("com.apple.")));
+
+        for (os, br, lang, want) in [
+            ("windows", "chrome", "de", "de-DE"),
+            ("windows", "edge", "fr-CA", "fr-CA"),
+            ("windows", "firefox", "ja-JP", "ja-JP"),
+            ("macos", "safari", "zh-TW", "zh-TW"),
+            ("macos", "chrome", "pt-PT", "pt-PT"),
+            ("windows", "chrome", "xx-YY", "en-US"),
+        ] {
+            let v = default_speech_voices_for(os, br, lang);
+            one_default_first(&v);
+            assert_eq!(v[0]["lang"], want, "{os}/{br}/{lang}");
+        }
+
+        let fp = gen("windows", "edge", "desktop", 158, "158.0.8127.37", "edge-voices");
+        assert!(names(&fp["speechSynthesisVoice"]).iter().any(|x| x.contains("Online (Natural)")));
+        let fp = gen("macos", "safari", "desktop", 27, "27.0.1", "saf-voices");
+        assert!(!names(&fp["speechSynthesisVoice"]).iter().any(|x| x.starts_with("Google")));
+    }
+
+    // ---- fingerprint#11: Dawn-shaped GPUAdapterInfo ----
+
+    #[test]
+    fn webgpu_info_has_empty_device_description_and_dawn_architecture() {
+        let mut all: Vec<(String, String)> = Vec::new();
+        for os in ["windows", "macos", "linux", "android"] {
+            all.extend(curated_gpu_pool(os).iter().map(|(v, r)| (v.to_string(), r.to_string())));
+            all.extend(curated_firefox_gpu_pool(os).iter().map(|(v, r, _)| (v.to_string(), r.to_string())));
+        }
+        all.push(("Apple Inc.".into(), "Apple GPU".into()));
+        all.push(("Google Inc. (NVIDIA)".into(), "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Direct3D11 vs_5_0 ps_5_0, D3D11)".into()));
+        all.push(("Google Inc. (Intel)".into(), "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics (0x000056A0) Direct3D11 vs_5_0 ps_5_0, D3D11)".into()));
+        all.push(("Google Inc. (AMD)".into(), "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)".into()));
+        all.push(("Google Inc. (ARM)".into(), "ANGLE (ARM, Immortalis-G720, OpenGL ES 3.2)".into()));
+        for (v, r) in &all {
+            let info = infer_webgpu_from_webgl(v, r);
+            assert_eq!(info["device"], "", "{r}");
+            assert_eq!(info["description"], "", "{r}");
+            assert_eq!(info["block"], false);
+            let arch = info["architecture"].as_str().unwrap();
+            assert!(DAWN_ARCHS.contains(&arch), "{r} -> non-Dawn architecture {arch}");
+            assert!(DAWN_VENDORS.contains(&info["vendor"].as_str().unwrap()), "{r} -> {}", info["vendor"]);
+        }
+        let arch = |v: &str, r: &str| infer_webgpu_from_webgl(v, r)["architecture"].as_str().unwrap().to_string();
+        assert_eq!(arch("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "lovelace");
+        assert_eq!(arch("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 (0x00002184) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "turing");
+        assert_eq!(arch("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-12lp");
+        assert_eq!(arch("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E92) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-9");
+        assert_eq!(arch("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics (0x000056A0) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "gen-12hp");
+        assert_eq!(arch("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)"), "rdna-2");
+        assert_eq!(arch("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 7800 XT (radeonsi, navi32, LLVM 17.0.6), OpenGL 4.6)"), "rdna-3");
+        assert_eq!(arch("Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)"), "adreno-7xx");
+        assert_eq!(arch("Google Inc. (ARM)", "ANGLE (ARM, Mali-G715, OpenGL ES 3.2)"), "valhall");
+        assert_eq!(arch("Google Inc. (Apple)", "ANGLE (Apple, Apple M2, OpenGL 4.1)"), "metal-3");
+        let unknown = infer_webgpu_from_webgl("Foo", "Bar 3D Accelerator");
+        assert_eq!((unknown["vendor"].as_str().unwrap(), unknown["architecture"].as_str().unwrap()), ("", ""));
+        for seed in 0..30 {
+            let fp = gen("windows", "chrome", "desktop", 158, "158.0.8127.37", &format!("gpu-{seed}"));
+            assert_eq!(fp["webGPUAdapterInfo"]["device"], "");
+            assert!(DAWN_ARCHS.contains(&fp["webGPUAdapterInfo"]["architecture"].as_str().unwrap()));
+        }
+    }
+
+    // ---- fingerprint#18: realistic deviceMemory ----
+
+    #[test]
+    fn device_memory_follows_chromium_rounding() {
+        assert_eq!(device_memory_for_ram(32, DESKTOP_DEVICE_MEMORY_CAP_GB), 32.0);
+        assert_eq!(device_memory_for_ram(64, DESKTOP_DEVICE_MEMORY_CAP_GB), 32.0);
+        assert_eq!(device_memory_for_ram(16, DESKTOP_DEVICE_MEMORY_CAP_GB), 16.0);
+        assert_eq!(device_memory_for_ram(24, DESKTOP_DEVICE_MEMORY_CAP_GB), 16.0);
+        assert_eq!(device_memory_for_ram(8, DESKTOP_DEVICE_MEMORY_CAP_GB), 8.0);
+        assert_eq!(device_memory_for_ram(4, DESKTOP_DEVICE_MEMORY_CAP_GB), 4.0);
+        assert_eq!(device_memory_for_ram(12, ANDROID_DEVICE_MEMORY_CAP_GB), 8.0);
+        assert_eq!(device_memory_for_ram(6, ANDROID_DEVICE_MEMORY_CAP_GB), 4.0);
+        // A 32 GB host shows ~31.7 GB to the OS and Chrome 158 reports 32.
+        assert_eq!(chromium_approx_device_memory(32 * 1024 - 300, DESKTOP_DEVICE_MEMORY_CAP_GB), 32.0);
+        // Ties round down (24 GB exactly -> 16).
+        assert_eq!(chromium_approx_device_memory(24 * 1024, DESKTOP_DEVICE_MEMORY_CAP_GB), 16.0);
+
+        let mut seen_above_8 = false;
+        for seed in 0..150 {
+            for os in ["windows", "linux", "macos"] {
+                let fp = gen(os, "chrome", "desktop", 158, "158.0.8127.37", &format!("mem-{os}-{seed}"));
+                let mem = f(&fp, "/deviceMemory");
+                assert!([4.0, 8.0, 16.0, 32.0].contains(&mem), "{os}: deviceMemory {mem}");
+                seen_above_8 |= mem > 8.0;
+            }
+            let a = gen("android", "chrome", "mobile", 158, "158.0.8127.37", &format!("mem-a-{seed}"));
+            assert!([4.0, 8.0].contains(&f(&a, "/deviceMemory")));
+        }
+        assert!(seen_above_8, "desktop profiles must include 16/32 GB machines");
+    }
+
+    // ---- fingerprint#19: Android model / GPU / screen tuple ----
+
+    #[test]
+    fn android_model_gpu_and_screen_are_one_real_device() {
+        let check = |fp: &Value| {
+            let model = s(fp, "/device/name");
+            let d = ANDROID_DEVICES.iter().find(|d| d.model == model).unwrap_or_else(|| panic!("unknown model {model}"));
+            assert_eq!(s(fp, "/webglMeta/renderer"), d.gpu_renderer, "{model}");
+            assert_eq!(s(fp, "/webglMeta/vendor"), d.gpu_vendor, "{model}");
+            assert_eq!(u(fp, "/screen/width") as u32, d.w, "{model}");
+            assert_eq!(u(fp, "/screen/height") as u32, d.h, "{model}");
+            assert_eq!(f(fp, "/screen/devicePixelRatio"), d.dpr, "{model}");
+            assert_eq!(u(fp, "/hardwareConcurrency") as u32, d.cores, "{model}");
+            assert_eq!(s(fp, "/userAgent/metadata/model"), model);
+            assert!(s(fp, "/userAgent/full").contains(&format!("; {model})")), "{}", s(fp, "/userAgent/full"));
+            assert_eq!(fp["screen"]["hasScreenDetails"], false, "no Window Management API on Android");
+            assert_eq!(s(fp, "/os/platform"), "Linux armv8l");
+            assert_eq!(s(fp, "/os/osCpu"), "Linux armv8l");
+        };
+        for seed in 0..60 {
+            check(&gen("android", "chrome", "mobile", 158, "158.0.8127.37", &format!("and-{seed}")));
+        }
+        for fp in search_impl(None, Some("mobile"), Some("android"), None, None, 30, 158, "158.0.8127.37", TEST_SALT) {
+            check(&fp);
+        }
+        for seed in 0..10 {
+            let fp = gen_gpu("android", "chrome", "Google Inc. (Qualcomm)", "ANGLE (Qualcomm, Adreno (TM) 750, OpenGL ES 3.2)", &format!("a750-{seed}"));
+            check(&fp);
+            assert_eq!(s(&fp, "/device/name"), "SM-S928B");
+        }
+        // An unknown forced GPU still yields one coherent catalog device (never a mixed tuple).
+        check(&gen_gpu("android", "chrome", "Google Inc. (ARM)", "ANGLE (ARM, Mali-G57 MC2, OpenGL ES 3.2)", "odd"));
+    }
+
+    #[test]
+    fn pc_gpu_class_drives_cores_memory_and_form_factor() {
+        assert_eq!(pc_gpu_class("ANGLE (Intel, Intel(R) UHD Graphics 600 Direct3D11 vs_5_0 ps_5_0, D3D11)").0, PcClass::IgpuAtom);
+        assert_eq!(pc_gpu_class("ANGLE (Intel, Intel(R) HD Graphics 400 (0x000022B1) Direct3D11 vs_5_0 ps_5_0, D3D11)").0, PcClass::IgpuAtom);
+        assert_ne!(pc_gpu_class("ANGLE (Intel, Intel(R) HD Graphics 4000 Direct3D11 vs_5_0 ps_5_0, D3D11)").0, PcClass::IgpuAtom);
+        assert_ne!(pc_gpu_class("ANGLE (Intel, Intel(R) HD Graphics 5000 Direct3D11 vs_5_0 ps_5_0, D3D11)").0, PcClass::IgpuAtom);
+        assert!(pc_gpu_class("ANGLE (NVIDIA, NVIDIA Quadro M1000M Direct3D11 vs_5_0 ps_5_0, D3D11)").1 >= 0.9);
+        assert!(pc_gpu_class("ANGLE (NVIDIA, NVIDIA GeForce 940M Direct3D11 vs_5_0 ps_5_0, D3D11)").1 >= 0.9);
+        assert!(pc_gpu_class("ANGLE (AMD, AMD Radeon RX 7800 XT (radeonsi, navi32, LLVM 17.0.6), OpenGL 4.6)").1 < 0.5);
+        assert_eq!(pc_gpu_class("ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)").0, PcClass::HighEnd);
+        for seed in 0..30 {
+            let atom = gen_gpu("windows", "chrome", "Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 600 Direct3D11 vs_5_0 ps_5_0, D3D11)", &format!("atom-{seed}"));
+            assert!(matches!(u(&atom, "/hardwareConcurrency"), 2 | 4));
+            assert!([4.0, 8.0].contains(&f(&atom, "/deviceMemory")));
+            let big = gen_gpu("windows", "chrome", "Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)", &format!("big-{seed}"));
+            assert!(u(&big, "/hardwareConcurrency") >= 12);
+            assert!(f(&big, "/deviceMemory") >= 16.0);
+        }
+    }
+
+    // ---- fingerprint#20: screen distribution & availHeight ----
+
+    #[test]
+    fn desktop_avail_height_reserves_taskbar_dock_or_panel() {
+        let mut common = std::collections::HashMap::new();
+        for seed in 0..300 {
+            let fp = gen("windows", "chrome", "desktop", 158, "158.0.8127.37", &format!("scr-{seed}"));
+            let (w, h, aw, ah) = (u(&fp, "/screen/width"), u(&fp, "/screen/height"), u(&fp, "/screen/availWidth"), u(&fp, "/screen/availHeight"));
+            let win_major: u32 = s(&fp, "/os/version").split('.').next().unwrap().parse().unwrap();
+            assert_eq!(h - ah, if win_major >= 13 { 48 } else { 40 }, "taskbar height");
+            assert_eq!(aw, w);
+            *common.entry((w, h)).or_insert(0u32) += 1;
+        }
+        let top = common.iter().max_by_key(|(_, c)| **c).map(|(k, _)| *k).unwrap();
+        assert!(top == (1920, 1080) || top == (1536, 864), "most common Windows screen: {top:?}");
+        assert!(common.contains_key(&(1536, 864)) && common.contains_key(&(2560, 1440)));
+        for seed in 0..60 {
+            let mac = gen("macos", "chrome", "desktop", 158, "158.0.8127.37", &format!("scr-mac-{seed}"));
+            let gap = u(&mac, "/screen/height") - u(&mac, "/screen/availHeight");
+            assert!((25..=38 + 76).contains(&gap), "menu bar + dock: {gap}");
+            let lin = gen("linux", "chrome", "desktop", 158, "158.0.8127.37", &format!("scr-lin-{seed}"));
+            let gap = u(&lin, "/screen/height") - u(&lin, "/screen/availHeight");
+            assert!([28, 32, 40, 44].contains(&gap), "linux panel: {gap}");
+            let and = gen("android", "chrome", "mobile", 158, "158.0.8127.37", &format!("scr-and-{seed}"));
+            assert_eq!(u(&and, "/screen/height"), u(&and, "/screen/availHeight"));
+        }
+    }
+
+    // ---- fingerprint#21: CriOS, Linux Firefox renderer, macOS fonts ----
+
+    #[test]
+    fn crios_full_version_firefox_buckets_and_mac_fonts() {
+        let c = gen("ios", "chrome", "mobile", 158, "158.0.8127.37", "crios");
+        assert!(s(&c, "/userAgent/full").contains("CriOS/158.0.8127.37 Mobile/15E148 Safari/604.1"));
+        assert!(s(&c, "/userAgent/reduced").contains("CriOS/158.0.8127.37"), "CriOS is never reduced");
+        let c0 = gen("ios", "chrome", "mobile", 158, "158.0.0.0", "crios0");
+        assert!(s(&c0, "/userAgent/full").contains("CriOS/158.0.8127."), "{}", s(&c0, "/userAgent/full"));
+        assert!(!s(&c0, "/userAgent/full").contains("CriOS/158.0.0.0"));
+
+        for (_, r, _) in curated_firefox_gpu_pool("linux") {
+            assert!(r.ends_with(", or similar"), "{r}");
+        }
+        assert!(curated_firefox_gpu_pool("linux").iter().any(|(_, r, _)| *r == "NVIDIA GeForce GTX 980/PCIe/SSE2, or similar"));
+        for os in ["windows", "macos", "linux"] {
+            for seed in 0..20 {
+                let fp = gen(os, "firefox", "desktop", 158, "158.0", &format!("ff-{os}-{seed}"));
+                assert!(s(&fp, "/webglMeta/renderer").ends_with(", or similar"), "{}", s(&fp, "/webglMeta/renderer"));
+            }
+        }
+
+        const HIDDEN: &[&str] = &["San Francisco", "SF Pro", "SF Pro Display", "SF Pro Text", "SF Mono", "New York"];
+        let saf_a = gen("macos", "safari", "desktop", 27, "27.0.1", "fonts-a");
+        let saf_b = gen("macos", "safari", "desktop", 27, "27.0.1", "fonts-b");
+        assert_eq!(saf_a["fonts"], saf_b["fonts"], "a stock Mac exposes one fixed font set to Safari");
+        for seed in 0..20 {
+            let fp = gen("macos", "chrome", "desktop", 158, "158.0.8127.37", &format!("fonts-{seed}"));
+            let fonts: Vec<&str> = fp["fonts"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+            for hidden in HIDDEN {
+                assert!(!fonts.contains(hidden), "{hidden} is not web-exposed");
+            }
+            for stock in STOCK_SUPPLEMENTAL_FONTS_MACOS.iter().chain(CORE_FONTS_MACOS) {
+                assert!(fonts.contains(stock), "stock font {stock} missing");
+            }
+        }
+        let saf_fonts = serde_json::to_string(&saf_a["fonts"]).unwrap();
+        for user_font in USER_FONTS_MACOS {
+            assert!(!saf_fonts.contains(&format!("\"{user_font}\"")), "Safari never exposes user fonts");
+        }
+    }
+}
+
+/// Integration (v2.1.2): the runtime's deviceMemory clamp shares the generator's Chromium rounding.
+#[cfg(test)]
+mod integration_fix_tests {
+    use super::*;
+
+    #[test]
+    fn approx_device_memory_matches_chromium_buckets() {
+        for v in [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+            assert_eq!(approx_device_memory_gb(v, 32.0), v, "generator bucket {v} passes through");
+        }
+        assert_eq!(approx_device_memory_gb(12.0, 32.0), 8.0, "tie goes down");
+        assert_eq!(approx_device_memory_gb(13.0, 32.0), 16.0);
+        assert_eq!(approx_device_memory_gb(6.0, 32.0), 4.0);
+        assert_eq!(approx_device_memory_gb(31.7, 32.0), 32.0, "a 32 GB host reports 32 in Chrome 158");
+        assert_eq!(approx_device_memory_gb(128.0, 32.0), 32.0);
+        assert_eq!(approx_device_memory_gb(16.0, 8.0), 8.0, "mobile cap");
+        assert_eq!(approx_device_memory_gb(0.01, 32.0), 0.25);
+        assert_eq!(approx_device_memory_gb(f64::INFINITY, 32.0), 8.0);
+        assert_eq!(approx_device_memory_gb(0.0, 4.0), 4.0, "fallback 8 is clamped to the cap");
+    }
+}
+
+/// Round 2 (fingerprint#11 leftover): every GPU the generator can emit for a known vendor gets the Dawn
+/// architecture of its real generation, never `""`; iPhones always report 4 logical cores.
+#[cfg(test)]
+mod webgpu_arch_sweep_tests {
+    use super::*;
+
+    /// Ground truth `(model, Dawn architecture)` for every GPU model of the `c.db` Windows catalogue that the
+    /// generator accepts, the curated pools, the Android device table and some extra known parts. Model =
+    /// the renderer string without `ANGLE (<vendor>, ` and the backend suffix (see [`model_of`]).
+    const EXPECTED: &[(&str, &str)] = &[
+        // AMD (c.db Windows rows).
+        ("AMD FirePro W4300", "gcn-2"),
+        ("AMD Radeon R5 430", "gcn-1"),
+        ("AMD Radeon R7 350 Series", "gcn-1"),
+        ("AMD Radeon(TM) 530", "gcn-3"),
+        ("AMD Radeon(TM) R2 Graphics", "gcn-2"),
+        ("AMD Radeon(TM) R6 Graphics", "gcn-3"),
+        ("AMD Radeon (TM) R7 360 Series", "gcn-2"),
+        ("AMD Radeon (TM) R9 200 Series", "gcn-2"),
+        ("AMD Radeon R9 200 Series", "gcn-2"),
+        ("AMD Radeon (TM) R9 380 Series", "gcn-3"),
+        ("AMD Radeon R5 Graphics", "gcn-3"),
+        ("AMD Radeon R7 Graphics + R7 200 Dual Graphics", "gcn-2"),
+        ("AMD Radeon R7 Graphics", "gcn-3"),
+        ("AMD Radeon(TM) R4 Graphics", "gcn-3"),
+        ("AMD Radeon(TM) R7 Graphics", "gcn-3"),
+        ("AMD Radeon (TM) RX 580", "gcn-4"),
+        ("AMD Radeon(TM) RX 560 Series", "gcn-4"),
+        ("Radeon (TM) RX 470 Graphics", "gcn-4"),
+        ("Radeon (TM) RX 480 Graphics", "gcn-4"),
+        ("Radeon (TM) RX 570 Graphics", "gcn-4"),
+        ("Radeon RX 560 Series", "gcn-4"),
+        ("Radeon RX 570 Series", "gcn-4"),
+        ("Radeon RX 580 Series", "gcn-4"),
+        ("Radeon RX 590 Series", "gcn-4"),
+        ("Radeon RX550/550 Series", "gcn-4"),
+        ("Radeon(TM) RX 460 Graphics", "gcn-4"),
+        ("Radeon(TM) RX 550", "gcn-4"),
+        ("Radeon(TM) RX 560 Graphics", "gcn-4"),
+        ("AMD Radeon RX Vega 8 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) RX Vega 10 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) RX Vega 11 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 11 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 3 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 3 Mobile Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 6 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 8 Graphics", "gcn-5"),
+        ("AMD Radeon(TM) Vega 8 Mobile Graphics", "gcn-5"),
+        ("Radeon RX Vega", "gcn-5"),
+        ("AMD Radeon RX 5500", "rdna-1"),
+        ("AMD Radeon RX 5600 XT", "rdna-1"),
+        ("AMD Radeon RX 5700 XT", "rdna-1"),
+        ("Radeon RX 5500 XT", "rdna-1"),
+        ("AMD Radeon RX 6500 XT", "rdna-2"),
+        ("AMD Radeon RX 6600", "rdna-2"),
+        ("AMD Radeon RX 6600 XT", "rdna-2"),
+        ("AMD Radeon RX 6700 XT", "rdna-2"),
+        // AMD (curated Linux / macOS pools and other known parts).
+        ("AMD Radeon RX 7800 XT", "rdna-3"),
+        ("AMD Radeon 780M", "rdna-3"),
+        ("AMD Radeon Pro 5500M", "rdna-1"),
+        ("Radeon R9 200 Series", "gcn-2"),
+        ("AMD Radeon R7 240", "gcn-1"),
+        ("AMD Radeon R7 200 Series", "gcn-1"),
+        ("AMD Radeon(TM) R5 340X", "gcn-1"),
+        ("AMD Radeon(TM) R3 Graphics", "gcn-3"),
+        ("AMD Radeon 520", "gcn-1"),
+        ("AMD Radeon 540X", "gcn-4"),
+        ("AMD Radeon 610M", "rdna-2"),
+        ("AMD Radeon RX 640", "gcn-4"),
+        ("AMD FirePro W7100", "gcn-3"),
+        ("AMD Radeon PRO W7900", "rdna-3"),
+        ("AMD Radeon Pro WX 3100", "gcn-4"),
+        ("AMD Radeon HD 8400 / R3 Series", "gcn-2"),
+        ("AMD Radeon HD 7700 Series", "gcn-1"),
+        ("AMD Radeon HD 7500M/7600M Series", "terascale-2"),
+        ("AMD Radeon RX 9070 XT", "rdna-4"),
+        // Intel.
+        ("Intel(R) Iris(R) Plus Graphics", "gen-11"),
+        ("Intel(R) Iris(R) Xe Graphics", "gen-12lp"),
+        ("Intel(R) UHD Graphics 730", "gen-12lp"),
+        ("Intel(R) UHD Graphics 750", "gen-12lp"),
+        ("Intel(R) UHD Graphics 770", "gen-12lp"),
+        ("Intel(R) Iris(TM) Pro Graphics 5200", "gen-7"),
+        ("Intel(R) HD Graphics", "gen-8"),
+        ("Intel(R) HD Graphics Family", "gen-8"),
+        ("Intel(R) HD Graphics 5300", "gen-8"),
+        ("Intel(R) HD Graphics 5500", "gen-8"),
+        ("Intel(R) HD Graphics 6000", "gen-8"),
+        ("Intel(R) Iris(TM) Graphics 6100", "gen-8"),
+        ("Intel(R) HD Graphics 400", "gen-8"),
+        ("Intel(R) HD Graphics 500", "gen-9"),
+        ("Intel(R) HD Graphics 505", "gen-9"),
+        ("Intel(R) HD Graphics 510", "gen-9"),
+        ("Intel(R) HD Graphics 515", "gen-9"),
+        ("Intel(R) HD Graphics 520", "gen-9"),
+        ("Intel(R) HD Graphics 530", "gen-9"),
+        ("Intel(R) HD Graphics 610", "gen-9"),
+        ("Intel(R) HD Graphics 620", "gen-9"),
+        ("Intel(R) HD Graphics 630", "gen-9"),
+        ("Intel(R) HD Graphics P530", "gen-9"),
+        ("Intel(R) Iris(R) Graphics 540", "gen-9"),
+        ("Intel(R) Iris(R) Plus Graphics 650", "gen-9"),
+        ("Intel(R) Iris(R) Plus Graphics 655", "gen-9"),
+        ("Intel(R) UHD Graphics 600", "gen-9"),
+        ("Intel(R) UHD Graphics 605", "gen-9"),
+        ("Intel(R) UHD Graphics 610", "gen-9"),
+        ("Intel(R) UHD Graphics 615", "gen-9"),
+        ("Intel(R) UHD Graphics 620", "gen-9"),
+        ("Intel(R) UHD Graphics 630", "gen-9"),
+        // NVIDIA.
+        ("NVIDIA Quadro 500M", "fermi"),
+        ("NVIDIA GeForce GTX 760", "kepler"),
+        ("NVIDIA GeForce GTX 760 (192-bit)", "kepler"),
+        ("NVIDIA GeForce GTX 780", "kepler"),
+        ("NVIDIA GeForce GTX 750", "maxwell"),
+        ("NVIDIA GeForce GTX 750 Ti", "maxwell"),
+        ("NVIDIA GeForce GTX 950", "maxwell"),
+        ("NVIDIA GeForce GTX 950M", "maxwell"),
+        ("NVIDIA GeForce GTX 960", "maxwell"),
+        ("NVIDIA GeForce GTX 970", "maxwell"),
+        ("NVIDIA GeForce GTX 970M", "maxwell"),
+        ("NVIDIA GeForce GTX 980", "maxwell"),
+        ("NVIDIA GeForce GTX 980M", "maxwell"),
+        ("NVIDIA GeForce GTX TITAN X", "maxwell"),
+        ("NVIDIA Quadro M1000M", "maxwell"),
+        ("NVIDIA Quadro M4000M", "maxwell"),
+        ("NVIDIA GeForce 840M", "maxwell"),
+        ("NVIDIA GeForce GT 1030", "pascal"),
+        ("NVIDIA GeForce GTX 1050", "pascal"),
+        ("NVIDIA GeForce GTX 1050 Ti", "pascal"),
+        ("NVIDIA GeForce GTX 1060", "pascal"),
+        ("NVIDIA GeForce GTX 1060 3GB", "pascal"),
+        ("NVIDIA GeForce GTX 1060 6GB", "pascal"),
+        ("NVIDIA GeForce GTX 1060 with Max-Q Design", "pascal"),
+        ("NVIDIA GeForce GTX 1070", "pascal"),
+        ("NVIDIA GeForce GTX 1070 Ti", "pascal"),
+        ("NVIDIA GeForce GTX 1080", "pascal"),
+        ("NVIDIA GeForce GTX 1080 Ti", "pascal"),
+        ("NVIDIA Quadro P2000", "pascal"),
+        ("NVIDIA Quadro P2200", "pascal"),
+        ("NVIDIA Quadro P400", "pascal"),
+        ("NVIDIA Quadro P4000", "pascal"),
+        ("NVIDIA Quadro P620", "pascal"),
+        ("NVIDIA TITAN X (Pascal)", "pascal"),
+        ("NVIDIA TITAN V", "volta"),
+        ("NVIDIA GeForce GTX 1650", "turing"),
+        ("NVIDIA GeForce GTX 1650 SUPER", "turing"),
+        ("NVIDIA GeForce GTX 1650 Ti", "turing"),
+        ("NVIDIA GeForce GTX 1660", "turing"),
+        ("NVIDIA GeForce GTX 1660 SUPER", "turing"),
+        ("NVIDIA GeForce GTX 1660 Ti", "turing"),
+        ("NVIDIA GeForce RTX 2060", "turing"),
+        ("NVIDIA GeForce RTX 2060 SUPER", "turing"),
+        ("NVIDIA GeForce RTX 2070", "turing"),
+        ("NVIDIA GeForce RTX 2070 SUPER", "turing"),
+        ("NVIDIA GeForce RTX 2070 Super", "turing"),
+        ("NVIDIA GeForce RTX 2070 with Max-Q Design", "turing"),
+        ("NVIDIA GeForce RTX 2080", "turing"),
+        ("NVIDIA GeForce RTX 2080 SUPER", "turing"),
+        ("NVIDIA GeForce RTX 3050", "ampere"),
+        ("NVIDIA GeForce RTX 3050 Laptop GPU", "ampere"),
+        ("NVIDIA GeForce RTX 3050 Ti Laptop GPU", "ampere"),
+        ("NVIDIA GeForce RTX 3060", "ampere"),
+        ("NVIDIA GeForce RTX 3060 Laptop GPU", "ampere"),
+        ("NVIDIA GeForce RTX 3060 Ti", "ampere"),
+        ("NVIDIA GeForce RTX 3070", "ampere"),
+        ("NVIDIA GeForce RTX 3070 Ti", "ampere"),
+        ("NVIDIA GeForce RTX 3080", "ampere"),
+        ("NVIDIA GeForce RTX 3090", "ampere"),
+        ("NVIDIA GeForce RTX 4060", "lovelace"),
+        ("NVIDIA GeForce RTX 4070", "lovelace"),
+        // Apple / mobile.
+        ("Apple GPU", "metal-3"),
+        ("Apple M1", "metal-3"),
+        ("Apple M3 Max", "metal-3"),
+        ("Adreno (TM) 740", "adreno-7xx"),
+        ("Adreno (TM) 750", "adreno-7xx"),
+        ("Adreno (TM) 830", "adreno-8xx"),
+        ("Mali-G68", "valhall"),
+        ("Mali-G710", "valhall"),
+        ("Mali-G715", "valhall"),
+    ];
+
+    /// Generic names Dawn resolves per device id: any of these real families is acceptable.
+    const GENERIC: &[(&str, &[&str])] = &[
+        ("AMD Radeon(TM) Graphics", &["gcn-5", "rdna-2", "rdna-3"]),
+        ("AMD Radeon Graphics", &["gcn-5", "rdna-2", "rdna-3"]),
+        ("Intel(R) UHD Graphics", &["gen-9", "gen-11", "gen-12lp"]),
+    ];
+
+    /// Vendors whose GPUs always have a known Dawn architecture.
+    const KNOWN_VENDORS: &[&str] = &["nvidia", "amd", "intel", "apple", "qualcomm", "arm", "img-tec", "samsung"];
+
+    fn model_of(renderer: &str) -> String {
+        let r = renderer.trim();
+        let mut s = match r.strip_prefix("ANGLE (") {
+            // Drop the vendor field ("AMD, ", "Intel, ", "ATI Technologies Inc., "), when present.
+            Some(rest) if rest.contains(", ") && !rest.starts_with("Radeon") => &rest[rest.find(", ").unwrap() + 2..],
+            Some(rest) => rest,
+            None => r,
+        };
+        for cut in [" Direct3D", " (0x", ", OpenGL", "/PCIe", " OpenGL Engine", "), or similar", ", or similar", " (radeonsi"] {
+            if let Some(i) = s.find(cut) {
+                s = &s[..i];
+            }
+        }
+        let mut m = s.trim().to_string();
+        if let Some(rest) = m.strip_prefix("Mesa ") {
+            m = rest.split(" (").next().unwrap_or(rest).trim().to_string();
+        }
+        m
+    }
+
+    /// `Some(allowed architectures)` for a model the ground-truth tables know.
+    fn expected_for(model: &str) -> Option<Vec<&'static str>> {
+        if let Some((_, a)) = EXPECTED.iter().find(|(m, _)| *m == model) {
+            return Some(vec![*a]);
+        }
+        // Every Apple GPU (M1 ... M4 families, "Apple GPU") is reported by the Metal backend as metal-3.
+        if model.starts_with("Apple ") {
+            return Some(vec!["metal-3"]);
+        }
+        GENERIC.iter().find(|(m, _)| *m == model).map(|(_, a)| a.to_vec())
+    }
+
+    fn check(fp_or_gpu: (&str, &str), arch: &str, vendor: &str, unknown: &mut Vec<String>) {
+        let (v, r) = fp_or_gpu;
+        assert!(
+            super::audit_fix_tests::DAWN_ARCHS.contains(&arch),
+            "{v} | {r}: '{arch}' is not an architecture Dawn reports"
+        );
+        if KNOWN_VENDORS.contains(&vendor) {
+            assert!(!arch.is_empty(), "{v} | {r}: known vendor '{vendor}' must never get an empty architecture");
+        }
+        let model = model_of(r);
+        match expected_for(&model) {
+            Some(allowed) => assert!(
+                allowed.contains(&arch),
+                "{v} | {r} (model '{model}'): got '{arch}', expected one of {allowed:?}"
+            ),
+            None => unknown.push(model),
+        }
+        // A PCI id and the model name must never disagree about the generation.
+        if let Some(id) = explicit_pci_id(r) {
+            let text = format!("{v} {r}").to_ascii_lowercase();
+            let pair = match vendor {
+                "amd" => (amd_arch_from_pci(id), amd_arch_from_name(&text)),
+                "intel" => (intel_arch_from_pci(id), intel_arch_from_name(&text)),
+                "nvidia" => (nvidia_arch_from_pci(id), nvidia_arch_from_name(&text)),
+                _ => (None, None),
+            };
+            if let (Some(by_pci), Some(by_name)) = pair {
+                assert_eq!(by_pci, by_name, "{r}: PCI id and model name disagree");
+            }
+        }
+    }
+
+    fn c_db_for_tests() -> Option<std::path::PathBuf> {
+        let candidates = [
+            std::env::var_os("KAMELEO_TEST_C_DB").map(std::path::PathBuf::from),
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c.db")),
+        ];
+        candidates.into_iter().flatten().find(|p| p.is_file())
+    }
+
+    #[test]
+    fn previously_empty_amd_and_nvidia_names_get_their_generation() {
+        let amd = |r: &str| infer_webgpu_vendor_arch("Google Inc. (AMD)", r);
+        for (model, arch) in [
+            ("AMD Radeon R7 350 Series", "gcn-1"),
+            ("AMD Radeon R5 430", "gcn-1"),
+            ("AMD Radeon(TM) R2 Graphics", "gcn-2"),
+            ("AMD Radeon(TM) R6 Graphics", "gcn-3"),
+            ("AMD FirePro W4300", "gcn-2"),
+            ("AMD Radeon(TM) 530", "gcn-3"),
+        ] {
+            let r = format!("ANGLE (AMD, {model} Direct3D11 vs_5_0 ps_5_0, D3D11)");
+            assert_eq!(amd(&r), ("amd", arch), "{model}");
+        }
+        assert_eq!(
+            infer_webgpu_vendor_arch("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA Quadro 500M Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+            ("nvidia", "fermi")
+        );
+        // Rule-order traps: FirePro W7100 is not a Radeon PRO W7000 (RDNA 3), RX 640 is not an RX 6000.
+        assert_eq!(amd("ANGLE (AMD, AMD FirePro W7100 Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-3");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon RX 640 Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-4");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon PRO W7900 Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "rdna-3");
+        // Kaveri / Godavari Dual Graphics: the APU decides (GCN 2), not the generic "R7 Graphics" rule.
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R7 Graphics + R7 200 Dual Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-2");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R5 Graphics + R7 200 Dual Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-2");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R7 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-3");
+        // Dawn's AMD APU PCI families: Kaveri / Godavari 0x13xx, Kabini 0x983x, Mullins 0x985x (GCN 2),
+        // Carrizo / Bristol Ridge 0x987x, Stoney 0x98Ex (GCN 3). An explicit id wins over the ambiguous name.
+        for (id, arch) in [
+            (0x1304u32, "gcn-2"),
+            (0x130F, "gcn-2"),
+            (0x1313, "gcn-2"),
+            (0x9830, "gcn-2"),
+            (0x983D, "gcn-2"),
+            (0x9851, "gcn-2"),
+            (0x9874, "gcn-3"),
+            (0x98E4, "gcn-3"),
+        ] {
+            assert_eq!(amd_arch_from_pci(id), Some(arch), "{id:#06x}");
+        }
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R7 Graphics (0x00001313) Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-2");
+        assert_eq!(amd("ANGLE (AMD, AMD Radeon R7 Graphics (0x00009874) Direct3D11 vs_5_0 ps_5_0, D3D11)").1, "gcn-3");
+    }
+
+    #[test]
+    fn ground_truth_table_matches_the_mapper() {
+        let mut unknown = Vec::new();
+        for model in EXPECTED.iter().map(|(m, _)| *m).chain(GENERIC.iter().map(|(m, _)| *m)) {
+            let vendor_field = if model.contains("NVIDIA") {
+                "NVIDIA"
+            } else if model.contains("Intel") {
+                "Intel"
+            } else if model.contains("Adreno") {
+                "Qualcomm"
+            } else if model.contains("Mali") {
+                "ARM"
+            } else if model.contains("Apple") {
+                "Apple"
+            } else {
+                "AMD"
+            };
+            let r = format!("ANGLE ({vendor_field}, {model} Direct3D11 vs_5_0 ps_5_0, D3D11)");
+            let v = format!("Google Inc. ({vendor_field})");
+            assert_eq!(model_of(&r), model);
+            let (vendor, arch) = infer_webgpu_vendor_arch(&v, &r);
+            check((&v, &r), arch, vendor, &mut unknown);
+        }
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// Thousands of generated fingerprints (every OS / browser, curated pools, Android devices, Safari) plus,
+    /// when a real `c.db` is available (`KAMELEO_TEST_C_DB` or `<repo>/c.db`), random catalogue picks and
+    /// every catalogue GPU the generator accepts.
+    #[test]
+    fn generated_fingerprints_never_get_an_empty_or_wrong_generation_architecture() {
+        let cdb = c_db_for_tests();
+        let combos: &[(&str, &str, &str)] = &[
+            ("windows", "chrome", "desktop"),
+            ("windows", "edge", "desktop"),
+            ("windows", "firefox", "desktop"),
+            ("macos", "chrome", "desktop"),
+            ("macos", "edge", "desktop"),
+            ("macos", "safari", "desktop"),
+            ("macos", "firefox", "desktop"),
+            ("linux", "chrome", "desktop"),
+            ("linux", "firefox", "desktop"),
+            ("android", "chrome", "mobile"),
+            ("android", "edge", "mobile"),
+            ("ios", "safari", "mobile"),
+            ("ios", "chrome", "mobile"),
+            ("ios", "edge", "mobile"),
+        ];
+        let mut unknown = Vec::new();
+        let mut checked = 0usize;
+        let mut iphones = 0usize;
+        for &(os, browser, device) in combos {
+            for i in 0..200 {
+                let fp = generate_fingerprint_impl(
+                    cdb.as_deref(),
+                    GenerateFpParams {
+                        device_type: device.into(),
+                        os_family: os.into(),
+                        browser_product: browser.into(),
+                        major_version: if browser == "safari" { 18 } else { 158 },
+                        full_version: if browser == "safari" { "18.6".into() } else { "158.0.8127.37".into() },
+                        seed: Some(format!("arch-sweep|{os}|{browser}|{i}")),
+                        ..Default::default()
+                    },
+                    None,
+                    0x5EED,
+                );
+                let v = fp.pointer("/webglMeta/vendor").and_then(Value::as_str).unwrap_or("");
+                let r = fp.pointer("/webglMeta/renderer").and_then(Value::as_str).unwrap_or("");
+                let vendor = fp.pointer("/webGPUAdapterInfo/vendor").and_then(Value::as_str).unwrap_or("");
+                let arch = fp.pointer("/webGPUAdapterInfo/architecture").and_then(Value::as_str).unwrap_or("");
+                // Firefox's sanitized "..., or similar" buckets are not Dawn adapters; only the vendor/arch pairing
+                // rules apply to them.
+                if browser != "firefox" {
+                    check((v, r), arch, vendor, &mut unknown);
+                } else if KNOWN_VENDORS.contains(&vendor) {
+                    assert!(!arch.is_empty(), "{v} | {r}");
+                }
+                if os == "ios" {
+                    assert!(is_iphone_fingerprint(&fp), "{fp}");
+                    assert_eq!(fp["hardwareConcurrency"], json!(IPHONE_HARDWARE_CONCURRENCY), "iPhone {browser} seed {i}");
+                    iphones += 1;
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2800 && iphones == 600, "{checked} / {iphones}");
+
+        // Every catalogue GPU the Windows generator / search can emit (forced through the generator).
+        if let Some(p) = cdb.as_deref() {
+            let catalog = load_visitor_catalog(p);
+            let accepted: Vec<&VisitorEntry> = catalog
+                .iter()
+                .filter(|e| e.os_family == "windows" && is_os_coherent_gpu("windows", &e.gpu_vendor, &e.gpu_renderer))
+                .collect();
+            assert!(accepted.len() > 50, "c.db at {} looks empty", p.display());
+            for (i, e) in accepted.iter().enumerate() {
+                for browser in ["chrome", "edge"] {
+                    let fp = generate_fingerprint_impl(
+                        None,
+                        GenerateFpParams {
+                            browser_product: browser.into(),
+                            seed: Some(format!("catalog|{i}|{browser}")),
+                            ..Default::default()
+                        },
+                        Some((e.gpu_vendor.as_str(), e.gpu_renderer.as_str())),
+                        0x5EED,
+                    );
+                    let vendor = fp.pointer("/webGPUAdapterInfo/vendor").and_then(Value::as_str).unwrap_or("");
+                    let arch = fp.pointer("/webGPUAdapterInfo/architecture").and_then(Value::as_str).unwrap_or("");
+                    check((&e.gpu_vendor, &e.gpu_renderer), arch, vendor, &mut unknown);
+                }
+            }
+            // The search API (c.db candidates + curated pools) as well.
+            for fp in search_impl(Some(p), None, Some("windows"), None, None, 400, 158, "158.0.8127.37", 0x5EED) {
+                let v = fp.pointer("/webglMeta/vendor").and_then(Value::as_str).unwrap_or("");
+                let r = fp.pointer("/webglMeta/renderer").and_then(Value::as_str).unwrap_or("");
+                let vendor = fp.pointer("/webGPUAdapterInfo/vendor").and_then(Value::as_str).unwrap_or("");
+                let arch = fp.pointer("/webGPUAdapterInfo/architecture").and_then(Value::as_str).unwrap_or("");
+                check((v, r), arch, vendor, &mut unknown);
+            }
+            // Ground truth must cover the whole catalogue the generator uses.
+            unknown.sort();
+            unknown.dedup();
+            assert!(unknown.is_empty(), "catalogue models missing from the ground-truth table: {unknown:?}");
+        } else {
+            eprintln!("c.db not found (set KAMELEO_TEST_C_DB): swept the curated pools only");
+        }
+    }
+
+    #[test]
+    fn iphone_hardware_concurrency_is_always_four() {
+        assert_eq!(webkit_hardware_concurrency_for_device(true, 16), 4);
+        assert_eq!(webkit_hardware_concurrency_for_device(true, 2), 4);
+        assert_eq!(webkit_hardware_concurrency_for_device(false, 16), 8);
+        assert_eq!(webkit_hardware_concurrency_for_device(false, 6), 4);
+        let ipad = json!({"os": {"platform": "MacIntel"}, "device": {"name": "iPad"}, "userAgent": {"full": "Mozilla/5.0 (iPad; CPU OS 18_6 like Mac OS X)"}});
+        assert!(!is_iphone_fingerprint(&ipad));
+        let by_ua = json!({"userAgent": {"full": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X)"}});
+        assert!(is_iphone_fingerprint(&by_ua));
     }
 }

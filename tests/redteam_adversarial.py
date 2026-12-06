@@ -692,7 +692,7 @@ def run_redteam():
         kernels_resp = req_json(base, "GET", "/api/kernels")["kernels"]
         active_chroma = next((k for k in kernels_resp if k.get("engine", "chroma") != "junglefox"), kernels_resp[0])
         exp_full = str(active_chroma["fullVersion"])
-        valid_mems = {0.25, 0.5, 1, 1.0, 2, 2.0, 4, 4.0, 8, 8.0}
+        valid_mems = {0.25, 0.5, 1, 1.0, 2, 2.0, 4, 4.0, 8, 8.0, 16, 16.0, 32, 32.0}
         for osf in ("windows", "macos", "linux", "android"):
             for _ in range(25):
                 fp = req_json(base, "POST", "/api/fingerprints/generate", {"osFamily": osf, "deviceType": "mobile" if osf == "android" else "desktop"})
@@ -714,7 +714,7 @@ def run_redteam():
             if fp.get("deviceMemory") not in valid_mems:
                 bad_mem.append(("search", fp.get("deviceMemory")))
 
-        check("FP-Fuzz", "100+ profiles deviceMemory strictly in W3C Chromium spec {0.25..8}",
+        check("FP-Fuzz", "100+ profiles deviceMemory strictly in Chromium's buckets {0.25..32} (v2.1.2: upper bound 32)",
               len(bad_mem) == 0, f"violations={bad_mem[:5]} (total {len(bad_mem)})")
         check("FP-Fuzz", "Android navigator.platform strictly 'Linux armv8l' (lowercase L, not 'armv81')",
               len(bad_arm_plat) == 0, f"bad={bad_arm_plat[:3]}")
@@ -979,9 +979,9 @@ def run_redteam():
             req_json(base, "POST", f"/api/profiles/{pid_rce}/stop", {})
             req_json(base, "DELETE", f"/api/profiles/{pid_rce}")
 
-        check("RCE-Block", "Malicious .kprofile.zip RCE flags stripped, 0 RCE file created, --mute-audio kept",
+        check("RCE-Block", "Malicious .kprofile.zip: every launch argument dropped on import (v2.1.2), 0 RCE file created",
               st_imp == 201 and not pwn_marker.exists() and len(bad_flags_present) == 0
-              and any("--mute-audio" in c for c in rce_cmds),
+              and len(rce_cmds) > 0 and not any("--mute-audio" in c for c in rce_cmds),
               f"bad_flags={bad_flags_present}, pwn_exists={pwn_marker.exists()}")
         check("Raw-CDP", "Direct CSWSH against Chrome raw CDP WebSocket port rejected by Chrome (403)",
               raw_ws_code == 403, f"raw_ws_status={raw_ws_code}")
@@ -1027,7 +1027,7 @@ def run_redteam():
         try:
             live_cks = {c["name"]: c["value"] for c in req_json(base, "GET", f"/api/profiles/{pid_ck}/cookies")["cookies"]}
             # Running guards: PUT / duplicate / export MUST return 409!
-            st_put_run, _, _ = raw_status(base, "PUT", f"/api/profiles/{pid_ck}", body=b'{"name":"X"}', headers={"Content-Type": "application/json"})
+            st_put_run, _, _ = raw_status(base, "PUT", f"/api/profiles/{pid_ck}", body=b'{"name":"X","proxy":{"scheme":"none"}}', headers={"Content-Type": "application/json"})
             st_dup_run, _, _ = raw_status(base, "POST", f"/api/profiles/{pid_ck}/duplicate", body=b"{}", headers={"Content-Type": "application/json"})
             st_exp_run, _, _ = raw_status(base, "GET", f"/api/profiles/{pid_ck}/export")
         finally:
@@ -1040,7 +1040,7 @@ def run_redteam():
         check("Cookie-RT", "Offline session cookies (expires=-1 & 0) + persistent cookie survive Chrome restart",
               live_cks.get("sess_neg1") == "alive_neg1" and live_cks.get("sess_zero") == "alive_zero" and live_cks.get("persist_ok") == "alive_fut",
               f"live_cookies={live_cks}")
-        check("Run-Guards", "While running: PUT/dup/export=409; DELETE stops chrome & removes dir (0 orphans)",
+        check("Run-Guards", "While running: non-metadata PUT/dup/export=409; DELETE stops chrome & removes dir (0 orphans)",
               st_put_run == 409 and st_dup_run == 409 and st_exp_run == 409 and st_del_run == 200
               and len(ck_surviving_pids) == 0 and not ck_dir_exists,
               f"put={st_put_run}, dup={st_dup_run}, exp={st_exp_run}, del={st_del_run}, pids={ck_surviving_pids}, dir={ck_dir_exists}")

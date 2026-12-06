@@ -239,10 +239,10 @@ class KameleoRustServerE2ETest(unittest.TestCase):
         self.assertEqual(rt["state"], "Running")
 
         try:
-            # Running PUT should return 409
+            # Running PUT of a non-metadata field should return 409 (name/notes/tags/folder are editable)
             req409 = urllib.request.Request(
                 f"{self.base_url}/api/profiles/{pid}",
-                data=b'{"name":"Nope"}',
+                data=b'{"name":"Nope","proxy":{"scheme":"none"}}',
                 method="PUT",
                 headers={"Content-Type": "application/json"},
             )

@@ -137,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
     let bound = listener.local_addr()?;
     let cfg = EngineConfig::discover(None, data_dir, Some(host.clone()), Some(bound.port()));
     let state = AppState::new(cfg.clone())?;
+    kameleo_server::run_startup_maintenance(&state);
     let router = build_router(state.clone());
     let url = format!("http://{bound}");
     info!("Kameleo Local Rust Engine listening on {url}");
@@ -172,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let runtime = state.runtime.clone();
-    axum::serve(listener, router)
+    axum::serve(listener, kameleo_server::into_api_service(router))
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("Shutting down... gracefully closing all running Chroma instances");

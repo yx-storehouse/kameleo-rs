@@ -663,8 +663,8 @@ def main():
         none_extracted = all(not (imp_dir / rel).exists() for rel in blocked_files)
         safe_ok = (imp_dir / "Default" / "safe_note.txt").exists()
         sanitized_args = ff_imp.get("browserSettings", {}).get("arguments", [])
-        check("V2-V3-Zip", "ZIP blocks all dangerous Firefox/Chrome files (incl. WAL/cert_override/moz-extension), strips /flags & RCE args",
-              c_ff == 201 and none_extracted and safe_ok and sanitized_args == ["-foreground"],
+        check("V2-V3-Zip", "ZIP blocks all dangerous Firefox/Chrome files (incl. WAL/cert_override/moz-extension); v2.1.2 drops every launch argument on import",
+              c_ff == 201 and none_extracted and safe_ok and sanitized_args == [],
               f"status={c_ff}, none_extracted={none_extracted}, safe={safe_ok}, args={sanitized_args}")
 
         # =====================================================================
@@ -1062,12 +1062,12 @@ def main():
             th.start()
             # Give start_profile ~0.4s to enter `self.starting` and hit the tarpit probe
             time.sleep(0.5)
-            c_put, _, _ = req_raw(base, "PUT", f"/api/profiles/{p_race['id']}", {"name": "MutDuringStart"})
+            c_put, _, _ = req_raw(base, "PUT", f"/api/profiles/{p_race['id']}", {"name": "MutDuringStart", "proxy": {"scheme": "none"}})
             c_del, _, _ = req_raw(base, "DELETE", f"/api/profiles/{p_race['id']}")
             c_dup, _, _ = req_raw(base, "POST", f"/api/profiles/{p_race['id']}/duplicate", {})
             c_exp, _, _ = req_raw(base, "GET", f"/api/profiles/{p_race['id']}/export")
             c_ck, _, _ = req_raw(base, "GET", f"/api/profiles/{p_race['id']}/cookies")
-            check("B4-StartingRace", "Concurrent PUT/DELETE/duplicate/export/cookies during start_profile all return 409 Conflict",
+            check("B4-StartingRace", "Concurrent non-metadata PUT/DELETE/duplicate/export/cookies during start_profile all return 409 Conflict",
                   all(c == 409 for c in [c_put, c_del, c_dup, c_exp, c_ck]),
                   f"put={c_put}, del={c_del}, dup={c_dup}, exp={c_exp}, ck={c_ck}")
 

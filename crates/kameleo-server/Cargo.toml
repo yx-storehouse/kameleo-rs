@@ -16,10 +16,19 @@ reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zip.workspace = true
 kameleo-core = { path = "../kameleo-core" }
 kameleo-proxy = { path = "../kameleo-proxy" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+# Tests seed legacy rows (e.g. a pre-reservation profile id "trash") directly in the store DB.
+rusqlite.workspace = true

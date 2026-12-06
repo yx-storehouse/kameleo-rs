@@ -154,7 +154,22 @@ fn install_panic_dialog_hook() {
     }));
 }
 
+/// core-misc#7 (desktop side): an AllInOne exe (embedded bundle) never treats files next to itself as a
+/// portable layout, so a planted `exe_dir/kernels` (e.g. in Downloads) cannot redirect the data dir and
+/// no `exe_dir/data` is created there. `KAMELEO_ALLOW_EXE_DIR_OVERRIDES=1` restores the old behaviour.
+/// A bundle-detection error counts as "embedded" (fail closed).
+fn portable_layout_allowed(allow_env: Option<&str>, has_embedded_bundle: impl FnOnce() -> bool) -> bool {
+    allow_env == Some("1") || !has_embedded_bundle()
+}
+
 fn is_portable_layout() -> Option<PathBuf> {
+    let allow_env = std::env::var(kameleo_core::config::ALLOW_EXE_DIR_OVERRIDES_ENV).ok();
+    let allowed = portable_layout_allowed(allow_env.as_deref(), || {
+        !matches!(kameleo_core::bundle::ensure_embedded_bundle_ready(), Ok(None))
+    });
+    if !allowed {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     let parent = exe.parent()?;
     let portable = parent.join("data");
@@ -163,6 +178,22 @@ fn is_portable_layout() -> Option<PathBuf> {
         return Some(portable);
     }
     None
+}
+
+#[cfg(test)]
+mod portable_layout_tests {
+    use super::portable_layout_allowed;
+
+    #[test]
+    fn embedded_bundle_disables_portable_layout_unless_overridden() {
+        assert!(portable_layout_allowed(None, || false), "plain exe keeps portable mode");
+        assert!(!portable_layout_allowed(None, || true), "AllInOne exe ignores exe-dir markers");
+        assert!(!portable_layout_allowed(Some("0"), || true));
+        assert!(!portable_layout_allowed(Some("true"), || true), "only the exact value 1 opts in");
+        assert!(portable_layout_allowed(Some("1"), || true), "explicit opt-in");
+        // The (possibly slow) bundle probe is skipped when the override is set.
+        assert!(portable_layout_allowed(Some("1"), || panic!("must not probe")));
+    }
 }
 
 fn resolve_app_data_dir() -> PathBuf {
@@ -241,17 +272,15 @@ fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::
             }
         };
         let bound = listener.local_addr()?;
-        let cfg = EngineConfig::discover(
-            None,
-            Some(data_dir),
-            Some(DEFAULT_HOST.to_string()),
-            Some(bound.port()),
-        );
+        // The data dir is the app's own choice (portable `exe_dir/data` or `%APPDATA%`), not a user setting.
+        let cfg =
+            EngineConfig::discover_with_app_data_dir(data_dir, Some(DEFAULT_HOST.to_string()), Some(bound.port()));
         let state = AppState::new(cfg)?;
+        kameleo_server::run_startup_maintenance(&state);
         let router = build_router(state.clone());
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(listener, kameleo_server::into_api_service(router)).await;
         });
         anyhow::Ok((bound, state))
     })?;

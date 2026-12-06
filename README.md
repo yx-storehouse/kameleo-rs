@@ -1,4 +1,4 @@
-# Kameleo Local Rust Edition (`kameleo-rs`) v2.1.1
+# Kameleo Local Rust Edition (`kameleo-rs`) v2.1.2
 
 **100% Pure Rust** 本地离线防指纹浏览器桌面客户端与控制面（零外部 `proxy.exe`、零 `7z.exe`、零云端账号校验、无并发上限、不依赖原版 Kameleo 安装目录），内置 `c.db` 777 真实硬件指纹库解析与 **Chroma 158 + Junglefox 158** 双引擎防指纹内核编排，采用 **Roxy 01 浅色 / 护眼柔暗 / 深邃极夜** 三主题原生 Web UI 与静态链接 CRT（`+crt-static`，零 `VCRUNTIME140.dll` 依赖）。
 

@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-core"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-desktop"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-proxy"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2503,12 +2503,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "kameleo-server"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2517,14 +2519,18 @@ dependencies = [
  "kameleo-proxy",
  "mime_guess",
  "reqwest 0.12.28",
+ "rusqlite",
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.59.0",
+ "zip",
 ]
 
 [[package]]

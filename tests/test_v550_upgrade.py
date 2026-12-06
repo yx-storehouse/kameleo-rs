@@ -38,6 +38,17 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_EXE = ROOT / "target" / "release" / "kameleo-engine.exe"
+
+
+def workspace_version() -> str:
+    """The engine version the build reports: `[workspace.package] version` of the workspace Cargo.toml."""
+    import tomllib
+
+    with open(ROOT / "Cargo.toml", "rb") as f:
+        return tomllib.load(f)["workspace"]["package"]["version"]
+
+
+EXPECTED_VERSION = workspace_version()
 API_TOKEN = ""
 
 
@@ -594,9 +605,9 @@ def main():
         kernels = req_json(base, "GET", "/api/kernels")["kernels"]
         chroma_k = next((k for k in kernels if k.get("engine") == "chroma"), None)
         jf_k = next((k for k in kernels if k.get("engine") == "junglefox"), None)
-        check("Health", "Version 2.1.0 + dualEngine + quicSocks5Udp",
-              health.get("version") == "2.1.0" and health.get("dualEngine") is True and health.get("quicSocks5Udp") is True,
-              f"ver={health.get('version')}, chroma={health.get('activeChromaVersion')}, jf={health.get('activeJunglefoxVersion')}")
+        check("Health", f"Version {EXPECTED_VERSION} (workspace Cargo.toml) + dualEngine + quicSocks5Udp",
+              health.get("version") == EXPECTED_VERSION and health.get("dualEngine") is True and health.get("quicSocks5Udp") is True,
+              f"ver={health.get('version')} (expected {EXPECTED_VERSION}), chroma={health.get('activeChromaVersion')}, jf={health.get('activeJunglefoxVersion')}")
         check("Kernels", "Chroma 158 + Junglefox 158 discovered & sorted semantically",
               chroma_k is not None and chroma_k["majorVersion"] >= 158 and jf_k is not None and jf_k["majorVersion"] >= 158,
               f"chroma={chroma_k and chroma_k['id']}, jf={jf_k and jf_k['id']}")
@@ -685,12 +696,22 @@ def main():
             ed_rep, ed_hdrs = probe.wait_report("edge158", timeout=20)
         finally:
             req_json(base, "POST", f"/api/profiles/{p_edge['id']}/stop", {})
-        check("Edge-158", "Edge 158 live UA + Microsoft Edge brand + exact fullVersion",
+        # Real Edge reports its OWN build (Chromium 158.0.8127.x ships as Edge 158.0.4370.x, runtime-chromium#5):
+        # uaFullVersion and the "Microsoft Edge" fullVersionList entry carry the Edge build of the kernel's major,
+        # while the "Chromium" entry keeps the kernel's Chromium build.
+        ed_hi = (ed_rep or {}).get("uaDataFull") or {}
+        ed_full = ed_hi.get("uaFullVersion") or ""
+        ed_fvl = {b.get("brand"): b.get("version") for b in (ed_hi.get("fullVersionList") or [])}
+        check("Edge-158", "Edge 158 live UA + Microsoft Edge brand + Edge-build uaFullVersion (Chromium build on the Chromium brand)",
               ed_rep is not None
               and f"Edg/{chroma_k['majorVersion']}.0.0.0" in ed_rep["ua"]
               and {"brand": "Microsoft Edge", "version": str(chroma_k["majorVersion"])} in (ed_rep.get("uaDataBrands") or [])
-              and (ed_rep.get("uaDataFull") or {}).get("uaFullVersion") == chroma_k["fullVersion"],
-              f"ua={ed_rep and ed_rep['ua']!r}, brands={ed_rep and ed_rep.get('uaDataBrands')}")
+              and ed_full.startswith(f"{chroma_k['majorVersion']}.0.")
+              and ed_full != chroma_k["fullVersion"]
+              and ed_fvl.get("Microsoft Edge") == ed_full
+              and ed_fvl.get("Chromium") == chroma_k["fullVersion"],
+              f"ua={ed_rep and ed_rep['ua']!r}, brands={ed_rep and ed_rep.get('uaDataBrands')}, "
+              f"uaFullVersion={ed_full}, fullVersionList={ed_fvl}, chromium={chroma_k['fullVersion']}")
 
         # =====================================================================
         # 4. Safari 27 (macOS on Chroma 158) Live JS Verification

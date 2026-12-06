@@ -418,8 +418,8 @@ def main():
         surv_files = [str(p.relative_to(imp_bdir)).replace("\\", "/") for p in imp_bdir.rglob("*") if p.is_file()] if imp_bdir.exists() else []
         check(
             "SEC-04",
-            "Dangerous Chrome CLI flags stripped on .kprofile.zip import (safe --mute-audio retained)",
-            st_iz == 201 and surv_args == ["--mute-audio"],
+            "All launch arguments dropped on .kprofile.zip import (v2.1.2: imports never carry CLI flags, not even safe --mute-audio)",
+            st_iz == 201 and surv_args == [],
             f"status={st_iz}, surv_args={surv_args}",
         )
         check(

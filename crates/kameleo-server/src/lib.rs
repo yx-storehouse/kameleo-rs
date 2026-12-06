@@ -1,11 +1,11 @@
 //! Axum HTTP REST API, WebSocket CDP reverse proxy, and embedded Roxy 01 UI server.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -33,8 +33,102 @@ use kameleo_core::kernel_mgr::{
     list_installed_kernels_fast,
 };
 use kameleo_core::runtime::{is_valid_proxy_scheme, BrowserRuntimeManager};
-use kameleo_core::store::{ProfileStore, TableSearchRequest};
+use kameleo_core::store::{canonical_profile_id, ProfileStore, TableSearchRequest, RUNNING_EDITABLE_FIELDS};
 use kameleo_proxy::test_proxy_connection_full;
+
+mod peer_guard;
+mod profile_archive;
+mod start_status;
+mod ui_cookie;
+pub mod vault;
+/// Recoverable recycle bin API (`/api/profiles/{id}/trash`, `/api/trash/...`).
+pub mod trash_routes;
+
+pub use peer_guard::ApiPeer;
+
+/// The router as a make-service that records both endpoints of every accepted connection
+/// ([`ApiPeer`]), which `security_guard` needs for the same-user rule. Every listener serving
+/// [`build_router`] must use this (`axum::serve(listener, into_api_service(router))`).
+pub fn into_api_service(router: Router) -> IntoMakeServiceWithConnectInfo<Router, ApiPeer> {
+    router.into_make_service_with_connect_info::<ApiPeer>()
+}
+
+/// Engine startup maintenance shared by `kameleo-engine` and the desktop app: recycle bin
+/// reconciliation (fast, synchronous) plus background retries of pending trash purges and of
+/// profile directories whose deletion was deferred because files were locked (server-lifecycle#6),
+/// and of staging directories orphaned by an interrupted create/import (server-lifecycle#3).
+pub fn run_startup_maintenance(state: &AppState) {
+    trash_routes::startup_reconcile(state);
+    let store = state.store.clone();
+    let _ = std::thread::Builder::new()
+        .name("profile-purge-retry".into())
+        .spawn(move || match store.purge_pending_deletions() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Removed {n} profile director(y/ies) left over from earlier deletes/imports"),
+            Err(e) => tracing::warn!("Deferred profile cleanup failed: {e:#}"),
+        });
+}
+
+/// fingerprint#3: per-install salt for the fingerprint generator / c.db search, persisted as 16 hex
+/// chars in `<data_dir>/.install_salt` so the catalogue stays stable across restarts but differs
+/// between installs. A missing or invalid file is (re)created; concurrent first starts converge on
+/// whatever ends up on disk.
+pub fn load_or_create_install_salt(data_dir: &Path) -> u64 {
+    use std::io::Write;
+    let path = data_dir.join(".install_salt");
+    let parse = |s: &str| -> Option<u64> {
+        let t = s.trim();
+        (t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(t, 16).ok())
+            .flatten()
+    };
+    if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(parse) {
+        return v;
+    }
+    let salt = (Uuid::new_v4().as_u128() & u128::from(u64::MAX)) as u64;
+    let content = format!("{salt:016x}");
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            let _ = f.write_all(content.as_bytes());
+            let _ = f.sync_all();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another starter won the race (keep its value) or the file is invalid (replace it).
+            if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(parse) {
+                return v;
+            }
+            let _ = std::fs::write(&path, content.as_bytes());
+        }
+        Err(e) => tracing::warn!("Cannot persist {}: {e}; using a per-process salt", path.display()),
+    }
+    std::fs::read_to_string(&path).ok().as_deref().and_then(parse).unwrap_or(salt)
+}
+
+/// Canonical (lowercase) form of a route `{id}`; `None` for a syntactically invalid id. Every handler
+/// canonicalizes BEFORE taking runtime locks or calling the store, so `ABC` and `abc` always resolve to
+/// the same profile under the same lock (server-lifecycle#2).
+fn canon_route_id(id: &str) -> Option<String> {
+    canonical_profile_id(id)
+}
+
+/// `/cdp/{id}/*` gateway: the running snapshot of the canonical `id`, re-verified (instance alive and
+/// its loopback CDP/Juggler listener still owned by the launched browser tree) before any client is
+/// connected to the internal endpoint. A freed port re-bound by a foreign process is never proxied to.
+fn verified_running_snapshot(
+    st: &AppState,
+    raw_id: &str,
+) -> Result<(String, kameleo_core::runtime::RunningStatusSnapshot), Response> {
+    let Some(id) = canon_route_id(raw_id) else {
+        return Err(json_err(StatusCode::NOT_FOUND, "Profile not found"));
+    };
+    let Some(snap) = st.runtime.get_running_snapshot(&id) else {
+        return Err(json_err(StatusCode::CONFLICT, "Profile is not running"));
+    };
+    if let Err(e) = st.runtime.verify_endpoint_owner(&snap) {
+        return Err(json_err(StatusCode::CONFLICT, format!("Profile endpoint unavailable: {e}")));
+    }
+    Ok((id, snap))
+}
 
 const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
 
@@ -67,6 +161,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: EngineConfig) -> anyhow::Result<Arc<Self>> {
+        // The data dir holds plaintext cookies, proxy credentials and `.api_token`: make sure a pre-existing
+        // (e.g. user-supplied `--data-dir`) directory with inherited broad ACLs is owner-only before the store,
+        // vault or token are written into it.
+        if matches!(kameleo_core::config::fs_trust::dir_is_private(&config.data_dir), Ok(false)) {
+            match kameleo_core::config::fs_trust::harden_private_dir(&config.data_dir) {
+                Ok(_) => tracing::info!("Restricted data dir {} to the current user", config.data_dir.display()),
+                Err(e) => tracing::warn!("Could not restrict data dir {}: {e}", config.data_dir.display()),
+            }
+        }
         let store = ProfileStore::new(config.clone())?;
         let runtime = BrowserRuntimeManager::new(config.clone(), store.clone());
         kameleo_proxy::set_ssh_known_hosts_path(config.data_dir.join("ssh_known_hosts"));
@@ -92,6 +195,7 @@ impl AppState {
             format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
         });
         let _ = std::fs::write(config.data_dir.join(".api_token"), &api_token);
+        kameleo_core::fingerprint::set_install_salt(load_or_create_install_salt(&config.data_dir));
 
         if let Some(cdb) = config.c_db_path.clone() {
             std::thread::spawn(move || {
@@ -331,7 +435,8 @@ async fn security_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
+    let path_owned = req.uri().path().to_string();
+    let path = path_owned.as_str();
     let is_sensitive =
         path.starts_with("/api/") || path.starts_with("/cdp/") || path.starts_with("/profiles/");
     let loopback_bind = is_loopback_bind_host(&st.config.host);
@@ -357,21 +462,71 @@ async fn security_guard(
         }
     };
 
+    // 1b. Same-user rule: a request WITHOUT a valid token (or, for the UI index only, the strict-mode UI
+    //     cookie) is served only when the process on the client side of its loopback connection runs as
+    //     the same OS user as the engine. Otherwise any other Windows user on the machine could read every
+    //     profile's cookies via /api, drive browsers via /cdp, or scrape the token injected into the UI.
+    //     Remote (non-loopback) peers only exist with a non-loopback bind, which forces strict mode below.
+    let token_valid = extract_request_token(&req)
+        .as_deref()
+        .map(|t| constant_time_eq(t, &st.api_token))
+        .unwrap_or(false);
+    let fallback_local = peer_guard::fallback_local_addr(&st.config.host, st.config.port);
+    let req_peer = peer_guard::request_peer(&req, fallback_local);
+    // `/static/*` only serves the public embedded UI assets (never HTML, never the token): exempt from
+    // the owner check so a legitimately token-holding UI of another OS user can load its scripts/styles.
+    let public_ui_asset = path.starts_with("/static/");
+    // The UI cookie is NOT a substitute for the owner check: it is sent to every port of the host, so a
+    // harvested cookie replayed from this machine must still come from a process of our OS user.
+    if !token_valid && !public_ui_asset {
+        match req_peer {
+            Some(peer) if peer.is_same_machine() => {
+                if !peer_guard::peer_is_same_user(peer).await {
+                    tracing::warn!(
+                        "Rejected tokenless {path} request from a local client owned by another OS user (port {})",
+                        peer.remote.port()
+                    );
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        "Forbidden: tokenless request from a process of another OS user (send X-Kameleo-Token)",
+                    );
+                }
+            }
+            Some(_) => {}
+            None => {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden: cannot identify the client connection (send X-Kameleo-Token)",
+                );
+            }
+        }
+    }
+
     // When strict token auth is active (`KAMELEO_API_TOKEN` explicitly set OR bound to a non-loopback
     // interface like `0.0.0.0`), require valid token on `/` & `/index.html` as well so unauthenticated
     // callers cannot scrape the injected `<meta name="kameleo-token">` and bypass strict token auth.
-    if st.strict_token_all && (path == "/" || path == "/index.html") {
+    // A successful token-authenticated index load also sets the HttpOnly/SameSite=Strict
+    // `kameleo_ui` cookie, which ONLY these two index paths accept afterwards, so a page refresh
+    // (the UI strips `?token=` from the address bar) keeps working. API/CDP routes never read it.
+    let mut issue_ui_cookie = false;
+    if st.strict_token_all && ui_cookie::is_ui_index_path(path) {
         let provided = extract_request_token(&req);
-        let valid = provided
+        let token_valid = provided
             .as_deref()
             .map(|t| constant_time_eq(t, &st.api_token))
             .unwrap_or(false);
-        if !valid {
+        // The cookie is bound to the client IP and this port (never the raw token).
+        let cookie_valid = !token_valid
+            && req_peer.is_some_and(|p| {
+                ui_cookie::ui_cookie_matches(req.headers(), &st.api_token, p.remote.ip(), st.config.port)
+            });
+        if !token_valid && !cookie_valid {
             return json_err(
                 StatusCode::UNAUTHORIZED,
                 "Unauthorized: missing or invalid X-Kameleo-Token",
             );
         }
+        issue_ui_cookie = token_valid;
     }
 
     if is_sensitive {
@@ -412,7 +567,11 @@ async fn security_guard(
             || req.headers().contains_key("sec-fetch-mode")
             || req.headers().contains_key("sec-fetch-dest");
 
-        if is_browser_req || st.strict_token_all {
+        // The encrypted vault returns decrypted secrets: always require the token for it (fail-closed),
+        // even for non-browser loopback clients in non-strict mode.
+        let token_always_required = path.to_ascii_lowercase().starts_with("/api/vault");
+
+        if is_browser_req || st.strict_token_all || token_always_required {
             let provided = extract_request_token(&req);
             let valid = provided
                 .as_deref()
@@ -428,6 +587,13 @@ async fn security_guard(
     }
 
     let mut resp = next.run(req).await;
+    if issue_ui_cookie && resp.status().is_success() {
+        if let Some(cookie) = req_peer
+            .and_then(|p| ui_cookie::ui_auth_set_cookie(&st.api_token, p.remote.ip(), st.config.port))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+    }
     let hdrs = resp.headers_mut();
     hdrs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -480,7 +646,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/profiles/search", post(handle_search_profiles))
         .route("/profiles/search", post(handle_search_profiles))
         .route("/api/profiles/stop-all", post(handle_stop_all))
-        .route("/api/profiles/import", post(handle_import_zip))
+        .route(
+            "/api/profiles/import",
+            post(handle_import_zip).layer(DefaultBodyLimit::max(
+                profile_archive::PROFILE_ARCHIVE_MAX_BYTES as usize,
+            )),
+        )
         .route("/api/profiles/import-legacy", post(handle_import_legacy))
         .route(
             "/api/profiles/{id}",
@@ -498,7 +669,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(handle_add_cookies)
                 .delete(handle_delete_cookies),
         )
+        .merge(trash_routes::router())
         .route("/api/tools/test-proxy", post(handle_test_proxy))
+        .route(
+            "/api/vault",
+            get(vault::handle_vault_get)
+                .put(vault::handle_vault_put)
+                .layer(DefaultBodyLimit::max(vault::VAULT_MAX_BODY_BYTES)),
+        )
         .route("/cdp/{id}", get(handle_cdp_ws_proxy))
         .route("/cdp/{id}/", get(handle_cdp_ws_proxy))
         .route("/cdp/{id}/devtools/{kind}/{target_id}", get(handle_cdp_target_ws_proxy))
@@ -509,6 +687,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/cdp/{id}/json/list", get(handle_cdp_json_list))
         .route("/cdp/{id}/json/list/", get(handle_cdp_json_list))
         .route("/", get(handle_ui_index))
+        .route("/index.html", get(handle_ui_index))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/static/{*path}", get(handle_ui_static))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
@@ -536,7 +715,7 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let running_count = st.runtime.list_status_map().len();
     Json(json!({
         "name": "Kameleo Local Edition (Pure Rust)",
-        "version": "2.1.1",
+        "version": env!("CARGO_PKG_VERSION"),
         "status": "ok",
         "host": st.config.host,
         "port": st.config.port,
@@ -582,9 +761,15 @@ async fn handle_install_kernel(
     let cfg = st.config.clone();
     match tokio::task::spawn_blocking(move || install_kernel_archive(&cfg, &path)).await {
         Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, install_error_message(&e)),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+/// The whole anyhow context chain of a failed kernel install (`outer: cause: root cause`), so e.g. a 7z
+/// decompression failure also says WHY ("... decompression failed for X: ... unsupported method PPMd").
+fn install_error_message(e: &anyhow::Error) -> String {
+    format!("{e:#}")
 }
 
 #[derive(Deserialize)]
@@ -703,6 +888,29 @@ async fn handle_generate_fingerprint(
             }
         }
     };
+    // runtime-chromium#10: the generated fingerprint must carry a real IANA zone (canonical spelling),
+    // like profile create/update; an unknown name is a client error, not a silently stored value.
+    let timezone = match b.get("timezone") {
+        None | Some(Value::Null) => "America/New_York".to_string(),
+        Some(v) => {
+            let Some(s) = v.as_str() else {
+                return json_err(StatusCode::BAD_REQUEST, "Invalid timezone (must be string)");
+            };
+            if s.trim().is_empty() {
+                "America/New_York".to_string()
+            } else {
+                match kameleo_core::store::canonical_iana_timezone(s.trim()) {
+                    Some(c) => c.to_string(),
+                    None => {
+                        return json_err(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid timezone '{}': must be an IANA time zone name (e.g. Europe/Berlin)", s.trim()),
+                        );
+                    }
+                }
+            }
+        }
+    };
     let fp = generate_fingerprint(
         st.config.c_db_path.as_deref(),
         GenerateFpParams {
@@ -713,7 +921,7 @@ async fn handle_generate_fingerprint(
             full_version: req_full,
             language: b.get("language").and_then(Value::as_str).unwrap_or("en-US").into(),
             languages: b.get("languages").and_then(Value::as_str).map(String::from),
-            timezone: b.get("timezone").and_then(Value::as_str).unwrap_or("America/New_York").into(),
+            timezone,
             ..Default::default()
         },
     );
@@ -790,13 +998,27 @@ async fn handle_create_profile(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    match st.store.create_profile(&body) {
-        Ok(prof) => {
+    // Create now stages the profile directory on disk: keep it off the async workers.
+    let store = st.store.clone();
+    match tokio::task::spawn_blocking(move || store.create_profile(&body)).await {
+        Ok(Ok(prof)) => {
             let smap = st.runtime.list_status_map();
             let host = host_from_headers(&headers, &st.config);
             (StatusCode::CREATED, Json(enrich_profile(prof, &smap, &host))).into_response()
         }
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_err(create_error_status(&e), e),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Status for a failed create / archive import: an id that is already taken (live profile, case alias or
+/// leftover data directory) is a conflict (409, like restoring a trash entry onto a live id); everything
+/// else, including invalid or reserved ids, stays a client error (400).
+fn create_error_status(e: &anyhow::Error) -> StatusCode {
+    if kameleo_core::store::is_profile_id_conflict(e) {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::BAD_REQUEST
     }
 }
 
@@ -805,6 +1027,9 @@ async fn handle_get_profile(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     match st.store.get_profile(&id) {
         Ok(Some(prof)) => {
             let smap = st.runtime.list_status_map();
@@ -822,17 +1047,95 @@ async fn handle_update_profile(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
-        return json_err(StatusCode::CONFLICT, "Cannot modify profile while running, starting, or busy");
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
     };
-    match st.store.update_profile(&id, &body) {
-        Ok(Some(updated)) => {
+    let Some(op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+        if is_metadata_only_update(&body, &id) {
+            return update_profile_metadata_while_busy(st, headers, id, body).await;
+        }
+        return json_err(
+            StatusCode::CONFLICT,
+            "Cannot modify profile while running, starting, or busy (while it runs only name, notes, tags and folder can be changed)",
+        );
+    };
+    let store = st.store.clone();
+    let id_c = id.clone();
+    // The guard moves into the blocking task: if the client disconnects, axum drops this future but the write
+    // keeps running, and the profile must stay locked until it is done.
+    let res = tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
+        store.update_profile(&id_c, &body)
+    })
+    .await;
+    update_profile_response(&st, &headers, res)
+}
+
+/// A PUT body that only changes fields allowed while the profile runs ([`RUNNING_EDITABLE_FIELDS`]). An `id` equal
+/// to the route id is tolerated (clients echo it back); anything else (fingerprint, proxy, spoofing, browser
+/// settings, ...) still needs the profile stopped.
+fn is_metadata_only_update(body: &Value, id: &str) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    let mut has_field = false;
+    for (k, v) in obj {
+        if RUNNING_EDITABLE_FIELDS.contains(&k.as_str()) {
+            has_field = true;
+        } else if !(k == "id" && v.as_str().and_then(canonical_profile_id).as_deref() == Some(id)) {
+            return false;
+        }
+    }
+    has_field
+}
+
+/// Metadata-only PUT of a running / starting / stopping (or briefly busy) profile. It waits a little for another
+/// metadata edit of the same profile instead of failing, and is refused while an offline op (delete, recycle bin,
+/// full update, ...) holds the profile.
+async fn update_profile_metadata_while_busy(
+    st: Arc<AppState>,
+    headers: HeaderMap,
+    id: String,
+    mut body: Value,
+) -> Response {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("id");
+    }
+    let mut guard = None;
+    for _ in 0..40 {
+        if let Some(g) = st.runtime.try_lock_for_metadata_op(&id) {
+            guard = Some(g);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Some(guard) = guard else {
+        return json_err(StatusCode::CONFLICT, "Cannot modify profile while it is busy (another change is in progress)");
+    };
+    let store = st.store.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard; // held until the write is done, even if the client disconnects
+        store.update_profile_metadata(&id_c, &body)
+    })
+    .await;
+    update_profile_response(&st, &headers, res)
+}
+
+fn update_profile_response(
+    st: &AppState,
+    headers: &HeaderMap,
+    res: Result<anyhow::Result<Option<Value>>, tokio::task::JoinError>,
+) -> Response {
+    match res {
+        Ok(Ok(Some(updated))) => {
             let smap = st.runtime.list_status_map();
-            let host = host_from_headers(&headers, &st.config);
+            let host = host_from_headers(headers, &st.config);
             Json(enrich_profile(updated, &smap, &host)).into_response()
         }
-        Ok(None) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+        Ok(Ok(None)) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -840,16 +1143,42 @@ async fn handle_delete_profile(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     if st.runtime.is_starting(&id) {
         return json_err(StatusCode::CONFLICT, "Cannot delete profile while starting");
     }
     st.runtime.stop_profile(&id).await;
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+    // A metadata edit (allowed while the window was still running / stopping) may hold the profile for a few
+    // milliseconds more: wait for it briefly instead of failing a delete whose browser is already stopped.
+    let mut op_guard = None;
+    for attempt in 0..40 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        op_guard = st.runtime.try_lock_for_offline_op(&id);
+        if op_guard.is_some() || st.runtime.is_starting(&id) {
+            break;
+        }
+    }
+    let Some(op_guard) = op_guard else {
         return json_err(StatusCode::CONFLICT, "Cannot delete profile while running, starting, or busy");
     };
-    match st.store.delete_profile(&id) {
-        Ok(true) => Json(json!({ "deleted": true })).into_response(),
-        Ok(false) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
+    // delete_profile_ex may retry for ~0.5 s while files are locked: run it on the blocking pool.
+    let store = st.store.clone();
+    let id_c = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard; // held until the delete is done, even if the client disconnects
+        store.delete_profile_ex(&id_c)
+    })
+    .await;
+    match res {
+        Ok(Ok(o)) if o.deleted => {
+            Json(json!({ "deleted": true, "cleanupPending": o.cleanup_pending })).into_response()
+        }
+        Ok(Ok(_)) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
+        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -859,6 +1188,9 @@ async fn handle_start_profile(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     match st.store.get_profile(&id) {
         Ok(Some(_)) => {}
         Ok(None) => return json_err(StatusCode::NOT_FOUND, "Profile not found"),
@@ -867,33 +1199,14 @@ async fn handle_start_profile(
     match st.runtime.start_profile(&id).await {
         Ok(snap) => {
             let host = host_from_headers(&headers, &st.config);
-            let mut resp = json!({
-                "id": id,
-                "state": "Running",
-                "lifetimeState": "running",
-                "automationProtocol": snap.automation_protocol,
-                "proxyWsEndpoint": format!("ws://{host}/cdp/{id}"),
-                "kernelPath": snap.kernel_path,
-                "resolvedGeo": snap.resolved_geo,
-                "effectiveWebRtc": snap.effective_webrtc,
-                "effectiveTimezone": snap.effective_timezone,
-            });
-            // Never expose raw internal Juggler URL (contains secret token) or raw CDP ports on non-loopback binds.
-            if snap.automation_protocol == "cdp" && is_loopback_bind_host(&st.config.host) {
-                resp["cdpPort"] = json!(snap.cdp_port);
-                resp["cdpHttpUrl"] = json!(snap.cdp_http_url);
-                resp["cdpWsUrl"] = json!(snap.cdp_ws_url);
-            }
+            // Same fields as the status JSON: `warnings` (possibly []) and `startedAt` are always present.
+            let resp = start_status::start_success_json(&id, &snap, &host, is_loopback_bind_host(&st.config.host));
             Json(resp).into_response()
         }
         Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("正在启动中") || msg.contains("正在被修改") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            json_err(code, msg)
+            // State conflicts (starting / modifying / stopping / cancelled by stop) -> 409.
+            let code = start_status::start_error_status(&e);
+            json_err(code, e.to_string())
         }
     }
 }
@@ -902,6 +1215,8 @@ async fn handle_stop_profile(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
+    // Stop is idempotent; a valid id is canonicalised so "/stop" on a case alias stops the real profile.
+    let id = canon_route_id(&id).unwrap_or(id);
     st.runtime.stop_profile(&id).await;
     Json(json!({ "id": id, "state": "Terminated", "lifetimeState": "terminated" }))
 }
@@ -912,7 +1227,10 @@ async fn handle_duplicate_profile(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
+    let Some(op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Stop profile before duplicating");
     };
     let new_name = body
@@ -921,15 +1239,33 @@ async fn handle_duplicate_profile(
         .map(String::from);
     let store = st.store.clone();
     let id_c = id.clone();
-    match tokio::task::spawn_blocking(move || store.duplicate_profile(&id_c, new_name.as_deref())).await {
+    match tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard; // held until done, even if the client disconnects
+        store.duplicate_profile(&id_c, new_name.as_deref())
+    })
+    .await
+    {
         Ok(Ok(Some(cloned))) => {
             let smap = st.runtime.list_status_map();
             let host = host_from_headers(&headers, &st.config);
             (StatusCode::CREATED, Json(enrich_profile(cloned, &smap, &host))).into_response()
         }
         Ok(Ok(None)) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
-        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => json_err(store_error_status(&e), format!("{e:#}")),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Status for a profile-store failure: validation problems are the client's (400), id collisions are
+/// conflicts (409), everything else (I/O, SQLite) stays 500.
+fn store_error_status(e: &anyhow::Error) -> StatusCode {
+    let msg = format!("{e:#}");
+    if kameleo_core::store::is_profile_id_conflict(e) || msg.contains("already exists") || msg.contains("is unavailable") {
+        StatusCode::CONFLICT
+    } else if msg.starts_with("Invalid ") || msg.contains(": Invalid ") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
@@ -937,7 +1273,10 @@ async fn handle_export_zip(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
+    let Some(op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Stop profile before exporting");
     };
     let prof = match st.store.get_profile(&id) {
@@ -947,8 +1286,25 @@ async fn handle_export_zip(
     };
     let store = st.store.clone();
     let id_c = id.clone();
-    match tokio::task::spawn_blocking(move || store.export_profile_zip_bytes(&id_c)).await {
-        Ok(Ok(bytes)) => {
+    // Export must never hand out an archive that `/api/profiles/import` would reject.
+    // Pre-flight from file metadata (server-lifecycle#4): a profile that could never be re-imported is
+    // refused BEFORE its files are read and zipped into memory (a multi-GiB profile used to grow the
+    // archive Vec until the engine ran out of memory, only to return 413 afterwards).
+    let exported = tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard; // held until done, even if the client disconnects
+        let (entries, total) = store.export_size_estimate(&id_c)?;
+        if let Err(verdict) = profile_archive::check_export_estimate(entries, total) {
+            return Ok((Vec::new(), Err(verdict)));
+        }
+        store.export_profile_zip_bytes(&id_c).map(|bytes| {
+            let verdict = profile_archive::check_export_reimportable(&bytes);
+            (bytes, verdict)
+        })
+    })
+    .await;
+    match exported {
+        Ok(Ok((_, Err((code, msg))))) => json_err(code, msg),
+        Ok(Ok((bytes, Ok(())))) => {
             let raw_name = prof
                 .get("name")
                 .and_then(Value::as_str)
@@ -1002,16 +1358,65 @@ async fn handle_export_zip(
 async fn handle_import_zip(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
+    // Content-Length over the limit is refused at once, without waiting for an import slot.
+    if let Some(n) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if n > profile_archive::PROFILE_ARCHIVE_MAX_BYTES {
+            return match profile_archive::read_body_capped(
+                &headers,
+                axum::body::Body::empty(),
+                profile_archive::PROFILE_ARCHIVE_MAX_BYTES,
+            )
+            .await
+            {
+                Err(resp) => resp,
+                Ok(_) => json_err(StatusCode::PAYLOAD_TOO_LARGE, "Profile archive too large"),
+            };
+        }
+    }
+    // Same limit as export (1 GiB), read into a single buffer (no second contiguous copy) under idle and
+    // total timeouts. The upload holds no import slot: buffer memory is bounded by a shared byte budget
+    // charged as data really arrives, so slow or stalled uploads cannot block other imports.
+    let body = match profile_archive::read_import_body(&headers, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    // Only the unpacking is limited to MAX_CONCURRENT_ARCHIVE_IMPORTS at once, with a bounded wait.
+    let slot = match tokio::time::timeout(
+        profile_archive::IMPORT_SLOT_WAIT,
+        profile_archive::archive_import_slots().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => return json_err(StatusCode::SERVICE_UNAVAILABLE, "Profile import is unavailable"),
+        Err(_) => {
+            return profile_archive::import_busy(
+                "Other profile archives are still being imported; retry in a moment",
+            )
+        }
+    };
     let store = st.store.clone();
-    match tokio::task::spawn_blocking(move || store.import_profile_zip_bytes(&body)).await {
+    // The slot and the buffer (with its budget charge) live until the unpacking finishes, even if the
+    // client disconnects meanwhile.
+    match tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let received = body; // the whole value (data + budget charge), not just the captured field
+        store.import_profile_zip_bytes(&received.data)
+    })
+    .await
+    {
         Ok(Ok(created)) => {
             let smap = st.runtime.list_status_map();
             let host = host_from_headers(&headers, &st.config);
             (StatusCode::CREATED, Json(enrich_profile(created, &smap, &host))).into_response()
         }
-        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_err(create_error_status(&e), e),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1031,7 +1436,7 @@ async fn handle_import_legacy(
                 .collect();
             Json(json!({ "count": enriched.len(), "profiles": enriched })).into_response()
         }
-        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(e)) => json_err(store_error_status(&e), format!("{e:#}")),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1040,6 +1445,9 @@ async fn handle_list_cookies(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
@@ -1075,6 +1483,9 @@ async fn handle_add_cookies(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
@@ -1175,13 +1586,23 @@ async fn handle_add_cookies(
             Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
     }
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+    let Some(op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Profile is currently busy; retry once ready");
     };
+    // Re-check under the guard: a trash/delete may have finished since the check above (writing now would
+    // recreate a row-less profiles/<id> dir).
+    if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    }
     let Ok(pdir) = st.store.profile_dir(&id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid profile id");
     };
-    match tokio::task::spawn_blocking(move || add_cookies_offline(&pdir, &cookies)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard; // held until done, even if the client disconnects
+        add_cookies_offline(&pdir, &cookies)
+    })
+    .await
+    {
         Ok(Ok(added)) => Json(json!({ "added": added })).into_response(),
         Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1192,6 +1613,9 @@ async fn handle_delete_cookies(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let Some(id) = canon_route_id(&id) else {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    };
     if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
         return json_err(StatusCode::NOT_FOUND, "Profile not found");
     }
@@ -1222,13 +1646,22 @@ async fn handle_delete_cookies(
             Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
     }
-    let Some(_op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
+    let Some(op_guard) = st.runtime.try_lock_for_offline_op(&id) else {
         return json_err(StatusCode::CONFLICT, "Profile is currently busy; retry once ready");
     };
+    // Re-check under the guard (the profile may have been trashed/deleted since the check above).
+    if !matches!(st.store.get_profile(&id), Ok(Some(_))) {
+        return json_err(StatusCode::NOT_FOUND, "Profile not found");
+    }
     let Ok(pdir) = st.store.profile_dir(&id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid profile id");
     };
-    match tokio::task::spawn_blocking(move || delete_cookies_offline(&pdir)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard; // held until done, even if the client disconnects
+        delete_cookies_offline(&pdir)
+    })
+    .await
+    {
         Ok(Ok(())) => Json(json!({ "cleared": true })).into_response(),
         Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1281,8 +1714,9 @@ async fn handle_cdp_json_version(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(snap) = st.runtime.get_running_snapshot(&id) else {
-        return json_err(StatusCode::CONFLICT, "Profile is not running");
+    let (id, snap) = match verified_running_snapshot(&st, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let host = host_from_headers(&headers, &st.config);
     let qs = q
@@ -1371,8 +1805,9 @@ async fn handle_cdp_json_list(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(snap) = st.runtime.get_running_snapshot(&id) else {
-        return json_err(StatusCode::CONFLICT, "Profile is not running");
+    let (id, snap) = match verified_running_snapshot(&st, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let host = host_from_headers(&headers, &st.config);
     let qs = q
@@ -1408,8 +1843,9 @@ async fn handle_cdp_target_ws_proxy(
     AxumPath((id, kind, target_id)): AxumPath<(String, String, String)>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(snap) = st.runtime.get_running_snapshot(&id) else {
-        return json_err(StatusCode::CONFLICT, "Profile is not running");
+    let (_id, snap) = match verified_running_snapshot(&st, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     if snap.automation_protocol == "juggler" {
         return json_err(
@@ -1438,8 +1874,9 @@ async fn handle_cdp_ws_proxy(
     AxumPath(id): AxumPath<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(snap) = st.runtime.get_running_snapshot(&id) else {
-        return json_err(StatusCode::CONFLICT, "Profile is not running");
+    let (_id, snap) = match verified_running_snapshot(&st, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let upstream_url = snap.cdp_ws_url.clone();
     ws.max_message_size(64 * 1024 * 1024)
@@ -1579,6 +2016,9 @@ fn serve_asset(path: &str) -> Response {
 }
 
 #[cfg(test)]
+mod metadata_edit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1667,7 +2107,7 @@ mod tests {
         let token = st.api_token.clone();
         let app = build_router(st);
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, crate::into_api_service(app)).await;
         });
 
         async fn raw_http(port: u16, req_str: &str) -> String {
@@ -1758,7 +2198,7 @@ mod tests {
         let token = st_inner.api_token.clone();
         let app = build_router(Arc::new(st_inner));
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, crate::into_api_service(app)).await;
         });
 
         async fn raw_req(port: u16, req_str: &str) -> String {
@@ -1854,5 +2294,356 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// Integration of the audit lanes (v2.1.2): same-user rule for tokenless loopback requests, canonical
+/// route ids, `delete_profile_ex` response, install salt, timezone 400 and the guarded CDP gateway.
+#[cfg(test)]
+mod integration_fix_tests {
+    use super::*;
+    use axum::extract::connect_info::MockConnectInfo;
+    use std::net::SocketAddr;
+
+    struct App {
+        st: Arc<AppState>,
+        base: String,
+        http: reqwest::Client,
+        tmp: PathBuf,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// `peer`: `None` = production service (`into_api_service`, real owner lookup); `Some(Some(p))` = fixed
+    /// verdict via `MockConnectInfo`; `Some(None)` = no connect info at all.
+    async fn spawn_app(tag: &str, peer: Option<Option<ApiPeer>>) -> App {
+        let tmp = std::env::temp_dir().join(format!("km_srv_int_{tag}_{}", Uuid::new_v4().simple()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = EngineConfig::discover(
+            Some(tmp.clone()),
+            Some(tmp.join("data")),
+            Some("127.0.0.1".into()),
+            Some(port),
+        );
+        cfg.kameleo_install_dir = None;
+        cfg.kameleo_legacy_workspace = None;
+        let st = AppState::new(cfg).unwrap();
+        let app = build_router(st.clone());
+        let task = match peer {
+            None => tokio::spawn(async move {
+                let _ = axum::serve(listener, crate::into_api_service(app)).await;
+            }),
+            Some(Some(p)) => tokio::spawn(async move {
+                let _ = axum::serve(listener, app.layer(MockConnectInfo(p)).into_make_service()).await;
+            }),
+            Some(None) => tokio::spawn(async move {
+                let _ = axum::serve(listener, app.into_make_service()).await;
+            }),
+        };
+        App {
+            st,
+            base: format!("http://127.0.0.1:{port}"),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            tmp,
+            task,
+        }
+    }
+
+    impl App {
+        async fn call(&self, method: reqwest::Method, path: &str, token: bool, body: Option<Value>) -> (u16, Value) {
+            let mut rb = self.http.request(method, format!("{}{path}", self.base));
+            if token {
+                rb = rb.header("X-Kameleo-Token", &self.st.api_token);
+            }
+            if let Some(b) = body {
+                rb = rb.json(&b);
+            }
+            let resp = rb.send().await.unwrap();
+            let code = resp.status().as_u16();
+            let text = resp.text().await.unwrap();
+            (code, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+        }
+
+        fn stop(self) {
+            self.task.abort();
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    fn loopback_peer(same_user: bool) -> ApiPeer {
+        let local: SocketAddr = "127.0.0.1:5050".parse().unwrap();
+        ApiPeer::with_verdict(local, "127.0.0.1:50123".parse().unwrap(), same_user)
+    }
+
+    use reqwest::Method as M;
+
+    #[tokio::test]
+    async fn tokenless_requests_from_another_os_user_are_rejected_everywhere() {
+        let app = spawn_app("foreign", Some(Some(loopback_peer(false)))).await;
+        for path in [
+            "/api/profiles",
+            "/api/health",
+            "/api/trash",
+            "/api/vault",
+            "/cdp/abc/json/version",
+            "/cdp/abc/json/list",
+            "/",
+            "/index.html",
+        ] {
+            let (code, v) = app.call(M::GET, path, false, None).await;
+            assert_eq!(code, 403, "{path}: {v}");
+            assert!(v["error"].as_str().unwrap_or("").contains("another OS user"), "{path}: {v}");
+        }
+        // Public embedded UI assets (never HTML, never the token) stay reachable so a token-holding UI
+        // running as another OS user can load its scripts and styles.
+        let (code, _) = app.call(M::GET, "/static/app.js", false, None).await;
+        assert_eq!(code, 200, "/static/* must not be subject to the owner check");
+        // CDP WebSocket upgrade is rejected before the handshake as well.
+        let resp = app
+            .http
+            .get(format!("{}/cdp/abc", app.base))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        // A valid token keeps working from anywhere it worked before.
+        let (code, _) = app.call(M::GET, "/api/profiles", true, None).await;
+        assert_eq!(code, 200);
+        let (code, _) = app.call(M::GET, "/api/trash", true, None).await;
+        assert_eq!(code, 200);
+        app.stop();
+    }
+
+    #[tokio::test]
+    async fn same_user_tokenless_requests_keep_working() {
+        // Fixed verdict.
+        let app = spawn_app("same", Some(Some(loopback_peer(true)))).await;
+        let (code, _) = app.call(M::GET, "/api/profiles", false, None).await;
+        assert_eq!(code, 200);
+        let (code, _) = app.call(M::GET, "/static/app.js", false, None).await;
+        assert_eq!(code, 200);
+        // The vault still always needs the token.
+        let (code, _) = app.call(M::GET, "/api/vault", false, None).await;
+        assert_eq!(code, 401);
+        app.stop();
+        // Production service: the real owner lookup recognises this test process as the same user.
+        let app = spawn_app("real", None).await;
+        let (code, v) = app.call(M::GET, "/api/profiles", false, None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = app.call(M::GET, "/", false, None).await;
+        assert_eq!(code, 200);
+        app.stop();
+    }
+
+    #[tokio::test]
+    async fn missing_connect_info_fails_closed_for_tokenless_requests() {
+        let app = spawn_app("noinfo", Some(None)).await;
+        let (code, v) = app.call(M::GET, "/api/profiles", false, None).await;
+        assert_eq!(code, 403, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("cannot identify"), "{v}");
+        let (code, _) = app.call(M::GET, "/api/profiles", true, None).await;
+        assert_eq!(code, 200);
+        app.stop();
+    }
+
+    #[tokio::test]
+    async fn route_ids_are_canonicalised_and_delete_reports_cleanup() {
+        let app = spawn_app("canon", None).await;
+        let (code, v) = app
+            .call(M::POST, "/api/profiles", true, Some(json!({"id": "caseid", "name": "C"})))
+            .await;
+        assert_eq!(code, 201, "{v}");
+        // Case alias of an existing id cannot be created (an id conflict: 409, like a restore conflict) ...
+        let (code, _) = app
+            .call(M::POST, "/api/profiles", true, Some(json!({"id": "CASEID", "name": "dup"})))
+            .await;
+        assert_eq!(code, 409);
+        // ... and every {id} route resolves the alias to the same profile.
+        let (code, v) = app.call(M::GET, "/api/profiles/CaseId", true, None).await;
+        assert_eq!((code, v["id"].clone()), (200, json!("caseid")));
+        let (code, v) = app
+            .call(M::PUT, "/api/profiles/CASEID", true, Some(json!({"name": "Renamed"})))
+            .await;
+        assert_eq!((code, v["id"].clone(), v["name"].clone()), (200, json!("caseid"), json!("Renamed")));
+        let (code, v) = app.call(M::GET, "/api/profiles/CASEID/cookies", true, None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = app.call(M::POST, "/api/profiles/CASEID/stop", true, None).await;
+        assert_eq!((code, v["id"].clone()), (200, json!("caseid")));
+        // Not running: the CDP gateway answers 409, an invalid id 404.
+        let (code, _) = app.call(M::GET, "/cdp/CASEID/json/version", true, None).await;
+        assert_eq!(code, 409);
+        let (code, _) = app.call(M::GET, "/cdp/bad%20id/json/version", true, None).await;
+        assert_eq!(code, 404);
+        let (code, _) = app.call(M::GET, "/api/profiles/bad%20id", true, None).await;
+        assert_eq!(code, 404);
+        // Delete through the alias: typed response with cleanupPending.
+        let pdir = app.st.store.profile_dir("caseid").unwrap();
+        assert!(pdir.exists());
+        let (code, v) = app.call(M::DELETE, "/api/profiles/CASEID", true, None).await;
+        assert_eq!((code, v), (200, json!({"deleted": true, "cleanupPending": false})));
+        assert!(!pdir.exists());
+        let (code, _) = app.call(M::GET, "/api/profiles/caseid", true, None).await;
+        assert_eq!(code, 404);
+        let (code, _) = app.call(M::DELETE, "/api/profiles/caseid", true, None).await;
+        assert_eq!(code, 404);
+        app.stop();
+    }
+
+    #[tokio::test]
+    async fn generate_fingerprint_rejects_unknown_timezones() {
+        let app = spawn_app("tz", None).await;
+        let (code, v) = app
+            .call(M::POST, "/api/fingerprints/generate", true, Some(json!({"timezone": "Mars/Phobos"})))
+            .await;
+        assert_eq!(code, 400, "{v}");
+        let (code, _) = app
+            .call(M::POST, "/api/fingerprints/generate", true, Some(json!({"timezone": 5})))
+            .await;
+        assert_eq!(code, 400);
+        let (code, v) = app
+            .call(M::POST, "/api/fingerprints/generate", true, Some(json!({"timezone": "europe/berlin"})))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains("Europe/Berlin"), "canonical spelling: {v}");
+        app.stop();
+    }
+
+    /// R3 (UI #1): the automatic mode's stored value is the fallback used when the proxy's GeoIP lookup
+    /// fails, so create and update validate it like a manual one (empty / absent allowed, canonical spelling
+    /// stored, anything else 400 with the same error format).
+    #[tokio::test]
+    async fn automatic_timezone_fallback_is_validated_on_create_and_update() {
+        let app = spawn_app("autotz", None).await;
+        let tz = |mode: &str, value: Value| json!({"name": "TZ", "spoofing": {"timezone": {"mode": mode, "value": value}}});
+        for (mode, bad) in [("automatic", "Evil/Not_A_Zone"), ("manual", "Evil/Not_A_Zone"), ("automatic", "Etc/Unknown")] {
+            let (code, v) = app.call(M::POST, "/api/profiles", true, Some(tz(mode, json!(bad)))).await;
+            assert_eq!(code, 400, "{mode} {bad}: {v}");
+            let msg = v["error"].as_str().unwrap_or_default();
+            assert!(msg.starts_with(&format!("Invalid spoofing.timezone.value '{bad}'")), "{msg}");
+        }
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(tz("automatic", json!(5)))).await;
+        assert_eq!(code, 400, "{v}");
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(tz("automatic", json!("europe/berlin")))).await;
+        assert_eq!(code, 201, "{v}");
+        assert_eq!(v["spoofing"]["timezone"]["value"], "Europe/Berlin", "canonical spelling stored");
+        let id = v["id"].as_str().unwrap().to_string();
+        for empty in [json!(""), json!("  "), Value::Null] {
+            let (code, v) = app.call(M::POST, "/api/profiles", true, Some(tz("automatic", empty.clone()))).await;
+            assert_eq!(code, 201, "{empty}: {v}");
+            let stored = v["spoofing"]["timezone"]["value"].as_str().unwrap_or_default();
+            assert!(kameleo_core::store::canonical_iana_timezone(stored) == Some(stored), "{empty} -> {stored}");
+        }
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"name": "NoTz"}))).await;
+        assert_eq!(code, 201, "{v}");
+        // `off` never uses the value: normalized, not rejected.
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(tz("off", json!("Evil/Not_A_Zone")))).await;
+        assert_eq!(code, 201, "{v}");
+
+        // Update: same rules; the stored profile is untouched by a rejected PUT.
+        let path = format!("/api/profiles/{id}");
+        let (code, v) = app.call(M::PUT, &path, true, Some(tz("automatic", json!("Mars/Base")))).await;
+        assert_eq!(code, 400, "{v}");
+        assert!(v["error"].as_str().unwrap_or_default().starts_with("Invalid spoofing.timezone.value 'Mars/Base'"), "{v}");
+        let (code, v) = app
+            .call(M::PUT, &path, true, Some(json!({"spoofing": {"timezone": {"value": "Bad/Zone"}}})))
+            .await;
+        assert_eq!(code, 400, "value-only PUT on an automatic profile: {v}");
+        let (code, v) = app.call(M::GET, &path, true, None).await;
+        assert_eq!((code, v["spoofing"]["timezone"]["value"].clone()), (200, json!("Europe/Berlin")));
+        let (code, v) = app.call(M::PUT, &path, true, Some(tz("automatic", json!("asia/tokyo")))).await;
+        assert_eq!((code, v["spoofing"]["timezone"]["value"].clone()), (200, json!("Asia/Tokyo")), "{v}");
+        let (code, v) = app.call(M::PUT, &path, true, Some(json!({"name": "Renamed"}))).await;
+        assert_eq!(code, 200, "{v}");
+        app.stop();
+    }
+
+    /// R3 (UI #4): an id that is already taken is a conflict (409) on create, like restoring a trash entry
+    /// onto a live id; reserved / invalid ids stay 400.
+    #[tokio::test]
+    async fn existing_ids_conflict_on_create_like_restore() {
+        let app = spawn_app("idconflict", None).await;
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"id": "dup-id", "name": "A"}))).await;
+        assert_eq!(code, 201, "{v}");
+        for id in ["dup-id", "DUP-ID", "Dup-Id"] {
+            let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"id": id, "name": "B"}))).await;
+            assert_eq!(code, 409, "{id}: {v}");
+            assert!(v["error"].as_str().unwrap_or_default().contains("already exists"), "{v}");
+        }
+        for id in ["trash", "search", "stop-all", "import", "import-legacy", "bad id", "x/y", &"a".repeat(65)] {
+            let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"id": id, "name": "C"}))).await;
+            assert_eq!(code, 400, "{id}: {v}");
+        }
+        // A leftover data directory without a row also makes the id unavailable: 409.
+        std::fs::create_dir_all(app.st.config.profiles_dir.join("orphan-dir")).unwrap();
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"id": "orphan-dir"}))).await;
+        assert_eq!(code, 409, "{v}");
+        // Restore onto a live id is 409 as well.
+        let (code, v) = app.call(M::POST, "/api/profiles/dup-id/trash", true, None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = app.call(M::POST, "/api/profiles", true, Some(json!({"id": "dup-id", "name": "Again"}))).await;
+        assert_eq!(code, 201, "{v}");
+        let (code, v) = app.call(M::POST, "/api/trash/dup-id/restore", true, None).await;
+        assert_eq!(code, 409, "{v}");
+        app.stop();
+    }
+
+    #[test]
+    fn kernel_install_errors_render_the_whole_chain() {
+        let e = anyhow::anyhow!("unsupported compression method PPMd")
+            .context("Pure-Rust 7z decompression failed for D:\\k\\chroma.7z");
+        let msg = install_error_message(&e);
+        assert_eq!(
+            msg,
+            "Pure-Rust 7z decompression failed for D:\\k\\chroma.7z: unsupported compression method PPMd"
+        );
+        assert_eq!(install_error_message(&anyhow::anyhow!("bad signature")), "bad signature");
+    }
+
+    #[test]
+    fn store_errors_map_to_client_statuses() {
+        let e = anyhow::anyhow!("Profile ID 'abc' already exists (profile IDs are case-insensitive)");
+        assert_eq!(store_error_status(&e), StatusCode::CONFLICT);
+        let e = anyhow::anyhow!("Profile ID 'abc' is unavailable: a data directory with this ID still exists on disk");
+        assert_eq!(store_error_status(&e), StatusCode::CONFLICT);
+        let e = anyhow::anyhow!("Invalid proxy.port: must be an integer between 0 and 65535");
+        assert_eq!(store_error_status(&e), StatusCode::BAD_REQUEST);
+        let e = anyhow::anyhow!("Invalid spoofing.timezone.value 'x'").context("duplicate");
+        assert_eq!(store_error_status(&e), StatusCode::BAD_REQUEST);
+        let e = anyhow::anyhow!("disk I/O error");
+        assert_eq!(store_error_status(&e), StatusCode::INTERNAL_SERVER_ERROR);
+        // The typed conflict is authoritative whatever its wording, also behind context.
+        let typed = anyhow::Error::new(kameleo_core::store::ProfileIdConflict("taken".into())).context("import");
+        assert_eq!(store_error_status(&typed), StatusCode::CONFLICT);
+        assert_eq!(create_error_status(&typed), StatusCode::CONFLICT);
+        let e = anyhow::anyhow!("Invalid profile ID 'trash': reserved by the API");
+        assert_eq!(create_error_status(&e), StatusCode::BAD_REQUEST);
+        assert_eq!(create_error_status(&anyhow::anyhow!("anything else")), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn install_salt_is_persisted_and_repaired() {
+        let tmp = std::env::temp_dir().join(format!("km_salt_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = load_or_create_install_salt(&tmp);
+        let b = load_or_create_install_salt(&tmp);
+        assert_eq!(a, b, "stable across restarts");
+        let raw = std::fs::read_to_string(tmp.join(".install_salt")).unwrap();
+        assert_eq!(raw.len(), 16);
+        assert_eq!(u64::from_str_radix(&raw, 16).unwrap(), a);
+        // A corrupt file is replaced by a valid one.
+        std::fs::write(tmp.join(".install_salt"), "not-hex").unwrap();
+        let c = load_or_create_install_salt(&tmp);
+        let raw = std::fs::read_to_string(tmp.join(".install_salt")).unwrap();
+        assert_eq!(u64::from_str_radix(raw.trim(), 16).unwrap(), c);
+        // Another data dir gets another salt.
+        let tmp2 = std::env::temp_dir().join(format!("km_salt_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp2).unwrap();
+        assert_ne!(load_or_create_install_salt(&tmp2), c);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
     }
 }

@@ -26,6 +26,9 @@ from playwright.sync_api import sync_playwright
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENGINE_EXE = ROOT / "target" / "release" / "kameleo-engine.exe"
 PORTABLE_DIR = ROOT / "dist" / "Kameleo-Portable-Win64"
+# Working directory of the engine processes: the portable dist when it was built, else the exe's own dir
+# (a source checkout / worktree has no dist/; kernels and c.db are discovered next to the exe anyway).
+ENGINE_CWD = PORTABLE_DIR if PORTABLE_DIR.is_dir() else ENGINE_EXE.parent
 OPTS_XOR_KEY = b"55PdENvBRNBStL3TH9AxnH9bMhqNg7CH"
 GEOIP_DOMAIN = "geoip-reg.kameleo-test.invalid"
 CANARY_DOMAIN = "canary-reg.kameleo-test.invalid"
@@ -430,7 +433,7 @@ def run_regression():
     tmp_p0 = pathlib.Path(tempfile.mkdtemp(prefix="km_reg_p0_"))
     proc0 = subprocess.Popen(
         [str(ENGINE_EXE), "--host", "127.0.0.1", "--port", "0", "--data-dir", str(tmp_p0), "--headless-server"],
-        cwd=str(PORTABLE_DIR),
+        cwd=str(ENGINE_CWD),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -480,7 +483,7 @@ def run_regression():
     env = dict(os.environ, KAMELEO_GEOIP_URL=f"http://{GEOIP_DOMAIN}/geoip")
     proc = subprocess.Popen(
         [str(ENGINE_EXE), "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(tmp_data), "--headless-server"],
-        cwd=str(PORTABLE_DIR),
+        cwd=str(ENGINE_CWD),
         env=env,
     )
     for _ in range(100):
@@ -599,15 +602,19 @@ def run_regression():
             req_json(base, "DELETE", f"/api/profiles/{pid_sec}")
 
         joined_cmd = " ".join(cmds_sec)
-        check("Sec-Zip+CLI", "Blocked flags/URLs/extensions/prefs/dot-ZIP/LocalState/nested-prefs stripped, -mute-audio -> --mute-audio, DPR=1 forced",
-              st_z == 201 and not ext_extracted and not dot_pref_extracted
+        # v2.1.2: an import never carries launch arguments, so the stored list is empty and none of the
+        # archive's flags (not even the harmless -mute-audio) reaches the command line.
+        sec_args = (p_sec.get("browserSettings") or {}).get("arguments")
+        check("Sec-Zip+CLI", "Every imported launch argument dropped (arguments == [], not even -mute-audio); blocked URLs/extensions/prefs/dot-ZIP/LocalState/nested-prefs stripped, DPR=1 forced",
+              st_z == 201 and sec_args == [] and not ext_extracted and not dot_pref_extracted
               and "--no-proxy-server" not in joined_cmd
               and "--ignore-certificate-errors" not in joined_cmd
               and "--ssl-key-log-file" not in joined_cmd
               and "chrome://settings" not in joined_cmd
               and "data:text/html" not in joined_cmd
-              and "---mute-audio" not in joined_cmd
-              and "--mute-audio" in joined_cmd
+              and "mute-audio" not in joined_cmd
+              and "--proxy-auto-detect" not in joined_cmd
+              and "--js-flags=--expose-gc" not in joined_cmd
               and "--force-device-scale-factor=1" in joined_cmd
               and "download" not in prefs_sec
               and "protocol_handler" not in prefs_sec
@@ -616,7 +623,8 @@ def run_regression():
               and "dns_over_https" not in ls_sec
               and prefs_sec.get("credentials_enable_service") is False
               and prefs_sec.get("profile", {}).get("default_content_setting_values", {}).get("geolocation") == 2,
-              f"ext={ext_extracted}, dot_pref={dot_pref_extracted}, ls_keys={list(ls_sec.keys())}, dpr1={'--force-device-scale-factor=1' in joined_cmd}")
+              f"args={sec_args}, ext={ext_extracted}, dot_pref={dot_pref_extracted}, ls_keys={list(ls_sec.keys())}, "
+              f"mute_in_cmd={'mute-audio' in joined_cmd}, dpr1={'--force-device-scale-factor=1' in joined_cmd}")
 
         # screen.mode == "off" check (#15)
         p_soff = req_json(base, "POST", "/api/profiles", {

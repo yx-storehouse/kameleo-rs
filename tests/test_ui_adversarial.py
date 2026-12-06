@@ -1002,30 +1002,61 @@ def run_suite() -> int:
             saved_ua = ua_obj.get("full", "") if isinstance(ua_obj, dict) else str(ua_obj)
             check("P0-4b", "Manual #f-ua edit is preserved on save without being clobbered", saved_ua == custom_ua, f"saved_ua={saved_ua!r}")
 
-            # Recycle Bin snapshot safety on GET failure & POST restore failure
+            # Recycle Bin (server-side /api/trash, v2.1.2): a failed move/restore must never lose data
+            def trash_ids():
+                return [it.get("id") for it in (req_json(base, "GET", "/api/trash").get("items") or [])]
+
             rec_prof = req_json(base, "POST", "/api/profiles", {"name": "Recycle-Safety-Target", "folder": "Default"})
             rec_id = rec_prof["id"]
-            page.route(f"**/api/profiles/{rec_id}", lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"boom"}') if r.request.method == "GET" else r.continue_())
+
+            # [P0-4c'] POST /api/profiles/{id}/trash fails -> moveToRecycle throws, profile stays live and is not in the trash
+            trash_route = f"**/api/profiles/{rec_id}/trash"
+            page.route(trash_route, lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"boom"}') if r.request.method == "POST" else r.continue_())
             move_aborted = page.evaluate("""async (id) => {
                 try { await window.RoxyAdapter.moveToRecycle(id); return false; }
                 catch (e) { return true; }
             }""", rec_id)
-            page.unroute(f"**/api/profiles/{rec_id}")
+            page.unroute(trash_route)
             st_still_alive, _, _ = req_raw(base, "GET", f"/api/profiles/{rec_id}")
-            check("P0-4c", "moveToRecycle aborts DELETE when GET snapshot fails (zero data loss)", move_aborted and st_still_alive == 200, f"aborted={move_aborted}, alive_http={st_still_alive}")
+            in_trash_after_fail = rec_id in trash_ids()
+            check("P0-4c'", "moveToRecycle throws when POST /trash fails; profile stays live and is not in /api/trash (zero data loss)",
+                  move_aborted and st_still_alive == 200 and not in_trash_after_fail,
+                  f"aborted={move_aborted}, alive_http={st_still_alive}, in_trash={in_trash_after_fail}")
 
-            # Move cleanly to recycle bin, then fail POST /api/profiles on restore -> snapshot MUST remain!
+            # [P0-4d'] Move cleanly, then fail POST /api/trash/{id}/restore -> restoreFromRecycle throws, item stays in the trash
             page.evaluate("(id) => window.RoxyAdapter.moveToRecycle(id)", rec_id)
+            moved_ok = rec_id in trash_ids()
+            restore_route = f"**/api/trash/{rec_id}/restore"
+            page.route(restore_route, lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"restore_fail"}') if r.request.method == "POST" else r.continue_())
+            restore_threw = page.evaluate("""async (id) => {
+                try { await window.RoxyAdapter.restoreFromRecycle(id); return false; }
+                catch (e) { return true; }
+            }""", rec_id)
+            page.unroute(restore_route)
+            still_in_trash = rec_id in trash_ids()
+            st_live_after, _, _ = req_raw(base, "GET", f"/api/profiles/{rec_id}")
+            check("P0-4d'", "restoreFromRecycle throws when POST /api/trash/{id}/restore fails; item stays in /api/trash and is not live",
+                  moved_ok and restore_threw and still_in_trash and st_live_after == 404,
+                  f"moved={moved_ok}, threw={restore_threw}, in_trash={still_in_trash}, live_http={st_live_after}")
+
+            # [P0-4e] Legacy config-only snapshot (old liveRecycleCache entry): failed POST /api/profiles must keep the snapshot
+            legacy_id = "legacy-snapshot-p04e"
+            page.evaluate("""(id) => {
+                const ex = window.RoxyAdapter.getExtras();
+                ex.liveRecycleCache = Array.isArray(ex.liveRecycleCache) ? ex.liveRecycleCache : [];
+                ex.liveRecycleCache.unshift({ id, name: "Legacy-Snapshot-P04e", folder: "Default", deletedAt: new Date().toISOString() });
+            }""", legacy_id)
             page.route("**/api/profiles", lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"create_fail"}') if r.request.method == "POST" else r.continue_())
-            restore_res = page.evaluate("""async (id) => {
-                const before = window.RoxyAdapter.getExtras().liveRecycleCache.length;
+            legacy_res = page.evaluate("""async (id) => {
+                const has = () => window.RoxyAdapter.getExtras().liveRecycleCache.some((x) => x && x.id === id);
+                const before = has();
                 let threw = false;
                 try { await window.RoxyAdapter.restoreFromRecycle(id); } catch (e) { threw = true; }
-                const after = window.RoxyAdapter.getExtras().liveRecycleCache.length;
-                return { before, after, threw };
-            }""", rec_id)
+                return { before, after: has(), threw };
+            }""", legacy_id)
             page.unroute("**/api/profiles")
-            check("P0-4d", "restoreFromRecycle preserves snapshot when POST /api/profiles fails", restore_res["threw"] and restore_res["after"] == restore_res["before"] and restore_res["before"] >= 1, f"res={restore_res}")
+            check("P0-4e", "restoreFromRecycle keeps a legacy config-only snapshot when POST /api/profiles fails",
+                  legacy_res["before"] and legacy_res["threw"] and legacy_res["after"], f"res={legacy_res}")
 
             # [P1-8d] Recycle Bin row locks edit/account/proxy actions
             page.click("#btn-tb-refresh")
@@ -1196,33 +1227,70 @@ def run_suite() -> int:
             # [P1-7] Batch 409 Accounting, Confirmations, Malformed Storage & QuotaExceededError
             # -----------------------------------------------------------------
             print("\n=== [P1-7] Batch 409 Accounting, Confirmations & Storage Hardening ===", flush=True)
-            # Start direct_id (real Chroma headless) so PUT /api/profiles/{id} returns HTTP 409 Conflict!
+            # Start direct_id (real Chroma headless): notes are editable while running (v2.1.2, metadata-only PUT),
+            # and P1-7b below needs a running window.
             req_json(base, "POST", f"/api/profiles/{direct_id}/start", {})
             dummy_del = req_json(base, "POST", "/api/profiles", {"name": "Batch-Stopped-Target", "folder": "Default"})
             dummy_del_id = dummy_del["id"]
-            page.click("#btn-tb-refresh")
-            page.wait_for_timeout(400)
 
-            page.locator(f'tr[data-row-id="{direct_id}"] .row-cb').click()
-            page.locator(f'tr[data-row-id="{dummy_del_id}"] .row-cb').click()
-            page.wait_for_selector("#batch-bar.open")
-            clear_toasts(page)
-            page.click('#batch-bar [data-batch="note"]')
-            page.wait_for_selector("#modal-action.open")
-            page.fill("#ma-bnote", "BatchNoteVerify409")
-            page.click("#btn-ma-confirm")
-            batch_toast = wait_for_toast(page, "失败", timeout_ms=6000)
-            running_note = req_json(base, "GET", f"/api/profiles/{direct_id}").get("notes", "")
-            stopped_note = req_json(base, "GET", f"/api/profiles/{dummy_del_id}").get("notes", "")
+            def run_batch_note(text: str, toast_needle: str) -> str:
+                page.click("#btn-tb-refresh")
+                page.wait_for_timeout(400)
+                page.locator(f'tr[data-row-id="{direct_id}"] .row-cb').click()
+                page.locator(f'tr[data-row-id="{dummy_del_id}"] .row-cb').click()
+                page.wait_for_selector("#batch-bar.open")
+                clear_toasts(page)
+                page.click('#batch-bar [data-batch="note"]')
+                page.wait_for_selector("#modal-action.open")
+                page.fill("#ma-bnote", text)
+                page.click("#btn-ma-confirm")
+                toast = wait_for_toast(page, toast_needle, timeout_ms=6000)
+                page.click("#btn-batch-clear")
+                return toast
+
+            def notes_of(pid: str) -> str:
+                return req_json(base, "GET", f"/api/profiles/{pid}").get("notes", "")
+
+            def wait_notes(want: str, timeout_s: float = 6.0) -> tuple:
+                deadline = time.time() + timeout_s
+                got = (notes_of(direct_id), notes_of(dummy_del_id))
+                while got != (want, want) and time.time() < deadline:
+                    page.wait_for_timeout(150)
+                    got = (notes_of(direct_id), notes_of(dummy_del_id))
+                return got
+
+            # (1) New behaviour: a batch note reaches the running AND the stopped profile.
+            ok_toast = run_batch_note("BatchNoteBoth", "成功")
+            both = wait_notes("BatchNoteBoth")
+            running_state = req_json(base, "GET", f"/api/profiles/{direct_id}").get("status", {}).get("state")
+            # (2) Failure accounting: one PUT forced to 409 -> toast counts 1 success / 1 failure, only the other
+            # profile changes. Independent of the run state (the 409 is injected).
+            forced_409 = []
+
+            def force_409(route):
+                if route.request.method == "PUT":
+                    forced_409.append(route.request.url)
+                    route.fulfill(status=409, content_type="application/json",
+                                  body='{"error":"Cannot modify profile while running, starting, or busy"}')
+                else:
+                    route.continue_()
+
+            route_409 = f"**/api/profiles/{dummy_del_id}"
+            page.route(route_409, force_409)
+            try:
+                fail_toast = run_batch_note("BatchNoteVerify409", "失败")
+            finally:
+                page.unroute(route_409)
+            after_running, after_stopped = notes_of(direct_id), notes_of(dummy_del_id)
             check(
                 "P1-7a",
-                "Batch note reports actual 409 failure count on running profile while updating stopped profile",
-                ("成功 1" in batch_toast and "失败 1" in batch_toast)
-                and running_note != "BatchNoteVerify409"
-                and stopped_note == "BatchNoteVerify409",
-                f"toast={batch_toast!r}, running_note={running_note!r}, stopped_note={stopped_note!r}",
+                "Batch note: running + stopped both updated; an injected 409 is counted (成功 1 / 失败 1) and leaves that profile unchanged",
+                both == ("BatchNoteBoth", "BatchNoteBoth") and "失败" not in ok_toast and running_state == "Running"
+                and len(forced_409) == 1 and "成功 1" in fail_toast and "失败 1" in fail_toast
+                and after_running == "BatchNoteVerify409" and after_stopped == "BatchNoteBoth",
+                f"pass1 notes={both} toast={ok_toast!r} state={running_state!r} | forced={len(forced_409)} "
+                f"toast={fail_toast!r} running_note={after_running!r} stopped_note={after_stopped!r}",
             )
-            page.click("#btn-batch-clear")
             req_json(base, "DELETE", f"/api/profiles/{dummy_del_id}")
 
             # Confirm dialog on stopping all running windows in #modal-health
