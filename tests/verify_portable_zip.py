@@ -8,10 +8,10 @@ Simulates another user downloading the portable ZIP on a clean Windows PC:
 3. Verifies zero non-OS DLL imports (no VCRUNTIME140.dll / WebView2Loader.dll)
    and PE WINDOWS_GUI subsystem on Kameleo.exe.
 4. Boots directly from the extracted directory without --data-dir override,
-   verifies sibling c.db (no -shm/-wal sidecars), sibling Chroma-156 kernel,
+   verifies sibling c.db (no -shm/-wal sidecars), sibling bundled Chroma kernel,
    and 0 pollution of APPDATA/LOCALAPPDATA.
 5. Drives live Roxy 01 Web UI (0 console/page errors), pure-Rust SOCKS5 Auth
-   relay + probe, real Chroma-156 spoofing + proxied HTTP traffic, Windows DPAPI
+   relay + probe, real Chroma spoofing + proxied HTTP traffic, Windows DPAPI
    v24 Cookie persistence across restart, and portable folder relocation.
 """
 
@@ -261,7 +261,10 @@ def main():
         cdb_file = app_dir / "c.db"
         readme_file = app_dir / "使用说明.txt"
         marker_file = app_dir / "data" / ".portable"
-        chrome_exe = app_dir / "kernels" / "chroma-156-win-x64-2026_10_21T09_40" / "browser" / "chrome.exe"
+        # The package ships the newest Chroma kernel (build_portable.ps1 picks it); do not pin a version here.
+        chroma_dirs = sorted(p for p in (app_dir / "kernels").glob("chroma-*") if p.is_dir())
+        assert chroma_dirs, f"No chroma-* kernel in {app_dir / 'kernels'}"
+        chrome_exe = chroma_dirs[-1] / "browser" / "chrome.exe"
         for req_f in (kameleo_exe, engine_exe, cdb_file, readme_file, marker_file, chrome_exe):
             assert req_f.exists(), f"Missing extracted file: {req_f}"
 
@@ -336,7 +339,7 @@ def main():
                 ui_browser.close()
             print(f"[4/6 OK] Pure-Rust SOCKS5 Auth probe (OK + wrong-pass reject) + Roxy 01 UI verified (0 console/page errors)")
 
-            # [5] Live Chroma-156 spoofing + authenticated SOCKS5 proxy + DPAPI v24 Cookie persistence
+            # [5] Live Chroma spoofing + authenticated SOCKS5 proxy + DPAPI v24 Cookie persistence
             prof = req_json(
                 base,
                 "POST",
@@ -388,7 +391,7 @@ def main():
                 for c in cookies.get("cookies", [])
             ), cookies
             print(
-                f"[5/6 OK] Live Chroma-156 spoofing + pure-Rust SOCKS5 Auth tunnel ({socks_srv.authed_connects} conn) + DPAPI v24 Cookie verified"
+                f"[5/6 OK] Live Chroma spoofing + pure-Rust SOCKS5 Auth tunnel ({socks_srv.authed_connects} conn) + DPAPI v24 Cookie verified"
             )
         finally:
             proc.terminate()

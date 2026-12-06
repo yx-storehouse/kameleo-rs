@@ -351,7 +351,9 @@ def run_round2():
             and hdrs_e.get("user-agent") == d_edge["ua"]
             and {"brand": "Microsoft Edge", "version": str(exp_major)} in d_edge["brands"]
             and exp_grease in d_edge["brands"]
-            and d_edge["hi"]["uaFullVersion"] == exp_full
+            # v2.1.2: Edge reports its own build (e.g. 158.0.4370.x), never the Chromium build of the kernel.
+            and d_edge["hi"]["uaFullVersion"].startswith(f"{exp_major}.0.")
+            and d_edge["hi"]["uaFullVersion"] != exp_full
         )
         wgpu_actual = d_edge.get("wgpu") or {}
         wgpu_ok = (

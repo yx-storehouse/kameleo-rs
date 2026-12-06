@@ -278,8 +278,8 @@ class KameleoRustServerE2ETest(unittest.TestCase):
                 self.assertEqual(vals["tz"], "Asia/Tokyo")
                 self.assertEqual(vals["lang"], "ja-JP")
                 self.assertEqual(vals["hc"], 16)
-                # W3C Device Memory spec in Chromium caps navigator.deviceMemory at 8 GB even when profile specifies 32
-                self.assertEqual(vals["mem"], 8)
+                # v2.1.2: current Chromium reports deviceMemory buckets up to 32 (0.25..32), so 32 stays 32
+                self.assertEqual(vals["mem"], 32)
                 self.assertIn("Apple M3 Max", vals["gpu"])
                 self.assertEqual(vals["chPlatform"], "macOS")
                 self.assertTrue(vals["webrtcBlocked"])

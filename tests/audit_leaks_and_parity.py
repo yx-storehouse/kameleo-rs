@@ -879,16 +879,20 @@ def run_audit():
 
         win_fps = [req_json(base, "POST", "/api/fingerprints/generate", {"osFamily": "windows"}) for _ in range(12)]
         mac_fps = [req_json(base, "POST", "/api/fingerprints/generate", {"osFamily": "macos"}) for _ in range(12)]
-        win_pci_ids = {fp["webGPUAdapterInfo"]["device"] for fp in win_fps}
+        # v2.1.2: like real Chrome, GPUAdapterInfo.device is "" (only vendor + architecture are exposed); the
+        # GPU diversity is checked on the WebGL renderer and the WebGPU vendor/architecture instead.
+        win_devices = {fp["webGPUAdapterInfo"]["device"] for fp in win_fps}
+        win_gpu_archs = {(fp["webGPUAdapterInfo"]["vendor"], fp["webGPUAdapterInfo"]["architecture"]) for fp in win_fps}
+        win_renderers = {fp["webglMeta"]["renderer"] for fp in win_fps}
         win_font_sets = {tuple(fp["fonts"]) for fp in win_fps}
         mac_bad_gpus = [
             fp["webglMeta"]["renderer"]
             for fp in mac_fps
             if any(b in fp["webglMeta"]["renderer"].lower() for b in ("direct3d", "d3d11", "pcie/sse2", "null", "swiftshader"))
         ]
-        check("WebGPU-PCI", "12 Windows profiles yield diverse real PCI IDs (not hardcoded 0x2684/0x1506) & 0 bad macOS GPUs",
-              len(win_pci_ids) >= 3 and len(mac_bad_gpus) == 0,
-              f"distinct_pci_ids={sorted(win_pci_ids)}, mac_bad_gpus={mac_bad_gpus}")
+        check("WebGPU-PCI", "12 Windows profiles: diverse real GPUs (renderer + WebGPU vendor/arch, not hardcoded), WebGPU device '' like Chrome, 0 bad macOS GPUs",
+              win_devices == {""} and len(win_renderers) >= 3 and len(win_gpu_archs) >= 2 and len(mac_bad_gpus) == 0,
+              f"devices={sorted(win_devices)}, renderers={len(win_renderers)}, vendor_archs={sorted(win_gpu_archs)}, mac_bad_gpus={mac_bad_gpus}")
         check("FontVar", "12 Windows profiles have natural seeded font variance (not cloned constant list)",
               len(win_font_sets) >= 8 and all("Segoe UI" in s and "Arial" in s for s in win_font_sets),
               f"unique_font_sets={len(win_font_sets)}/12")
