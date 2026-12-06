@@ -747,21 +747,42 @@
     return JSON.parse(JSON.stringify(x));
   }
 
-  // 1:1 Roxy Clean Column Defaults (8 airy columns fitting cleanly inside 1400px+)
+  // Column widths: Roxy's ry-table layout (card width 1190.7; checkbox column 52), rebalanced for
+  // CJK content. cb + columns = 1189, the inner width of our 1px-bordered card at 1427, where
+  // 窗口名称 keeps its full 183. 操作 needs 140: 12 padding + the 88px launch button + 4 gap + a
+  // 24px CDP (running) or launch-error icon + 12 padding. 备注 (the "备注" label + eye = 49, or a
+  // 24px icon) and 最后更新 (115px of date text) give their spare room to 标签 (a 4-char first tag +
+  // a "+NN" chip = 118) and 项目 (a 7-char project pill = 126). app.js applyTableFit() squeezes
+  // 窗口名称 and hides 最后更新 when the card is narrower. Recorded in the UI plan §8 ("column
+  // widths, amended after S4"): Roxy's 160/107/119/119/155 truncated Chinese tags and projects.
   const DEFAULT_COLUMNS = [
-    { key: "code", label: "编号", width: 204, visible: true, sortable: true },
-    { key: "name", label: "窗口名称", width: 200, visible: true, sortable: true },
-    { key: "action", label: "操作", width: 138, visible: true, sortable: false },
-    { key: "notes", label: "备注", width: 84, visible: true, sortable: false },
-    { key: "tags", label: "标签", width: 138, visible: true, sortable: false },
-    { key: "folder", label: "项目", width: 128, visible: true, sortable: true },
-    { key: "updated", label: "最后更新", width: 156, visible: true, sortable: true },
+    { key: "code", label: "编号", width: 209, visible: true, sortable: true },
+    { key: "name", label: "窗口名称", width: 183, visible: true, sortable: true },
+    { key: "action", label: "操作", width: 140, visible: true, sortable: false },
+    { key: "notes", label: "备注", width: 85, visible: true, sortable: false },
+    { key: "tags", label: "标签", width: 142, visible: true, sortable: false },
+    { key: "folder", label: "项目", width: 150, visible: true, sortable: true },
+    { key: "updated", label: "最后更新", width: 143, visible: true, sortable: true },
     { key: "proxy", label: "代理 IP 明细", width: 170, visible: false, sortable: false },
     { key: "kernel", label: "内核 / OS", width: 126, visible: false, sortable: false },
-    { key: "other", label: "其他", width: 88, visible: true, sortable: false },
+    { key: "other", label: "其他", width: 85, visible: true, sortable: false },
   ];
 
-  function sanitizeColumns(rawCols) {
+  // Previous default widths: a stored width still equal to the old default for its key was
+  // never customised, so it migrates to the new default (additive; still range-clamped). This runs
+  // ONCE per stored extras (guarded by extras.colWidthsV2): after it, a width the user sets equal
+  // to an old default is kept as chosen.
+  const LEGACY_DEFAULT_WIDTHS = Object.freeze(Object.assign(Object.create(null), {
+    code: 204, name: 200, action: 138, notes: 84, tags: 138, folder: 128, updated: 156, other: 88,
+  }));
+  // The plain Roxy widths used before the CJK rebalance (same one-time rule, guarded by
+  // extras.colWidthsV3); only the keys whose default changed (action 160 -> 140, notes 107 -> 85,
+  // tags 119 -> 142, folder 119 -> 150, updated 155 -> 143).
+  const V2_DEFAULT_WIDTHS = Object.freeze(Object.assign(Object.create(null), {
+    action: 160, notes: 107, tags: 119, folder: 119, updated: 155,
+  }));
+
+  function sanitizeColumns(rawCols, migrateLegacyWidths = false, migrateV2Widths = false) {
     const defByKey = new Map(DEFAULT_COLUMNS.map((c) => [c.key, c]));
     if (!Array.isArray(rawCols) || !rawCols.length) return deepClone(DEFAULT_COLUMNS);
     const out = [];
@@ -772,7 +793,9 @@
       if (!def || seen.has(def.key)) continue;
       seen.add(def.key);
       const wNum = Number(item.width);
-      const width = Number.isFinite(wNum) ? Math.max(60, Math.min(600, Math.round(wNum))) : def.width;
+      let width = Number.isFinite(wNum) ? Math.max(60, Math.min(600, Math.round(wNum))) : def.width;
+      if (migrateLegacyWidths && Object.prototype.hasOwnProperty.call(LEGACY_DEFAULT_WIDTHS, def.key) && width === LEGACY_DEFAULT_WIDTHS[def.key]) width = def.width;
+      else if (migrateV2Widths && Object.prototype.hasOwnProperty.call(V2_DEFAULT_WIDTHS, def.key) && width === V2_DEFAULT_WIDTHS[def.key]) width = def.width;
       const visible = def.key === "name" || def.key === "action"
         ? true
         : (typeof item.visible === "boolean" ? item.visible : def.visible);
@@ -790,20 +813,79 @@
     return out;
   }
 
+  // Rows per page offered by the pager (Roxy rowsPerPageOptions); 20 is the default.
+  const PAGE_SIZES = Object.freeze([5, 10, 20, 50, 100, 500]);
+
+  // A proxy connection string split into the part that may be stored and shown (scheme, user, host,
+  // port, note) and its secrets: the password and the refresh (IP rotation) URL, which often carries
+  // the provider's API key. Both go to the vault. A string with neither comes back as it is; one
+  // that does not parse only loses a trailing [http(s)://…] group (never stored as text).
+  const REFRESH_GROUP_RE = /\[(https?:\/\/[^\]]+)\]/i;
+  function splitProxyPassword(raw) {
+    const text = String(raw || "").trim();
+    const det = parseProxyStringDetailed(text);
+    if (!det.ok) {
+      const m = text.match(REFRESH_GROUP_RE);
+      return m ? { text: text.replace(REFRESH_GROUP_RE, "").replace(/\s{2,}/g, " ").trim(), password: "", refreshUrl: m[1].trim() } : { text, password: "", refreshUrl: "" };
+    }
+    const v = det.value;
+    if (!v.password && !v.refreshUrl) return { text, password: "", refreshUrl: "" };
+    const host = v.host.includes(":") ? `[${v.host}]` : v.host;
+    const user = v.username ? `${encodeURIComponent(v.username)}@` : "";
+    return {
+      text: `${v.scheme}://${user}${host}:${v.port}${v.note ? ` {${v.note}}` : ""}`,
+      password: v.password,
+      refreshUrl: v.refreshUrl || "",
+    };
+  }
+
+  // The default proxy's vault slot belongs to this browser profile (localStorage), not to its endpoint
+  // text: two browsers with the same default proxy each keep their own password, and one of them
+  // changing its endpoint never deletes the other's (pwSlot: random, not secret).
+  const QP_SLOT_RE = /^qp-[0-9a-z]{8,32}$/;
+  function mintQpSlot() {
+    try {
+      const a = new Uint8Array(8);
+      crypto.getRandomValues(a);
+      return `qp-${Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    } catch {
+      return `qp-${Math.random().toString(36).slice(2, 12).padEnd(10, "0")}`;
+    }
+  }
+
+  // quickPrefs.proxy never holds the password or the refresh URL: they live in
+  // quickPrefs.proxyPassword / proxyRefreshUrl (vault secrets), so the endpoint survives in
+  // localStorage even when the vault cannot be read. A full string an older UI stored is split here
+  // (qpLegacyText keeps, in memory only, the text it was stored as: its vault keys were built on it).
+  let qpLegacyText = "";
   function sanitizeQuickPrefs(raw, defaults) {
-    const base = { ...defaults };
+    const base = { ...defaults, pwSlot: mintQpSlot() };
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
     let os = ["windows", "macos", "linux", "android"].includes(raw.os) ? raw.os : base.os;
     let browser = ["chrome", "edge", "firefox", "safari"].includes(raw.browser) ? raw.browser : base.browser;
     if (browser === "safari" && os !== "macos") os = "macos";
     if (browser === "firefox" && os === "android") browser = "chrome";
+    const rawText = typeof raw.proxy === "string" ? raw.proxy : base.proxy;
+    const px = splitProxyPassword(rawText);
+    if (px.refreshUrl) {
+      // The text an earlier build kept (the refresh URL still in it, only a password split off).
+      const det = parseProxyStringDetailed(String(rawText).trim());
+      const v = det.ok ? det.value : null;
+      const old = v && v.password
+        ? `${v.scheme}://${v.username ? `${encodeURIComponent(v.username)}@` : ""}${v.host.includes(":") ? `[${v.host}]` : v.host}:${v.port}${v.refreshUrl ? `[${v.refreshUrl}]` : ""}${v.note ? ` {${v.note}}` : ""}`
+        : String(rawText).trim();
+      if (old !== px.text) qpLegacyText = old;
+    }
     return {
       os,
       browser,
       folder: typeof raw.folder === "string" && raw.folder.trim() ? raw.folder.trim() : base.folder,
       prefix: typeof raw.prefix === "string" && raw.prefix.trim() ? raw.prefix.trim() : base.prefix,
-      proxy: typeof raw.proxy === "string" ? raw.proxy.trim() : base.proxy,
+      proxy: px.text,
+      proxyPassword: !px.text ? "" : px.password || (typeof raw.proxyPassword === "string" ? raw.proxyPassword : ""),
+      proxyRefreshUrl: !px.text ? "" : px.refreshUrl || (typeof raw.proxyRefreshUrl === "string" ? raw.proxyRefreshUrl.trim() : ""),
       autoOpen: Boolean(raw.autoOpen),
+      pwSlot: typeof raw.pwSlot === "string" && QP_SLOT_RE.test(raw.pwSlot) ? raw.pwSlot : base.pwSlot,
     };
   }
 
@@ -833,7 +915,10 @@
       tagColors: Object.create(null),
       savedViews: [],
       columns: deepClone(DEFAULT_COLUMNS),
-      quickPrefs: { os: "windows", browser: "chrome", folder: "Default", prefix: "Quick", proxy: "", autoOpen: false },
+      colWidthsV2: true,
+      colWidthsV3: true,
+      pageSize: 20,
+      quickPrefs: { os: "windows", browser: "chrome", folder: "Default", prefix: "Quick", proxy: "", proxyPassword: "", proxyRefreshUrl: "", autoOpen: false, pwSlot: mintQpSlot() },
       proxyPool: [],
       accounts: [],
       bookmarks: [
@@ -848,6 +933,38 @@
     };
   }
 
+  // Profile ids are lower-case on the engine (2.1.2+; a mixed-case alias names the same profile), so
+  // every stored reference to one (favourites, colours, proxy meta / geo, account bindings, sync,
+  // legacy snapshots) is kept lower-case and matches the ids the engine returns.
+  const normId = (v) => (typeof v === "string" ? v.trim().toLowerCase() : "");
+
+  // A map keyed by profile id with lower-cased keys; when two keys fold together the one already
+  // lower-case wins.
+  function lowerKeyMap(raw, valueFilter) {
+    const src = safeMapClone(raw, valueFilter);
+    const out = Object.create(null);
+    for (const k of Object.keys(src)) {
+      const lk = normId(k);
+      if (!lk) continue;
+      if (hasOwn(out, lk) && k !== lk) continue;
+      safeSetProp(out, lk, src[k]);
+    }
+    return out;
+  }
+
+  // Accounts and proxy-pool entries are keyed by id in the secrets vault: an entry an older UI saved
+  // without one gets one now.
+  function withItemIds(list, prefix) {
+    const seen = new Set();
+    for (const it of list) {
+      if (typeof it.id !== "string" || !it.id || seen.has(it.id)) {
+        it.id = `${prefix}${Math.random().toString(36).slice(2, 9)}`;
+      }
+      seen.add(it.id);
+    }
+    return list;
+  }
+
   function sanitizeExtras(raw) {
     const def = buildDefaultExtras();
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return def;
@@ -856,11 +973,20 @@
       Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim().length > 0) : fb;
     const objArr = (v, fb = []) =>
       Array.isArray(v) ? v.filter((x) => x && typeof x === "object" && !Array.isArray(x)) : fb;
+    const idArr = (v, fb = []) => Array.from(new Set(strArr(v, fb).map(normId).filter(Boolean)));
 
     const savedViews = objArr(raw.savedViews).filter(
       (v) => typeof v.id === "string" && typeof v.name === "string" && v.filters && typeof v.filters === "object"
     );
     const syncRaw = raw.sync && typeof raw.sync === "object" && !Array.isArray(raw.sync) ? raw.sync : {};
+    const accounts = withItemIds(objArr(raw.accounts), "ac-");
+    accounts.forEach((a) => { if (typeof a.profileId === "string") a.profileId = normId(a.profileId); });
+    // A refresh URL is a string (a vault secret); anything else is dropped.
+    const strRefresh = (o) => { if (o && typeof o === "object" && hasOwn(o, "refreshUrl") && typeof o.refreshUrl !== "string") delete o.refreshUrl; return o; };
+    const proxyMeta = lowerKeyMap(raw.proxyMeta, (v) => v && typeof v === "object" && !Array.isArray(v));
+    Object.keys(proxyMeta).forEach((k) => strRefresh(proxyMeta[k]));
+    const proxyPool = withItemIds(objArr(raw.proxyPool), "px-");
+    proxyPool.forEach(strRefresh);
 
     return {
       theme: ["light", "dim", "dark"].includes(raw.theme) ? raw.theme : def.theme,
@@ -868,46 +994,383 @@
       sidebarCollapsed: typeof raw.sidebarCollapsed === "boolean" ? raw.sidebarCollapsed : def.sidebarCollapsed,
       showNotes: typeof raw.showNotes === "boolean" ? raw.showNotes : def.showNotes,
       skipRecycleConfirm: typeof raw.skipRecycleConfirm === "boolean" ? raw.skipRecycleConfirm : def.skipRecycleConfirm,
-      favorites: strArr(raw.favorites, def.favorites),
-      windowColors: safeMapClone(raw.windowColors, (v) => typeof v === "string"),
-      proxyMeta: safeMapClone(raw.proxyMeta, (v) => v && typeof v === "object" && !Array.isArray(v)),
-      proxyGeoCache: safeMapClone(raw.proxyGeoCache, (v) => v && typeof v === "object" && !Array.isArray(v)),
+      favorites: idArr(raw.favorites, def.favorites),
+      windowColors: lowerKeyMap(raw.windowColors, (v) => typeof v === "string"),
+      proxyMeta,
+      proxyGeoCache: lowerKeyMap(raw.proxyGeoCache, (v) => v && typeof v === "object" && !Array.isArray(v)),
       tagColors: safeMapClone(raw.tagColors, (v) => typeof v === "string"),
       savedViews,
-      columns: sanitizeColumns(raw.columns),
+      // One-time legacy width migration: only extras saved before the flag existed are migrated.
+      columns: sanitizeColumns(raw.columns, raw.colWidthsV2 !== true, raw.colWidthsV3 !== true),
+      colWidthsV2: true,
+      colWidthsV3: true,
+      pageSize: PAGE_SIZES.includes(Number(raw.pageSize)) ? Number(raw.pageSize) : def.pageSize,
       quickPrefs: sanitizeQuickPrefs(raw.quickPrefs, def.quickPrefs),
-      proxyPool: objArr(raw.proxyPool),
-      accounts: objArr(raw.accounts),
+      proxyPool,
+      accounts,
       bookmarks: Array.isArray(raw.bookmarks) ? objArr(raw.bookmarks) : def.bookmarks,
       extensions: objArr(raw.extensions),
       customFolders: strArr(raw.customFolders),
       sync: {
         active: Boolean(syncRaw.active),
-        masterId: typeof syncRaw.masterId === "string" ? syncRaw.masterId : "",
-        selectedIds: strArr(syncRaw.selectedIds),
+        masterId: normId(syncRaw.masterId),
+        selectedIds: idArr(syncRaw.selectedIds),
       },
-      liveRecycleCache: objArr(raw.liveRecycleCache).filter((x) => typeof x.id === "string" && x.id),
+      // Config-only snapshots kept by the UI before the engine had a recycle bin (read-only legacy:
+      // shown as 仅配置快照, restorable through POST /api/profiles; no new ones are added while the
+      // engine's /api/trash exists).
+      liveRecycleCache: (() => {
+        const seen = new Set();
+        return objArr(raw.liveRecycleCache).filter((x) => {
+          const id = normId(x.id);
+          if (!id || seen.has(id)) return false;
+          seen.add(id);
+          x.id = id;
+          return true;
+        });
+      })(),
     };
   }
 
+  // The vault marks stored with the extras (see storageCopy): null when the stored extras predate them.
+  let loadedMarks = null;
+  // Keys of removed items whose vault secrets are still to be deleted (see storageCopy).
+  let loadedTombs = [];
+  // An older UI kept the whole default proxy (with its password) in the vault and dropped the "proxy"
+  // key from the stored quick prefs: until the vault is read, quick create cannot know its proxy.
+  let retiredQpStripped = false;
+  // The stored default proxy had no vault slot id yet (an earlier build): one was made at load and
+  // is written back at once, so the next load finds the password under the same slot.
+  let qpSlotMinted = false;
   function loadExtras() {
+    loadedMarks = null;
+    loadedTombs = [];
+    qpSlotMinted = false;
     try {
       const raw = localStorage.getItem(LS_EXTRAS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        return sanitizeExtras(parsed);
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.vaultTombs)) {
+          loadedTombs = parsed.vaultTombs.filter((k) => typeof k === "string" && k).slice(-VAULT_TOMBS_MAX);
+        }
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.vaultMarks)) {
+          loadedMarks = new Set(parsed.vaultMarks.filter((k) => typeof k === "string" && k));
+        } else if (parsed && typeof parsed === "object" && parsed.quickPrefs && typeof parsed.quickPrefs === "object"
+          && !Object.prototype.hasOwnProperty.call(parsed.quickPrefs, "proxy")) {
+          retiredQpStripped = true;
+        }
+        const out = sanitizeExtras(parsed);
+        const storedSlot = parsed && typeof parsed === "object" && parsed.quickPrefs && typeof parsed.quickPrefs === "object" ? parsed.quickPrefs.pwSlot : undefined;
+        if (String(out.quickPrefs?.proxy || "").trim() && storedSlot !== out.quickPrefs.pwSlot) qpSlotMinted = true;
+        adaptQpKeys(out);
+        return out;
       }
+      loadedMarks = new Set(); // nothing stored yet: nothing of ours can be in the vault
     } catch {}
     return buildDefaultExtras();
   }
 
-  let extras = loadExtras();
-  function saveExtras() {
+  // The vault key of the default proxy's password: this browser's slot id plus the endpoint (a
+  // password saved for one endpoint is never filled into another). An earlier build keyed it by the
+  // endpoint alone (shared by every browser with that endpoint): such a key is only read (adopted),
+  // never written or deleted from here, since another browser may still rely on it.
+  const qpSlotId = (qp) => `${qp.pwSlot} ${String(qp.proxy || "").trim()}`;
+  const qpEndpointKey = (qp) => JSON.stringify(["qp", String(qp.proxy || "").trim(), "proxyPassword"]);
+  const isQpKey = (k) => typeof k === "string" && k.startsWith('["qp",');
+
+  // Marks / tombstones an earlier build stored under the endpoint-only key: the mark moves to this
+  // browser's slot; a tombstone of a key that is not this browser's slot is dropped (deleting it
+  // would remove another browser's password).
+  // An earlier build kept the refresh URL in the endpoint text (qpLegacyText): its keys were built
+  // on that text; a mark under one moves to the key of the text without it.
+  function adaptQpKeys(ex) {
+    const qp = ex.quickPrefs;
+    const ep = qp && typeof qp === "object" ? String(qp.proxy || "").trim() : "";
+    if (loadedMarks && ep && QP_SLOT_RE.test(String(qp.pwSlot || ""))) {
+      const olds = [qpEndpointKey(qp)];
+      if (qpLegacyText) olds.push(qpEndpointKey({ proxy: qpLegacyText }), JSON.stringify(["qp", qpSlotId({ pwSlot: qp.pwSlot, proxy: qpLegacyText }), "proxyPassword"]));
+      if (olds.some((k) => loadedMarks.has(k))) loadedMarks.add(JSON.stringify(["qp", qpSlotId(qp), "proxyPassword"]));
+    }
+    const mine = qp && typeof qp === "object" ? `${qp.pwSlot} ` : "\u0000";
+    loadedTombs = loadedTombs.filter((k) => {
+      if (!isQpKey(k)) return true;
+      try { const id = JSON.parse(k)[1]; return typeof id === "string" && id.startsWith(mine); } catch { return false; }
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Secrets: account passwords, 2FA seeds, proxy-pool passwords, proxy refresh (IP rotation) URLs
+  // (windows' proxyMeta, pool entries, the quick-create default proxy) and the proxy passwords inside
+  // legacy recycle snapshots are kept in memory (extras, as before, so every reader works unchanged)
+  // and in the engine's DPAPI-encrypted vault (/api/vault), never in localStorage: saveExtras()
+  // writes a copy without them. Values an older UI left in localStorage are migrated on the first
+  // load and only dropped from localStorage once a vault PUT holding them succeeded. Without a vault
+  // (an older engine answering 404/405, or no answer) they stay in memory only, with one warning.
+  // localStorage keeps, next to the extras, the (non-secret) keys of the fields that hold a secret
+  // (vaultMarks): while the vault cannot be read, such a field is known to be "not loaded" rather
+  // than empty, so nothing acts on it as if there were no secret (secretPending).
+  // --------------------------------------------------------------------------
+  const VAULT_NS = "kameleoUi"; // our part of the opaque vault object (other keys are kept as they are)
+  const VAULT_SCHEMA = 1;
+  const VAULT_RETRY_MS = 30000; // after a failed read / write (not a missing route) the vault is tried again
+  const VAULT_CONFLICT_MAX = 6; // automatic re-tries after repeated 409s, with a growing pause
+  const VAULT_TOMBS_MAX = 1000; // removed-item keys kept until a vault write deletes their secrets
+  // A key an earlier build of this UI used (the whole quick-create proxy string): adopted on read,
+  // then deleted from the vault.
+  const RETIRED_QP_KEY = JSON.stringify(["qp", "default", "proxy"]);
+  const vault = {
+    state: "idle", // idle | loading | ready | unavailable
+    permanent: false, // unavailable for good (the engine has no vault / refuses this page)
+    noVault: false, // the engine has no vault at all (404 / 405 / 501): only marked fields can be pending
+    version: 0,
+    known: new Map(), // secret key -> value: what the vault holds as far as this page knows (= the merge base)
+    foreign: Object.create(null), // other top-level keys of the vault object (kept on every PUT)
+    localSlots: new Set(), // slot keys of the items present here at the last sync (removal = delete)
+    // Tombstones: keys of items removed on this page (or by a page sharing its localStorage) before a
+    // vault write could delete their secrets; stored with the extras (names only) until one does.
+    // Keys this page never had (another browser's items) are never deleted.
+    prune: new Set(),
+    seen: new Set(), // slot keys of the items this page holds (a key gone from here becomes a tombstone)
+    // This browser's keys an earlier build wrote (the refresh URL still in the default proxy's text):
+    // deleted at the next write once adopted (memory only, never stored with the extras).
+    retire: new Set(),
+    syncedSig: "", // collectSecrets() signature at the last sync
+    legacy: null, // Map key -> value: plaintext still in localStorage, not yet confirmed in the vault
+    legacyCount: 0,
+    marks: new Set(), // keys of the fields holding a secret (stored with the extras, never the values)
+    marksKnown: false, // false: the stored extras predate the marks (any empty field may be vaulted)
+    timer: 0,
+    busy: false,
+    again: false,
+    warned: false,
+    retryAt: 0,
+    retryTimer: 0,
+    conflicts: 0,
+    conflictTimer: 0,
+    loadPromise: null,
+    qpLostKey: "", // the default proxy's slot: marked as holding a password, but the readable vault lacks it
+  };
+
+  // Every secret field of an extras object: { key, obj, field }. The key names the item kind, its id
+  // and the field (JSON, so no id can collide with another key).
+  function secretSlots(ex) {
+    const out = [];
+    const add = (kind, id, obj, field, isSecret = null) => {
+      if (typeof id === "string" && id && obj && typeof obj === "object") out.push({ key: JSON.stringify([kind, id, field]), obj, field, isSecret });
+    };
+    // The quick-create default proxy's password, keyed by this browser's slot id and the rest of the
+    // string (not secret): a password saved for one endpoint is never filled into another, and
+    // another browser's identical endpoint is another key (qpSlotId).
+    const qp = ex?.quickPrefs;
+    if (qp && typeof qp === "object" && typeof qp.proxy === "string" && qp.proxy.trim()) {
+      if (!QP_SLOT_RE.test(String(qp.pwSlot || "")) && ex === extras) qp.pwSlot = mintQpSlot();
+      if (QP_SLOT_RE.test(String(qp.pwSlot || ""))) {
+        add("qp", qpSlotId(qp), qp, "proxyPassword");
+        add("qp", qpSlotId(qp), qp, "proxyRefreshUrl");
+      }
+    }
+    (Array.isArray(ex?.accounts) ? ex.accounts : []).forEach((a) => {
+      if (!a || typeof a !== "object") return;
+      add("acct", a.id, a, "password");
+      add("acct", a.id, a, "secret2fa");
+    });
+    (Array.isArray(ex?.proxyPool) ? ex.proxyPool : []).forEach((p) => {
+      if (!p || typeof p !== "object") return;
+      add("pool", p.id, p, "password");
+      add("pool", p.id, p, "refreshUrl");
+    });
+    // A window's proxy refresh (IP rotation) URL: provider links often carry an API key.
+    const pm = ex?.proxyMeta;
+    if (pm && typeof pm === "object") {
+      for (const id of Object.keys(pm)) {
+        const m = pm[id];
+        if (m && typeof m === "object" && !Array.isArray(m)) add("pmeta", id, m, "refreshUrl");
+      }
+    }
+    (Array.isArray(ex?.liveRecycleCache) ? ex.liveRecycleCache : []).forEach((s) => {
+      if (s && typeof s === "object" && s.proxy && typeof s.proxy === "object" && !Array.isArray(s.proxy)) add("snap", s.id, s.proxy, "password");
+    });
+    return out;
+  }
+
+  const slotHolds = (s, v) => typeof v === "string" && v !== "" && (!s.isSecret || s.isSecret(v));
+
+  function collectSecrets(ex) {
+    const m = new Map();
+    for (const s of secretSlots(ex)) {
+      const v = s.obj[s.field];
+      if (slotHolds(s, v)) m.set(s.key, v);
+    }
+    return m;
+  }
+
+  const secretsSig = (m) => JSON.stringify(Array.from(m.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)));
+
+  // Fills the secret fields that are empty here from `m` (a value typed here wins over the vault's).
+  function applySecrets(ex, m) {
+    let n = 0;
+    for (const s of secretSlots(ex)) {
+      const cur = s.obj[s.field];
+      if ((typeof cur !== "string" || !cur) && m.has(s.key)) { s.obj[s.field] = m.get(s.key); n++; }
+    }
+    return n;
+  }
+
+  // The keys of the fields that hold a secret: the ones with a value here, plus (until the vault was
+  // read) the marked ones whose value has not been loaded.
+  // A default-proxy password found missing from a readable vault keeps its mark (qpLostKey), so a
+  // later load knows it too and quick create keeps refusing until a password is entered again.
+  function currentMarks(ex) {
+    const out = new Set();
+    for (const s of secretSlots(ex)) {
+      if (slotHolds(s, s.obj[s.field]) || (vault.state !== "ready" && vault.marks.has(s.key)) || (s.key === vault.qpLostKey)) out.add(s.key);
+    }
+    return out;
+  }
+
+  // The copy of extras that goes to localStorage: no secrets, except plaintext an older UI already
+  // stored there that the vault has not confirmed yet (left exactly as it was, never a new value).
+  // It carries the marks (key names only) once they are known.
+  function storageCopy(ex) {
+    const eqp = ex?.quickPrefs;
+    if (eqp && typeof eqp === "object" && !QP_SLOT_RE.test(String(eqp.pwSlot || ""))) eqp.pwSlot = mintQpSlot();
+    const copy = JSON.parse(JSON.stringify(ex));
+    delete copy.vaultMarks;
+    delete copy.vaultTombs;
+    if (ex === extras) trackTombs();
+    for (const s of secretSlots(copy)) {
+      if (!hasOwn(s.obj, s.field) || !slotHolds(s, s.obj[s.field])) continue;
+      if (vault.legacy && vault.legacy.has(s.key) && vault.legacy.get(s.key) === s.obj[s.field]) continue;
+      delete s.obj[s.field];
+    }
+    // A default-proxy password / refresh URL without its proxy is no slot: never stored either.
+    const cq = copy.quickPrefs;
+    if (cq && typeof cq === "object" && !String(cq.proxy || "").trim()) {
+      delete cq.proxyPassword;
+      delete cq.proxyRefreshUrl;
+    }
+    // A default-proxy refresh URL an earlier build kept in the endpoint text stays there, exactly as
+    // it was, until the vault holds it (the next load then finds that build's vault keys again).
+    if (qpLegacyText && vault.legacy && cq && typeof cq === "object" && typeof cq.proxyRefreshUrl === "string") {
+      const k = JSON.stringify(["qp", qpSlotId(cq), "proxyRefreshUrl"]);
+      if (vault.legacy.get(k) === cq.proxyRefreshUrl && splitProxyPassword(qpLegacyText).text === String(cq.proxy || "").trim()) {
+        cq.proxy = qpLegacyText;
+        delete cq.proxyRefreshUrl;
+      }
+    }
+    if (ex === extras) {
+      vault.marks = currentMarks(ex);
+      if (vault.state === "ready") vault.marksKnown = true;
+    }
+    if (vault.marksKnown) copy.vaultMarks = Array.from(ex === extras ? vault.marks : currentMarks(ex)).sort();
+    if (vault.prune.size) copy.vaultTombs = Array.from(vault.prune);
+    return copy;
+  }
+
+  // An item that held a secret field and is gone now (account / pool entry deleted, snapshot restored
+  // or purged, default proxy changed) leaves a tombstone: its vault secret is deleted at the next
+  // write, even if it was removed while the vault could not be written (an outage, before the first
+  // read, or the page closed meanwhile). An item that comes back is no tombstone.
+  function trackTombs() {
+    const now = new Set(secretSlots(extras).map((s) => s.key));
+    for (const k of vault.seen) if (!now.has(k)) vault.prune.add(k);
+    for (const k of now) vault.prune.delete(k);
+    vault.seen = now;
+    if (vault.prune.size > VAULT_TOMBS_MAX) {
+      const keep = Array.from(vault.prune).slice(-VAULT_TOMBS_MAX);
+      vault.prune = new Set(keep);
+    }
+  }
+
+  function vaultEvent(level, message, extra = {}) {
     try {
-      localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(extras));
+      window.dispatchEvent(new CustomEvent("kameleo:vault", { detail: { level, message, ...extra } }));
+    } catch {}
+  }
+
+  let extras = loadExtras();
+  vault.marks = loadedMarks || new Set();
+  vault.marksKnown = loadedMarks !== null;
+  vault.prune = new Set(loadedTombs);
+  vault.seen = new Set(secretSlots(extras).map((s) => s.key));
+  for (const k of vault.seen) vault.prune.delete(k);
+  vault.legacy = collectSecrets(extras);
+  vault.legacyCount = vault.legacy.size;
+  if (!vault.legacy.size) vault.legacy = null;
+  if (qpSlotMinted) {
+    // The new slot id must survive a reload (the vault entry is written under it).
+    try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+  }
+
+  // The secret of field `field` of item `id` ("qp" slot | "acct" id | "pool" id | "pmeta" window id |
+  // "snap" id) is held in the vault but not loaded on this page yet (the vault is loading or
+  // unavailable). A field that is merely empty is not pending. Stored extras older than the marks:
+  // any empty field may be.
+  function secretPending(kind, id, field) {
+    if (vault.state === "ready") return false;
+    const key = JSON.stringify([kind, String(id || ""), field]);
+    const slot = secretSlots(extras).find((s) => s.key === key);
+    if (!slot || slotHolds(slot, slot.obj[slot.field])) return false;
+    return vault.marks.has(key) || (!vault.marksKnown && !vault.noVault);
+  }
+
+  // The default proxy's password slot of extras (null without a default proxy).
+  const qpSlotOf = (ex) => secretSlots(ex).find((s) => isQpKey(s.key) && s.field === "proxyPassword") || null;
+
+  // The default proxy's refresh URL is vaulted but not loaded here.
+  function quickRefreshPending() {
+    const qp = extras.quickPrefs;
+    if (vault.state === "ready" || !qp || typeof qp !== "object" || !String(qp.proxy || "").trim()) return false;
+    return secretPending("qp", qpSlotId(qp), "proxyRefreshUrl");
+  }
+
+  // Quick create must wait for the vault: the default proxy's password is vaulted but not loaded, or
+  // (older UI) the whole default proxy is.
+  function quickProxyPending() {
+    if (vault.state === "ready") return false;
+    const qp = extras.quickPrefs;
+    if (!qp || typeof qp !== "object") return false;
+    const px = String(qp.proxy || "").trim();
+    if (px) return secretPending("qp", qpSlotId(qp), "proxyPassword");
+    return retiredQpStripped && !vault.permanent;
+  }
+
+  // The default proxy had a saved password (marked here) that the vault, read fine, does not hold
+  // (deleted elsewhere, the engine's data reset, or saved while the vault could not be written and
+  // the page closed): quick create must not post the proxy without it.
+  function quickProxyLost() {
+    if (vault.state !== "ready" || !vault.qpLostKey) return false;
+    const s = qpSlotOf(extras);
+    return Boolean(s) && s.key === vault.qpLostKey && !slotHolds(s, s.obj[s.field]);
+  }
+
+  // Whether the default proxy had a saved password (loaded, not loaded yet, or lost): the prefs
+  // dialog must not drop it silently when its endpoint is edited.
+  function quickProxyHadPassword() {
+    const s = qpSlotOf(extras);
+    if (!s) return false;
+    return slotHolds(s, s.obj[s.field]) || quickProxyPending() || quickProxyLost();
+  }
+
+  // Waits for the vault read in flight, or reads it again after a passing outage (not when the engine
+  // has no vault at all). Resolves with the state.
+  async function ensureVault() {
+    if (vault.state === "ready") return vault.state;
+    if (vault.loadPromise) { await vault.loadPromise; return vault.state; }
+    if (vault.state === "idle" || (vault.state === "unavailable" && !vault.permanent)) {
+      vault.retryAt = 0;
+      await initVault();
+    }
+    return vault.state;
+  }
+
+  // `sync` false: localStorage only (the caller writes the vault itself).
+  function saveExtras(sync = true) {
+    let ok = true;
+    try {
+      localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras)));
       localStorage.setItem("km_theme", extras.theme || "light");
       localStorage.setItem("km_favorites", JSON.stringify(extras.favorites || []));
-      return true;
     } catch (e) {
       const msg = e?.name === "QuotaExceededError"
         ? "浏览器本地存储空间已满 (QuotaExceededError)，请清理回收站或缓存后重试"
@@ -915,10 +1378,17 @@
       try {
         window.dispatchEvent(new CustomEvent("kameleo:storage-error", { detail: { message: msg, error: e } }));
       } catch {}
-      return false;
+      ok = false;
     }
+    if (sync) scheduleVaultSync();
+    return ok;
   }
 
+  // A GET the engine does not answer within GET_TIMEOUT_MS fails with err.timeout = true (and is
+  // aborted, which frees its connection): a hung engine then shows up as a failed refresh (offline
+  // state, the 5s poll goes on) instead of holding the poll and the browser's connections for good.
+  // Writes have no deadline (a start or a kernel install can legitimately take long).
+  const GET_TIMEOUT_MS = 10000;
   async function apiFetch(path, opts = {}) {
     const headers = opts.headers ? { ...opts.headers } : {};
     if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
@@ -928,19 +1398,366 @@
       fetchOpts.body = JSON.stringify(opts.json);
       delete fetchOpts.json;
     }
-    const resp = await fetch(path, fetchOpts);
-    const text = await resp.text();
+    let timer = 0;
+    let deadline = null;
+    if (String(opts.method || "GET").toUpperCase() === "GET" && !opts.signal) {
+      const ctl = new AbortController();
+      fetchOpts.signal = ctl.signal;
+      // Raced as well as aborted: a fetch that ignores the abort still fails on time.
+      deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`引擎 ${GET_TIMEOUT_MS / 1000} 秒内无响应`);
+          err.timeout = true;
+          reject(err);
+          ctl.abort();
+        }, GET_TIMEOUT_MS);
+      });
+    }
+    const timed = (p) => (deadline ? Promise.race([p, deadline]) : p);
+    let resp, text;
+    try {
+      resp = await timed(fetch(path, fetchOpts));
+      text = await timed(resp.text());
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     let data = null;
     try {
       data = JSON.parse(text);
     } catch {
       data = text;
     }
-    if (!resp.ok) throw new Error((data && data.error) || resp.statusText || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+      // The engine's own error text (`{"error": "..."}`) is the message; status and body ride along
+      // (additive) so callers can tell a 409 (running / conflict) from a 404 or a 500.
+      const err = new Error((data && typeof data === "object" && typeof data.error === "string" && data.error) || resp.statusText || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
+    }
     return data;
   }
 
-  async function init() { return "live"; }
+  // ---- Secrets vault sync ---------------------------------------------------------------------
+  function parseVaultData(data) {
+    const known = new Map();
+    const foreign = Object.create(null);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      for (const k of Object.keys(data)) {
+        if (k === VAULT_NS) continue;
+        safeSetProp(foreign, k, data[k]);
+      }
+      const ours = data[VAULT_NS];
+      if (ours && typeof ours === "object" && Array.isArray(ours.entries)) {
+        for (const e of ours.entries) {
+          if (Array.isArray(e) && e.length === 2 && typeof e[0] === "string" && typeof e[1] === "string" && e[1]) known.set(e[0], e[1]);
+        }
+      }
+    }
+    return { known, foreign };
+  }
+
+  function buildVaultData(entries) {
+    const data = Object.create(null);
+    for (const k of Object.keys(vault.foreign)) safeSetProp(data, k, vault.foreign[k]);
+    safeSetProp(data, VAULT_NS, { schema: VAULT_SCHEMA, entries: Array.from(entries.entries()) });
+    return data;
+  }
+
+  // What the vault should hold now: what it holds, with this page's items written over it (a field
+  // emptied here, an item removed here since the last sync or a tombstone, or a retired key is
+  // deleted; items this page never had, e.g. another browser's, are kept).
+  function nextVaultEntries() {
+    trackTombs();
+    const local = collectSecrets(extras);
+    const slots = new Set(secretSlots(extras).map((s) => s.key));
+    const tombs = new Set(vault.prune);
+    const next = new Map(vault.known);
+    for (const k of Array.from(next.keys())) {
+      if (slots.has(k)) {
+        if (!local.has(k)) next.delete(k);
+      } else if (vault.localSlots.has(k) || tombs.has(k) || k === RETIRED_QP_KEY || vault.retire.has(k)) {
+        next.delete(k);
+      }
+    }
+    for (const [k, v] of local) next.set(k, v);
+    return { next, local, slots, tombs };
+  }
+
+  // Writes the extras copy again when the marks changed (or became known), so a later page load
+  // knows which fields hold a secret.
+  function persistMarks() {
+    const before = vault.marksKnown ? JSON.stringify(Array.from(vault.marks).sort()) : "";
+    const after = JSON.stringify(Array.from(currentMarks(extras)).sort());
+    if (before === after) return;
+    try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+  }
+
+  function markVaultSynced(local, slots, tombs) {
+    vault.localSlots = slots;
+    vault.syncedSig = secretsSig(local);
+    vault.conflicts = 0;
+    if (vault.conflictTimer) { clearTimeout(vault.conflictTimer); vault.conflictTimer = 0; }
+    // The tombstones this write applied are done (the stored copy drops them at its next write; one
+    // left there meanwhile only deletes a key that is already gone).
+    for (const k of tombs || []) vault.prune.delete(k);
+    vault.retire.clear(); // written without them (or they were gone already)
+    if (vault.legacy) {
+      // Plaintext left by an older UI is dropped from localStorage key by key once the vault holds
+      // the field's current value (that plaintext, a newer value typed here, or its removal).
+      for (const [k, v] of Array.from(vault.legacy.entries())) {
+        if (vault.known.get(k) === v || !local.has(k) || local.get(k) !== v) vault.legacy.delete(k);
+      }
+      if (!vault.legacy.size) {
+        vault.legacy = null;
+        try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+        vaultEvent("migrated", `已将 ${vault.legacyCount} 项密码 / 2FA 密钥 / 代理刷新 URL 移入引擎加密存储，浏览器本地存储中的明文已删除`, { count: vault.legacyCount });
+      } else {
+        try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+      }
+    }
+  }
+
+  // 409 on a write: another page wrote the vault after `base` (what it held at this page's last
+  // read or write; vault.known is now the vault's current content). Three-way merge per key: a field
+  // changed here since then keeps this page's value (or its removal); a field not changed here takes
+  // the vault's current value (or its removal), in memory too; an item removed here (or a tombstone) is
+  // deleted only if nobody changed its secret meanwhile.
+  function mergeAfterConflict(base) {
+    const server = vault.known;
+    let changed = 0;
+    for (const s of secretSlots(extras)) {
+      const cur = s.obj[s.field];
+      const L = slotHolds(s, cur) ? cur : undefined;
+      if (L !== base.get(s.key)) continue;
+      const S = server.get(s.key);
+      if (S === L) continue;
+      s.obj[s.field] = S === undefined ? "" : S;
+      changed++;
+    }
+    for (const k of Array.from(vault.localSlots)) if (server.get(k) !== base.get(k)) vault.localSlots.delete(k);
+    for (const k of Array.from(vault.prune)) if (server.get(k) !== base.get(k)) vault.prune.delete(k);
+    if (changed) vaultEvent("changed", "", { count: changed });
+  }
+
+  // After the one immediate re-try, a write that still conflicts is tried again after a growing
+  // pause (re-read and merged each time), a few times at most.
+  function retryAfterConflict() {
+    vault.conflicts += 1;
+    if (vault.conflicts > VAULT_CONFLICT_MAX) {
+      vault.conflicts = 0;
+      vaultEvent("err", "加密存储多次被其他页面同时修改，本次修改的密码暂存在本页内存中、尚未保存；请关闭其他 Kameleo 页面后重新保存");
+      return;
+    }
+    if (vault.conflicts === 1) vaultEvent("warn", "加密存储被其他页面同时修改，稍后自动重试保存");
+    const delay = Math.min(60000, 2000 * 2 ** (vault.conflicts - 1)) + Math.floor(Math.random() * 1500);
+    if (vault.conflictTimer) clearTimeout(vault.conflictTimer);
+    vault.conflictTimer = setTimeout(() => {
+      vault.conflictTimer = 0;
+      pushVault().catch((e) => vaultUnavailable(e));
+    }, delay);
+  }
+
+  // A key an earlier build wrote (the whole quick-create proxy string) fills the split fields.
+  function adoptRetired() {
+    retiredQpStripped = false;
+    const old = vault.known.get(RETIRED_QP_KEY);
+    const qp = extras.quickPrefs;
+    if (!old || !qp || typeof qp !== "object" || qp.proxyPassword) return;
+    const sp = splitProxyPassword(old);
+    if (sp.password && (!qp.proxy || qp.proxy === sp.text)) {
+      qp.proxy = sp.text;
+      qp.proxyPassword = sp.password;
+      if (sp.refreshUrl && !qp.proxyRefreshUrl) qp.proxyRefreshUrl = sp.refreshUrl;
+    }
+  }
+
+  // An earlier build's endpoint-only key fills this browser's empty slot for the same endpoint (read
+  // only: the key stays for any other browser that still uses it). So does this browser's own key
+  // from the build that kept the refresh URL in the endpoint text (qpLegacyText); that one is then
+  // deleted (retire).
+  function adoptEndpointQp() {
+    const qp = extras.quickPrefs;
+    if (!qp || typeof qp !== "object" || !String(qp.proxy || "").trim()) return;
+    const legacy = qpLegacyText && splitProxyPassword(qpLegacyText).text === String(qp.proxy).trim() ? qpLegacyText : "";
+    const oldSlot = legacy && QP_SLOT_RE.test(String(qp.pwSlot || "")) ? JSON.stringify(["qp", qpSlotId({ pwSlot: qp.pwSlot, proxy: legacy }), "proxyPassword"]) : "";
+    if (oldSlot && vault.known.has(oldSlot)) vault.retire.add(oldSlot);
+    if (qp.proxyPassword) return;
+    const keys = [qpEndpointKey(qp)];
+    if (oldSlot) keys.unshift(oldSlot);
+    if (legacy) keys.push(qpEndpointKey({ proxy: legacy }));
+    for (const k of keys) {
+      const v = vault.known.get(k);
+      if (typeof v === "string" && v) { qp.proxyPassword = v; return; }
+    }
+  }
+
+  // `known`: only fields known to hold a vaulted secret (not every empty field of older extras; an
+  // engine with no vault at all can only hold what an earlier engine saved, i.e. marked fields).
+  function anySecretPending(known = false) {
+    const loose = !known && !vault.noVault;
+    if (loose && retiredQpStripped && !String(extras.quickPrefs?.proxy || "").trim()) return true;
+    return secretSlots(extras).some((s) => !slotHolds(s, s.obj[s.field]) && (vault.marks.has(s.key) || (loose && !vault.marksKnown)));
+  }
+
+  function vaultUnavailable(e) {
+    const wasReady = vault.state === "ready";
+    vault.state = "unavailable";
+    const st = Number(e && e.status) || 0;
+    const denied = st === 401 || st === 403;
+    const permanent = denied || st === 404 || st === 405 || st === 501;
+    vault.permanent = permanent;
+    vault.noVault = permanent && !denied; // the engine has no vault (an older build)
+    vault.retryAt = permanent ? 0 : Date.now() + VAULT_RETRY_MS;
+    // A passing outage: read the vault again later even if nothing is saved meanwhile (the secrets
+    // this page lacks come back then).
+    if (!permanent && !vault.retryTimer) {
+      vault.retryTimer = setTimeout(() => {
+        vault.retryTimer = 0;
+        if (vault.state === "unavailable" && vault.retryAt) { vault.retryAt = 0; initVault(); }
+      }, VAULT_RETRY_MS);
+    }
+    if (!vault.warned) {
+      vault.warned = true;
+      const why = String((e && e.message) || "引擎无响应");
+      const reason = why.length > 60 ? `${why.slice(0, 60)}…` : why;
+      const saved = !wasReady && anySecretPending() ? "已保存的账号密码、2FA 密钥和代理密码暂时无法读取；" : "";
+      vaultEvent("warn", denied
+        ? `无权读取引擎加密存储（HTTP ${st}，令牌无效或不是同一 Windows 用户）：${saved}新填写的密码只保存在本页内存中，请刷新页面后重试`
+        : permanent
+          ? `当前引擎不支持加密存储：${saved}新填写的账号密码、2FA 密钥和代理密码只保存在本页内存中，刷新页面后需重新填写`
+          : `加密存储暂不可用（${reason}）：${saved}新填写的密码暂存在本页内存中，恢复连接后自动载入并保存`, { permanent });
+    }
+    vaultEvent("state", "");
+  }
+
+  async function fetchVault() {
+    const res = await apiFetch("/api/vault");
+    if (!res || typeof res !== "object" || !Number.isFinite(Number(res.version))) {
+      const err = new Error("加密存储返回格式无效");
+      err.status = 0;
+      throw err;
+    }
+    const parsed = parseVaultData(res.data);
+    vault.version = Number(res.version);
+    vault.known = parsed.known;
+    vault.foreign = parsed.foreign;
+    return parsed;
+  }
+
+  // One PUT of the current secrets. On 409: re-read, three-way merge, write again at once; a second
+  // 409 is re-tried later (retryAfterConflict). `quiet` (the load-time prune): a failure is not
+  // reported and not re-tried (the caller drops its deletions; the next page load tries again).
+  async function pushVault(quiet = false) {
+    if (vault.state !== "ready") return;
+    if (vault.busy) { vault.again = true; return; }
+    vault.busy = true;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { next, local, slots, tombs } = nextVaultEntries();
+        // Nothing to change (e.g. the tombstones' keys are gone already): no write.
+        if (secretsSig(next) === secretsSig(vault.known)) { markVaultSynced(local, slots, tombs); return; }
+        try {
+          const res = await apiFetch("/api/vault", { method: "PUT", json: { baseVersion: vault.version, data: buildVaultData(next) } });
+          if (Number.isFinite(Number(res?.version))) vault.version = Number(res.version);
+          vault.known = next;
+          markVaultSynced(local, slots, tombs);
+          return;
+        } catch (e) {
+          if (e.status === 409 && attempt === 0) {
+            // Another tab wrote meanwhile: read it, merge, write again.
+            const base = vault.known;
+            try { await fetchVault(); } catch (e2) { if (!quiet) vaultUnavailable(e2); return; }
+            mergeAfterConflict(base);
+            continue;
+          }
+          if (quiet) return;
+          if (e.status === 413) vaultEvent("err", "加密存储已超过 8 MiB 上限，本次修改的密码仅保存在内存中");
+          else if (e.status === 409) retryAfterConflict();
+          else if (!e.status || e.status >= 500 || e.timeout || e.status === 401 || e.status === 403) vaultUnavailable(e);
+          else vaultEvent("err", `密码保存到加密存储失败：${e.message || e}`);
+          return;
+        }
+      }
+    } finally {
+      vault.busy = false;
+      if (vault.again) { vault.again = false; scheduleVaultSync(); }
+    }
+  }
+
+  function scheduleVaultSync() {
+    if (vault.state === "unavailable") {
+      if (vault.retryAt && Date.now() >= vault.retryAt) { vault.retryAt = 0; initVault(); }
+      return;
+    }
+    if (vault.state !== "ready") return; // loading: the load merges and writes what changed meanwhile
+    if (secretsSig(collectSecrets(extras)) === vault.syncedSig && !vault.legacy && !vault.prune.size) return;
+    if (vault.timer) return;
+    vault.timer = setTimeout(() => { vault.timer = 0; pushVault().catch((e) => vaultUnavailable(e)); }, 0);
+  }
+
+  // First load (and retries after an outage): read the vault, fill the secrets this page lacks,
+  // then write back whatever is only here (the migration of old localStorage plaintext included) and
+  // drop the secrets of items that no longer exist.
+  function initVault() {
+    if (vault.loadPromise) return vault.loadPromise;
+    const wasWarned = vault.warned && vault.state === "unavailable";
+    vault.state = "loading";
+    vault.loadPromise = (async () => {
+      try {
+        await fetchVault();
+      } catch (e) {
+        vaultUnavailable(e);
+        return vault.state;
+      }
+      adoptRetired();
+      applySecrets(extras, vault.known);
+      adoptEndpointQp();
+      const qs = qpSlotOf(extras);
+      vault.qpLostKey = qs && !slotHolds(qs, qs.obj[qs.field]) && vault.marks.has(qs.key) && !vault.known.has(qs.key) ? qs.key : "";
+      vault.state = "ready";
+      vault.permanent = false;
+      vault.noVault = false;
+      await pushVault(); // writes only what differs (the migration, tombstones, changes made meanwhile)
+      persistMarks();
+      if (wasWarned && vault.state === "ready") {
+        vault.warned = false; // a later outage is reported again
+        vaultEvent("restored", "加密存储已恢复连接，已载入保存的密码和 2FA 密钥");
+      }
+      vaultEvent("ready", "");
+      return vault.state;
+    })().catch((e) => { vaultUnavailable(e); return vault.state; }).finally(() => { vault.loadPromise = null; });
+    return vault.loadPromise;
+  }
+
+  // A page closing with an unsaved secret change still sends it (keepalive; no conflict retry).
+  window.addEventListener("pagehide", () => {
+    if (vault.state !== "ready" || vault.busy) return;
+    if (secretsSig(collectSecrets(extras)) === vault.syncedSig) return;
+    try {
+      const { next } = nextVaultEntries();
+      const headers = { "Content-Type": "application/json" };
+      if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
+      fetch("/api/vault", { method: "PUT", keepalive: true, headers, body: JSON.stringify({ baseVersion: vault.version, data: buildVaultData(next) }) }).catch(() => {});
+    } catch {}
+  });
+
+  function getVaultState() {
+    return {
+      state: vault.state,
+      permanent: vault.permanent,
+      noVault: vault.noVault,
+      version: vault.version,
+      pendingMigration: Boolean(vault.legacy),
+      entries: vault.known.size,
+      pendingSecrets: vault.state === "ready" ? false : anySecretPending(),
+    };
+  }
+
+  async function init() {
+    initVault();
+    return "live";
+  }
   function getMode() { return "live"; }
 
   async function getHealth() {
@@ -955,16 +1772,238 @@
     return await apiFetch("/api/kernels/install", { method: "POST", json: { archivePath } });
   }
 
-  async function listProfiles() {
-    const res = await apiFetch("/api/profiles");
+  // --------------------------------------------------------------------------
+  // Recycle bin. Engine 2.1.2+ keeps deleted windows whole (cookies, cache, extensions) in its own
+  // bin (/api/trash). An engine without that route (GET /api/trash -> 404/405) gets the old flow:
+  // a config-only snapshot in extras.liveRecycleCache plus a permanent DELETE. Snapshots the old UI
+  // left there stay listed (仅配置快照) next to the engine's bin and restore through POST
+  // /api/profiles. The rows handed to the UI never carry proxy.password.
+  // --------------------------------------------------------------------------
+  const TRASH_CACHE_MS = 15000; // background polls re-read the bin at most this often
+  // An engine without /api/trash is asked again after this by a background poll; a read the user
+  // asked for (recycle tab, refresh, a delete) asks again after TRASH_CACHE_MS, so one 404 while
+  // the engine restarts does not leave the old-engine wording up for long.
+  const TRASH_REPROBE_MS = 60000;
+  const trash = {
+    mode: "unknown", // unknown | server | legacy
+    items: [], // display rows of the engine's bin
+    ids: new Set(), // their ids
+    fetchedAt: 0,
+    probedAt: 0,
+  };
+  // Every window and bin id this page's list reads returned (lower case); the load-time prune
+  // (pruneOrphanWindowSecrets) prunes nothing if one of them is missing from all of its own reads.
+  const listedIds = new Set();
+
+  function displayRow(src, kind) {
+    const row = { ...src };
+    delete row.status; // a deleted window does not run
+    if (row.proxy && typeof row.proxy === "object" && !Array.isArray(row.proxy)) {
+      row.proxy = { ...row.proxy };
+      delete row.proxy.password;
+    }
+    row.trashKind = kind;
+    return row;
+  }
+
+  function serverTrashRow(it) {
+    const prof = it.profile && typeof it.profile === "object" && !Array.isArray(it.profile) ? it.profile : {};
+    const row = displayRow(prof, "server");
+    row.id = normId(it.id);
+    row.name = typeof it.name === "string" && it.name ? it.name : (typeof prof.name === "string" ? prof.name : "");
+    row.deletedAt = typeof it.deletedAt === "string" ? it.deletedAt : "";
+    const size = Number(it.sizeBytes);
+    row.sizeBytes = it.sizeBytes !== null && it.sizeBytes !== undefined && Number.isFinite(size) && size >= 0 ? size : null;
+    return row;
+  }
+
+  async function fetchTrash() {
+    let res;
+    try {
+      res = await apiFetch("/api/trash");
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) {
+        trash.mode = "legacy";
+        trash.items = [];
+        trash.ids = new Set();
+        trash.probedAt = Date.now();
+        return trash.mode;
+      }
+      throw e;
+    }
+    if (!res || typeof res !== "object" || !Array.isArray(res.items)) {
+      // Not the bin's answer (an old engine's catch-all page): treat as no bin.
+      trash.mode = "legacy";
+      trash.items = [];
+      trash.ids = new Set();
+      trash.probedAt = Date.now();
+      return trash.mode;
+    }
+    trash.mode = "server";
+    trash.items = res.items
+      .filter((it) => it && typeof it === "object" && typeof it.id === "string" && it.id)
+      .map(serverTrashRow);
+    trash.ids = new Set(trash.items.map((x) => x.id));
+    trash.ids.forEach((id) => listedIds.add(id));
+    trash.fetchedAt = Date.now();
+    return trash.mode;
+  }
+
+  async function ensureTrashMode() {
+    if (trash.mode === "unknown") await fetchTrash();
+    return trash.mode;
+  }
+
+  // Before a delete: the irreversible legacy path (config snapshot + permanent DELETE) is taken only
+  // when the engine says right now that it has no bin (404/405), never on a remembered answer (one
+  // 404 while the engine restarts must not turn every later delete permanent). A failed probe aborts.
+  async function trashModeForDelete() {
+    if (trash.mode !== "server") await fetchTrash();
+    return trash.mode;
+  }
+
+  function legacyCache() {
+    extras.liveRecycleCache = Array.isArray(extras.liveRecycleCache) ? extras.liveRecycleCache : [];
+    return extras.liveRecycleCache;
+  }
+
+  // A legacy snapshot of this id that is not also in the engine's bin (the engine's copy wins).
+  function legacyIndex(id) {
+    const key = normId(id);
+    if (!key || trash.ids.has(key)) return -1;
+    return legacyCache().findIndex((x) => x && normId(x.id) === key);
+  }
+
+  function currentRecycleBin() {
+    const legacy = legacyCache()
+      .filter((s) => s && typeof s.id === "string" && s.id && !trash.ids.has(normId(s.id)))
+      .map((s) => {
+        const row = displayRow(s, "legacy");
+        row.deletedAt = typeof s.deletedAt === "string" ? s.deletedAt : "";
+        row.sizeBytes = null;
+        return row;
+      });
+    const t = (r) => { const v = Date.parse(r.deletedAt || ""); return Number.isFinite(v) ? v : 0; };
+    return [...trash.items, ...legacy].sort((a, b) => t(b) - t(a));
+  }
+
+  // opts.trash: "cached" (background poll) re-reads the engine's bin only when the last read is older
+  // than TRASH_CACHE_MS; anything else re-reads it. A failed bin read never fails the window list.
+  async function listProfiles(opts = {}) {
+    const now = Date.now();
+    const wantTrash = trash.mode === "legacy"
+      ? now - trash.probedAt > (opts.trash === "cached" ? TRASH_REPROBE_MS : TRASH_CACHE_MS)
+      : trash.mode === "unknown" || opts.trash !== "cached" || now - trash.fetchedAt > TRASH_CACHE_MS;
+    const [res] = await Promise.all([
+      apiFetch("/api/profiles"),
+      wantTrash ? fetchTrash().catch(() => null) : null,
+    ]);
     const rawFolders = Array.isArray(res.folders) ? res.folders : [];
     const customFolders = Array.isArray(extras.customFolders) ? extras.customFolders : [];
     const folders = Array.from(new Set([...rawFolders, ...customFolders])).filter(Boolean);
+    const profiles = Array.isArray(res.profiles) ? res.profiles : [];
+    profiles.forEach((p) => { const id = p && typeof p === "object" ? normId(p.id) : ""; if (id) listedIds.add(id); });
     return {
-      profiles: Array.isArray(res.profiles) ? res.profiles : [],
+      profiles,
       folders,
-      recycleBin: Array.isArray(extras.liveRecycleCache) ? extras.liveRecycleCache : [],
+      recycleBin: currentRecycleBin(),
+      trashMode: trash.mode,
     };
+  }
+
+  function getTrashMode() {
+    return trash.mode;
+  }
+
+  // Asks the engine again whether it has a bin (before wording a delete prompt for an old engine);
+  // a failed read keeps the last answer.
+  async function refreshTrashMode() {
+    try { await fetchTrash(); } catch {}
+    return trash.mode;
+  }
+
+  // A window removed outside this UI (POST /api/profiles/{id}/trash then DELETE /api/trash/{id}, or
+  // DELETE /api/profiles/{id}: a script, another browser) leaves its rotation URL (which may carry a
+  // provider API key) in the vault; only this UI's own purge drops it (forgetPurgedWindows). Once per
+  // page load the entries of windows that exist nowhere any more go:
+  // - candidates: the "pmeta" keys of the vault as read before the window lists below (a window's key
+  //   is written only after the window was created, so each candidate's window existed by then);
+  // - kept: every id in a legacy snapshot or in any of these reads: the bin, the window list, the bin
+  //   again, and (only if a candidate is left) the same three again PRUNE_RECHECK_MS later (ids
+  //   compared lower-cased, as the engine keeps them). The reads are not one snapshot: a window moved
+  //   to the bin and back between two of them is in none of a pass, so a live window is lost only if a
+  //   script times such double moves in both passes, on a window this page had not listed yet;
+  // - no prune at all unless the vault is loaded and every read comes from the real API (an error, an
+  //   engine without /api/trash, an empty window list or an odd answer stops it), nor if a window or bin
+  //   id this page has listed (listedIds) is in none of the reads (a list cut short, a window moved or
+  //   removed meanwhile: the next load tries again), nor for a key changed since the snapshot;
+  // - `forget(ids)` drops those windows' per-window extras here (without saving), then one quiet vault
+  //   write: a 409 re-reads and deletes only the keys nobody changed meanwhile (others' new entries are
+  //   kept); a failure is not reported and its deletions are dropped (the next load tries again).
+  // Resolves with the number of vault entries deleted.
+  const PRUNE_RECHECK_MS = 2000;
+  async function pruneOrphanWindowSecrets(forget) {
+    try {
+      if (vault.loadPromise) await vault.loadPromise;
+      if (vault.state !== "ready") return 0;
+      const snap = new Map(); // vault key -> [window id (lower case), value]
+      for (const [k, v] of vault.known) {
+        let p = null;
+        try { p = JSON.parse(k); } catch {}
+        if (Array.isArray(p) && p.length === 3 && p[0] === "pmeta" && normId(p[1])) snap.set(k, [normId(p[1]), v]);
+      }
+      if (!snap.size) return 0;
+      const known = new Set();
+      const addIds = (list) => {
+        for (const it of list) {
+          const id = it && typeof it === "object" ? normId(it.id) : "";
+          if (!id) throw new Error("row without id");
+          known.add(id);
+        }
+      };
+      const addLegacy = () => legacyCache().forEach((s) => { const id = s && typeof s === "object" ? normId(s.id) : ""; if (id) known.add(id); });
+      const readBin = async () => {
+        const r = await apiFetch("/api/trash");
+        if (!r || typeof r !== "object" || !Array.isArray(r.items)) throw new Error("no bin");
+        addIds(r.items);
+      };
+      const readAll = async () => {
+        addLegacy();
+        await readBin();
+        const res = await apiFetch("/api/profiles");
+        if (!res || typeof res !== "object" || !Array.isArray(res.profiles) || !res.profiles.length) throw new Error("no window list");
+        addIds(res.profiles);
+        await readBin();
+        addLegacy();
+      };
+      await readAll();
+      if (Array.from(snap.values()).every(([id]) => known.has(id))) return 0;
+      await new Promise((resolve) => setTimeout(resolve, PRUNE_RECHECK_MS));
+      await readAll();
+      // Synchronous from here up to the write (nothing else of this page runs in between).
+      for (const id of listedIds) if (!known.has(id)) return 0;
+      if (vault.state !== "ready" || vault.busy) return 0;
+      const keys = [];
+      const ids = new Set();
+      for (const [k, [id, v]] of snap) {
+        if (known.has(id) || vault.known.get(k) !== v) continue;
+        keys.push(k);
+        ids.add(id);
+      }
+      if (!keys.length) return 0;
+      forget(Array.from(ids));
+      keys.forEach((k) => vault.prune.add(k));
+      try {
+        await pushVault(true);
+      } finally {
+        // Written or not, no later write of this page carries these deletions.
+        keys.forEach((k) => { vault.prune.delete(k); vault.localSlots.delete(k); });
+        saveExtras(false);
+      }
+      return keys.filter((k) => !vault.known.has(k)).length;
+    } catch {
+      return 0;
+    }
   }
 
   async function getProfile(id) {
@@ -975,12 +2014,65 @@
     return await apiFetch("/api/profiles", { method: "POST", json: payload });
   }
 
+  // The organisational fields a PUT may change while the window runs (or is being opened / closed):
+  // a body with only these goes through on a running window; anything else gets a 409 there.
+  const META_FIELDS = Object.freeze(["name", "notes", "tags", "folder"]);
+  function isMetaOnlyPatch(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined);
+    return keys.length > 0 && keys.every((k) => META_FIELDS.includes(k));
+  }
+  // A 409 on a profile PUT: a full update means the window is running, starting or busy; a
+  // metadata-only one that another change of the same window is still in progress. One Chinese
+  // message each for every caller (status 409 stays; the engine's own text is kept on
+  // engineMessage; runLocked says which case it was).
+  const PROFILE_RUN_LOCK_MSG = "窗口运行中，请先关闭窗口";
+  const PROFILE_BUSY_MSG = "窗口正在进行其他操作，请稍后再试";
   async function updateProfile(id, payload) {
-    return await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "PUT", json: payload });
+    try {
+      return await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "PUT", json: payload });
+    } catch (e) {
+      if (e && e.status === 409) {
+        const meta = isMetaOnlyPatch(payload);
+        e.engineMessage = e.message;
+        e.message = meta ? PROFILE_BUSY_MSG : PROFILE_RUN_LOCK_MSG;
+        e.runLocked = !meta;
+      }
+      throw e;
+    }
   }
 
-  async function patchProfileQuick(id, patch) {
+  // Quick patches of one profile run one after another: each GET sees the previous PUT, so two quick
+  // edits in flight for one window (tag + tag, note + tag, rename + tag) never overwrite each other.
+  // `patch` is an object, or (additive) a function of the fresh profile returning the object, e.g.
+  // to toggle one tag on the current set instead of writing a set computed from stale list data.
+  const quickPatchChains = new Map();
+  function metaBody(patch) {
+    const out = {};
+    META_FIELDS.forEach((k) => { if (patch[k] !== undefined) out[k] = patch[k]; });
+    return out;
+  }
+  function patchProfileQuick(id, patch) {
+    const key = String(id);
+    const prev = quickPatchChains.get(key) || Promise.resolve();
+    const run = prev.then(() => patchProfileQuickNow(id, patch));
+    const tail = run.catch(() => {});
+    quickPatchChains.set(key, tail);
+    tail.then(() => { if (quickPatchChains.get(key) === tail) quickPatchChains.delete(key); });
+    return run;
+  }
+
+  // A metadata-only patch (name / notes / tags / folder) is sent as just those fields: the engine keeps
+  // everything else as stored (same result as the full body on a stopped window, checked live), and
+  // it is the one write a running / starting / stopping window accepts. Any other patch sends the
+  // whole profile merged with it, as before (refused with a 409 while the window runs).
+  async function patchProfileQuickNow(id, patchArg) {
+    if (typeof patchArg !== "function" && isMetaOnlyPatch(patchArg)) {
+      return await updateProfile(id, metaBody(patchArg));
+    }
     const full = await getProfile(id);
+    const patch = typeof patchArg === "function" ? (patchArg(full) || {}) : (patchArg || {});
+    if (isMetaOnlyPatch(patch)) return await updateProfile(id, metaBody(patch));
     const merged = {
       name: patch.name !== undefined ? patch.name : full.name,
       folder: patch.folder !== undefined ? patch.folder : (full.folder || "Default"),
@@ -994,34 +2086,100 @@
     return await updateProfile(id, merged);
   }
 
-  async function moveToRecycle(id) {
+  // Old engines only (no /api/trash): a config snapshot, then the permanent DELETE. Nothing is
+  // deleted when the snapshot cannot be read. No cap: every snapshot is kept.
+  async function legacyMoveToRecycle(id) {
     let snapshot = null;
     try {
       snapshot = await getProfile(id);
     } catch (e) {
-      throw new Error(`无法获取配置快照，已中止删除以防止无法恢复：${e.message || e}`);
+      const err = new Error(`无法获取配置快照，已中止删除以防止无法恢复：${e.message || e}`);
+      err.status = e.status;
+      throw err;
     }
     if (!snapshot || typeof snapshot !== "object" || !snapshot.id) {
       throw new Error("配置快照无效，已中止删除以防止无法恢复");
     }
-    await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
-    extras.liveRecycleCache = Array.isArray(extras.liveRecycleCache) ? extras.liveRecycleCache : [];
-    extras.liveRecycleCache.unshift({ ...snapshot, deletedAt: new Date().toISOString() });
-    extras.liveRecycleCache = extras.liveRecycleCache.slice(0, 50);
+    const res = await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const snap = { ...snapshot, id: normId(snapshot.id), deletedAt: new Date().toISOString() };
+    delete snap.status;
+    legacyCache().unshift(snap);
     saveExtras();
-    return { ok: true };
+    return { ok: true, trashed: true, legacy: true, id: snap.id, deletedAt: snap.deletedAt, cleanupPending: Boolean(res && res.cleanupPending) };
+  }
+
+  // Delete = move to the engine's recycle bin (the window keeps its data). Throws on any failure
+  // (409: the window is running / starting / busy; 404: gone), so nothing is lost.
+  async function moveToRecycle(id) {
+    if ((await trashModeForDelete()) === "legacy") return legacyMoveToRecycle(id);
+    const res = await apiFetch(`/api/profiles/${encodeURIComponent(id)}/trash`, { method: "POST" });
+    trash.fetchedAt = 0;
+    return { ok: true, trashed: true, id: normId(res?.id || id), deletedAt: typeof res?.deletedAt === "string" ? res.deletedAt : "" };
+  }
+
+  // One result per id: { id, ok, status, error, cleanupPending }. A request that fails as a whole
+  // marks each of its ids failed with that status.
+  function perIdResults(ids, raw, okKey) {
+    const byId = new Map();
+    (Array.isArray(raw) ? raw : []).forEach((r) => {
+      if (r && typeof r === "object" && typeof r.id === "string") byId.set(normId(r.id), r);
+    });
+    return ids.map((id) => {
+      const r = byId.get(normId(id));
+      if (!r) return { id, ok: false, status: 0, error: "引擎未返回该窗口的处理结果" };
+      return { id, ok: r[okKey] === true, status: Number(r.status) || 0, error: typeof r.error === "string" ? r.error : "" };
+    });
+  }
+
+  async function moveManyToRecycle(idsIn) {
+    const ids = Array.from(new Set((Array.isArray(idsIn) ? idsIn : []).map(String).filter(Boolean)));
+    const out = [];
+    if ((await trashModeForDelete()) === "legacy") {
+      for (const id of ids) {
+        try {
+          const r = await legacyMoveToRecycle(id);
+          out.push({ id, ok: true, status: 200, error: "", legacy: true, cleanupPending: r.cleanupPending });
+        } catch (e) {
+          out.push({ id, ok: false, status: e.status || 0, error: e.message || String(e) });
+        }
+      }
+      return { results: out };
+    }
+    for (let i = 0; i < ids.length; i += 1000) {
+      const chunk = ids.slice(i, i + 1000);
+      try {
+        const res = await apiFetch("/api/profiles/trash", { method: "POST", json: { ids: chunk } });
+        out.push(...perIdResults(chunk, res?.results, "trashed"));
+      } catch (e) {
+        chunk.forEach((id) => out.push({ id, ok: false, status: e.status || 0, error: e.message || String(e) }));
+      }
+    }
+    trash.fetchedAt = 0;
+    return { results: out };
   }
 
   const restoringRecycleIds = new Set();
 
-  async function restoreFromRecycle(id) {
-    if (restoringRecycleIds.has(id)) {
-      throw new Error("该快照正在恢复中，请勿重复操作");
-    }
-    extras.liveRecycleCache = Array.isArray(extras.liveRecycleCache) ? extras.liveRecycleCache : [];
-    const idx = extras.liveRecycleCache.findIndex((x) => x.id === id);
+  async function legacyRestore(id) {
+    const key = normId(id);
+    const idx = legacyIndex(key);
     if (idx < 0) throw new Error("回收站中未找到该快照");
-    const item = extras.liveRecycleCache[idx];
+    let item = legacyCache()[idx];
+    // The snapshot's proxy password lives in the vault: while it is not loaded the window would be
+    // re-created without it, so the restore waits for the vault and otherwise keeps the snapshot.
+    const px = item.proxy && typeof item.proxy === "object" ? item.proxy : null;
+    const hasProxy = px && String(px.scheme || "none").toLowerCase() !== "none" && String(px.host || "").trim();
+    if (hasProxy && !px.password && secretPending("snap", key, "password")) {
+      await ensureVault();
+      const again = legacyIndex(key);
+      if (again < 0) throw new Error("回收站中未找到该快照");
+      item = legacyCache()[again];
+      if (secretPending("snap", key, "password")) {
+        const err = new Error("加密存储不可用，暂时无法读取快照的代理密码，已保留快照，请稍后重试");
+        err.status = 503;
+        throw err;
+      }
+    }
     const payload = {
       name: item.name || "Restored",
       folder: item.folder || "Default",
@@ -1032,31 +2190,116 @@
       proxy: item.proxy,
       browserSettings: item.browserSettings,
     };
-    restoringRecycleIds.add(id);
+    // Only splice & persist AFTER createProfile succeeds so failed restores never lose snapshots!
+    const created = await createProfile(payload);
+    const cache = legacyCache();
+    const curIdx = cache.findIndex((x) => x && normId(x.id) === key);
+    if (curIdx >= 0) {
+      cache.splice(curIdx, 1);
+      saveExtras();
+    }
+    return created;
+  }
+
+  // Restore: the engine's bin gives the window back as it was (same id, cookies, cache); a legacy
+  // snapshot is re-created from its config. Throws on failure; the item then stays in the bin.
+  async function restoreFromRecycle(id) {
+    const key = normId(id);
+    if (!key) throw new Error("回收站中未找到该窗口");
+    if (restoringRecycleIds.has(key)) {
+      throw new Error("该窗口正在恢复中，请勿重复操作");
+    }
+    restoringRecycleIds.add(key);
     try {
-      // Only splice & persist AFTER createProfile succeeds so failed restores never lose snapshots!
-      const created = await createProfile(payload);
-      const curIdx = extras.liveRecycleCache.findIndex((x) => x.id === id);
-      if (curIdx >= 0) {
-        extras.liveRecycleCache.splice(curIdx, 1);
-        saveExtras();
-      }
-      return created;
+      if (legacyIndex(key) >= 0) return await legacyRestore(key);
+      if ((await ensureTrashMode()) === "legacy") throw new Error("回收站中未找到该快照");
+      const res = await apiFetch(`/api/trash/${encodeURIComponent(key)}/restore`, { method: "POST" });
+      trash.fetchedAt = 0;
+      trash.ids.delete(key);
+      trash.items = trash.items.filter((x) => x.id !== key);
+      return res && typeof res.profile === "object" && res.profile ? res.profile : { id: key, restored: true };
     } finally {
-      restoringRecycleIds.delete(id);
+      restoringRecycleIds.delete(key);
     }
   }
 
-  async function purgeFromRecycle(id) {
-    extras.liveRecycleCache = (extras.liveRecycleCache || []).filter((x) => x.id !== id);
-    saveExtras();
-    return { ok: true };
+  async function restoreManyFromRecycle(idsIn) {
+    const ids = Array.from(new Set((Array.isArray(idsIn) ? idsIn : []).map(normId).filter(Boolean)));
+    const out = [];
+    const legacyIds = ids.filter((id) => legacyIndex(id) >= 0);
+    const serverIds = ids.filter((id) => !legacyIds.includes(id));
+    for (const id of legacyIds) {
+      try { await legacyRestore(id); out.push({ id, ok: true, status: 200, error: "" }); }
+      catch (e) { out.push({ id, ok: false, status: e.status || 0, error: e.message || String(e) }); }
+    }
+    if (serverIds.length) {
+      let mode = trash.mode;
+      try { mode = await ensureTrashMode(); } catch {}
+      if (mode === "legacy") {
+        serverIds.forEach((id) => out.push({ id, ok: false, status: 404, error: "回收站中未找到该快照" }));
+      } else {
+        for (let i = 0; i < serverIds.length; i += 1000) {
+          const chunk = serverIds.slice(i, i + 1000);
+          try {
+            const res = await apiFetch("/api/trash/restore", { method: "POST", json: { ids: chunk } });
+            out.push(...perIdResults(chunk, res?.results, "restored"));
+          } catch (e) {
+            chunk.forEach((id) => out.push({ id, ok: false, status: e.status || 0, error: e.message || String(e) }));
+          }
+        }
+        trash.fetchedAt = 0;
+      }
+    }
+    return { results: out };
   }
 
-  async function emptyRecycleBin() {
-    extras.liveRecycleCache = [];
-    saveExtras();
-    return { ok: true };
+  // Permanent delete of one item: { ok, purged, cleanupPending } (cleanupPending: some files of the
+  // window directory could not be removed yet; the engine finishes later).
+  async function purgeFromRecycle(id) {
+    const key = normId(id);
+    const idx = legacyIndex(key);
+    if (idx >= 0) {
+      legacyCache().splice(idx, 1);
+      saveExtras();
+      return { ok: true, purged: true, legacy: true, cleanupPending: false };
+    }
+    if ((await ensureTrashMode()) === "legacy") throw new Error("回收站中未找到该快照");
+    const res = await apiFetch(`/api/trash/${encodeURIComponent(key)}`, { method: "DELETE" });
+    trash.fetchedAt = 0;
+    trash.ids.delete(key);
+    trash.items = trash.items.filter((x) => x.id !== key);
+    return { ok: true, purged: true, cleanupPending: Boolean(res && res.cleanupPending) };
+  }
+
+  // Empties the bin, or (olderThanDays = N) only what was deleted N or more days ago. Legacy
+  // snapshots follow the same rule by their deletedAt. { ok, purged, cleanupPending }.
+  async function emptyRecycleBin(olderThanDays = null) {
+    const days = olderThanDays === null || olderThanDays === undefined || olderThanDays === ""
+      ? null
+      : Math.max(0, Math.floor(Number(olderThanDays)) || 0);
+    let purged = 0;
+    let cleanupPending = false;
+    if ((await ensureTrashMode()) === "server") {
+      const res = await apiFetch(days === null ? "/api/trash" : `/api/trash?olderThanDays=${days}`, { method: "DELETE" });
+      purged += Number(res?.purged) || 0;
+      cleanupPending = Boolean(res?.cleanupPending);
+      trash.fetchedAt = 0;
+      if (days === null) { trash.items = []; trash.ids = new Set(); }
+    }
+    const cache = legacyCache();
+    const cutoff = days === null ? Infinity : Date.now() - days * 86400000;
+    const keep = cache.filter((s) => {
+      if (!s || days === null) return false;
+      if (trash.ids.has(normId(s.id))) return true; // shadowed by the engine's copy: not listed, not judged
+      const t = Date.parse(typeof s.deletedAt === "string" ? s.deletedAt : "");
+      return !(Number.isFinite(t) && t <= cutoff);
+    });
+    if (keep.length !== cache.length) {
+      purged += cache.length - keep.length;
+      extras.liveRecycleCache = keep;
+      saveExtras();
+    }
+    return { ok: true, purged, cleanupPending };
   }
 
   async function duplicateProfile(id) {
@@ -1200,9 +2443,23 @@
     updateProfile,
     patchProfileQuick,
     moveToRecycle,
+    moveManyToRecycle,
     restoreFromRecycle,
+    restoreManyFromRecycle,
     purgeFromRecycle,
     emptyRecycleBin,
+    getTrashMode,
+    refreshTrashMode,
+    getVaultState,
+    initVault,
+    ensureVault,
+    pruneOrphanWindowSecrets,
+    secretPending,
+    quickProxyPending,
+    quickRefreshPending,
+    quickProxyLost,
+    quickProxyHadPassword,
+    splitProxyPassword,
     duplicateProfile,
     startProfile,
     stopProfile,
@@ -1231,7 +2488,13 @@
     parseBookmarksHtml,
     getExtras: () => extras,
     reloadExtras: () => {
+      // localStorage holds no secrets: the ones known in memory / from the vault are put back.
+      const mem = collectSecrets(extras);
       extras = loadExtras();
+      if (loadedMarks) loadedMarks.forEach((k) => vault.marks.add(k));
+      loadedTombs.forEach((k) => vault.prune.add(k));
+      applySecrets(extras, mem);
+      applySecrets(extras, vault.known);
       return extras;
     },
     saveExtras,

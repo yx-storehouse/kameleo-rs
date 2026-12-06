@@ -11,43 +11,79 @@
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => Array.from(root.querySelectorAll(s));
 
-  const TAG_PALETTE = [
-    "#11a3fd", "#1dc94d", "#8b5cf6", "#f59e0b",
-    "#f04438", "#2fc5a5", "#ec4899", "#6366f1",
-  ];
-
-  // Exact 8-dot window marker palette from RoxyBrowser v4.1.4
-  const WIN_COLORS = [
-    { val: "", label: "清除颜色" },
-    { val: "#ef4444", label: "红色" },
-    { val: "#f59e0b", label: "黄色" },
-    { val: "#22c55e", label: "绿色" },
-    { val: "#38bdf8", label: "天蓝" },
-    { val: "#818cf8", label: "靛紫" },
-    { val: "#8b949e", label: "灰色" },
-    { val: "#7c3aed", label: "深紫" },
-  ];
+  // Roxy component.rainbow: the 8 colour labels, the same in every theme (the neutral grey is drawn
+  // #6a757c in dim/dark through the .is-neutral class). Used for window colours and tag colours.
+  const RAINBOW = Object.freeze([
+    { val: "#f53838", label: "红色" },
+    { val: "#fd9f12", label: "橙色" },
+    { val: "#ffdd19", label: "黄色" },
+    { val: "#1dc94d", label: "绿色" },
+    { val: "#11a3fd", label: "蓝色" },
+    { val: "#0064d6", label: "靛蓝" },
+    { val: "#9747ff", label: "紫色" },
+    { val: "#afb7bb", label: "灰色" },
+  ]);
+  const NEUTRAL_COLOR = "#afb7bb";
+  const LIGHT_COLORS = new Set(["#ffdd19"]); // a selected mark on these needs a dark check
+  const TAG_PALETTE = RAINBOW.map((c) => c.val);
+  const DEFAULT_TAG_COLOR = "#11a3fd";
+  const WIN_COLORS = [{ val: "", label: "清除颜色" }, ...RAINBOW];
+  // Colours stored by earlier versions (old window marks and old tag palette) -> nearest rainbow colour.
+  const LEGACY_COLOR_MAP = Object.freeze(Object.assign(Object.create(null), {
+    "#ef4444": "#f53838", "#f59e0b": "#fd9f12", "#22c55e": "#1dc94d", "#38bdf8": "#11a3fd",
+    "#818cf8": "#0064d6", "#8b949e": "#afb7bb", "#7c3aed": "#9747ff",
+    "#f04438": "#f53838", "#8b5cf6": "#9747ff", "#6366f1": "#0064d6",
+  }));
 
   const ALL_FOLDER = "";
-  const HEX_COLOR_RE = /^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/;
+  const PAGE_SIZE_OPTIONS = Object.freeze([5, 10, 20, 50, 100, 500]); // matches #pg-size and adapter PAGE_SIZES
+  const HEX_COLOR_RE =/^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/;
 
   const state = {
     profiles: [],
     recycleBin: [],
+    trashMode: "unknown", // the engine's recycle bin: server (/api/trash) | legacy (config snapshots) | unknown
+    recycleBusy: false,
+    recycleBusyIds: new Map(), // bin row id -> "restore" | "purge" while the engine works on it
+    runWarnShown: Object.create(null), // id -> startedAt of the run whose start warnings were shown
+    runWarnList: Object.create(null), // id -> { key, list }: this page's start answer warnings (fallback when the status has none)
     folders: [],
     kernels: [],
     health: null,
     activeNav: "windows",
     activeTab: "all",
     activeViewFilters: null,
-    sortKey: "code",
-    sortDir: "desc",
+    // Tri-state sort: "" = none (default order: 编号 newest first), else asc / desc on sortKey.
+    sortKey: "",
+    sortDir: "",
     page: 1,
-    pageSize: 20,
+    pageSize: 20, // restored from extras.pageSize in start()
     selected: new Set(),
-    lastCheckedIdx: -1,
+    anchorId: null, // Shift-range anchor (row id, never an index); reset when the view changes
+    rangeBase: null, // selection outside the current Shift range (Set); each extension replaces the range
+    rangeSel: null, // selection right after the last anchor / range step (detects changes made elsewhere)
+    lastViewSig: "",
+    pageIds: [], // row ids of the rendered page, in display order (range selection, keyboard)
+    focusRowId: null, // roving tabindex target in #profiles-tbody
+    ctxRowId: null, // row highlighted (.is-ctx) while its context menu / quick menu is open
     busyIds: new Set(),
+    busyKind: Object.create(null), // id -> "start" | "stop" while busy
+    launchErr: Object.create(null), // id -> { msg, level: "err" | "warn" } until the next start
+    launchErrId: null,
+    loaded: false, // false until the first refreshAll settles (skeleton rows meanwhile)
+    loadError: "",
+    refreshing: false,
+    refreshQueued: false,
+    refreshBtns: new Set(), // refresh buttons showing the in-flight manual refresh (owner clears them)
+    lastRefreshAt: 0,
+    sortClickBlockedUntil: 0, // a column-resize drag swallows the click that ends it
+    tipTimer: null,
+    tipAnchor: null,
+    testingAllProxies: false,
     testingProxyIds: new Set(),
+    testingPoolIds: new Set(), // proxy-pool entry ids with a 测活 in flight (proxies page)
+    legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
+    legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
     proxyLatency: Object.create(null),
     ctxId: null,
@@ -66,6 +102,8 @@
     pendingFpKey: "",
     lastProxyGeo: null,
     lastProxyGeoKey: "",
+    edGeoSyncedKey: "", // proxy sig whose 同步出口 Geo values were applied in the open editor
+    edUaBase: "", // the UA the editor last wrote itself (generated / loaded); a manual edit differs from it
     edTestSeq: 0,
     epLastGeo: null,
     epLastGeoKey: "",
@@ -78,10 +116,33 @@
     cookiePageLoadedId: "",
     popNoteId: null,
     popTagId: null,
-    popTagColor: TAG_PALETTE[0],
+    popTagColor: DEFAULT_TAG_COLOR,
+    popNoteOrig: "",
+    popNoteDrafts: Object.create(null), // id → quick-note text whose save failed after the popover closed
+    popTrigger: null, // element that opened the current popover (focus leaving to it is not a dismissal)
+    ctxIds: [], // rows the open context menu acts on: the right-clicked row, or the whole selection
+    menuReturnFocus: null, // element focused before a menu opened (keyboard users get it back)
+    menuReturnKey: null, // its { rowId, key } when it is in a list row (found again after a re-render)
+    menuKbdItem: null, // keyboard cursor (.is-focus) inside the open menu
+    filteredCount: 0, // rows in the current filtered list (batch bar "n / total")
+    editorFormSig: "", // #drawer-editor form values when it opened (backdrop-click discard guard)
+    editorLoading: 0,
+    editorTriggers: new Set(), // buttons showing .is-loading for a pending openEditor
     cmdIndex: 0,
     cmdItems: [],
+    cmdRanAt: -1e9, // performance.now() of the last palette command run by Enter (double-Enter guard)
     actionModalSubmit: null,
+    actionModalBusy: false, // #btn-ma-confirm submit in flight (re-entry guard)
+    actionModalEnter: true, // Enter in a field of #modal-action confirms (false for irreversible actions)
+    batchBusy: false, // a batch-bar action in flight (re-entry guard)
+    refreshSeq: 0, // refreshAll request order: an older snapshot never overwrites a newer one
+    appliedRefreshSeq: 0,
+    pollInFlight: false, // the 5s background poll never stacks requests
+    pollFailures: 0, // consecutive failed refreshes (2+ = engine offline banner)
+    engineOffline: false,
+    pendingRowFocus: null, // { rowId, key }: re-focus that row control once it is usable again
+    tagOverlay: Object.create(null), // id -> Map(tag -> on): quick-tag toggles still being saved
+    tagPending: Object.create(null), // id -> count of quick-tag saves in flight
     resizingCol: false,
     ttTimer: null,
     ttAnchor: null,
@@ -93,6 +154,7 @@
     savingEditor: false,
     savingEditProxy: false,
     quickCreating: false,
+    qpPwAck: "", // 快速创建偏好: the changed endpoint the user confirmed to save without a password
     acctRenderSeq: 0,
   };
 
@@ -124,6 +186,21 @@
   function safeCssColor(val, fallback = "") {
     const s = asStr(val).trim();
     return HEX_COLOR_RE.test(s) ? s : fallback;
+  }
+
+  // A stored window / tag colour as drawn now: legacy palette values map to the rainbow, and the
+  // result always goes through safeCssColor (T11).
+  function uiColor(val, fallback = "") {
+    const s = safeCssColor(val, "");
+    if (!s) return fallback;
+    return safeCssColor(safeGet(LEGACY_COLOR_MAP, s.toLowerCase(), s), fallback);
+  }
+
+  // Extra classes for a colour swatch / mark: the neutral grey turns darker in dim/dark, and a
+  // selected yellow gets a dark check.
+  function colorClasses(col) {
+    const c = asLow(col);
+    return `${c === NEUTRAL_COLOR ? " is-neutral" : ""}${LIGHT_COLORS.has(c) ? " is-light" : ""}`;
   }
 
   function safeColWidth(val, fallback = 120) {
@@ -197,27 +274,348 @@
     return { ok: true, scheme, host: A.stripHostBrackets(host), port, error: "", field: "" };
   }
 
+  // Inline field validation (Roxy: #e90c10 border and a 12px red line under the field). A field in a
+  // [scheme | host : port] combo marks the whole combo. The message goes in via textContent; editing
+  // the field (input / change), a smart-paste fill or reopening the drawer clears it.
+  function fieldErrBox(input) {
+    return input.closest(".proxy-combo") || input.closest(".sel-wrap") || input;
+  }
+
+  // Native selects (filter strip, drawers, dialogs, sub-pages) get Roxy's thin chevron instead of
+  // the bold system arrow: the <select> (same element, id and listeners) moves into a .sel-wrap
+  // that draws an inline svg chevron (no data: URI: the CSP forbids it). Idempotent.
+  const SELECT_CHEV_SVG = `<svg class="sel-chev" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`;
+  function decorateSelects(root = document) {
+    $$("select.f-select, select.input, select.seg-inline-select", root).forEach((sel) => {
+      if (!sel.parentNode || sel.parentElement?.classList.contains("sel-wrap")) return;
+      const wrap = document.createElement("span");
+      wrap.className = sel.classList.contains("input") ? "sel-wrap is-input" : "sel-wrap";
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(sel);
+      wrap.insertAdjacentHTML("beforeend", SELECT_CHEV_SVG);
+    });
+  }
+
+  // opts.soft: a hint that never blocks (amber, not the error red); opts.detail: the full text behind
+  // a short message (the note's title).
+  function setFieldError(input, msg, opts = {}) {
+    if (!input) return;
+    const box = fieldErrBox(input);
+    box.classList.add("is-invalid");
+    box.classList.toggle("is-soft", Boolean(opts.soft));
+    input.setAttribute("aria-invalid", "true");
+    let err = box.nextElementSibling;
+    if (!err || !err.classList.contains("js-field-err")) {
+      err = document.createElement("div");
+      err.className = "field-err js-field-err";
+      err.id = `${input.id || "field"}-err`;
+      box.insertAdjacentElement("afterend", err);
+    }
+    err.classList.toggle("is-soft", Boolean(opts.soft));
+    err.classList.toggle("is-clamp", Boolean(opts.clamp));
+    err.textContent = asStr(msg);
+    if (opts.detail) err.title = asStr(opts.detail); else err.removeAttribute("title");
+    input.setAttribute("aria-describedby", err.id);
+  }
+
+  function clearFieldError(el) {
+    if (!el) return;
+    const box = fieldErrBox(el);
+    box.classList.remove("is-invalid", "is-soft");
+    const fields = box.matches("input, select, textarea") ? [box] : $$("input, select, textarea", box);
+    fields.forEach((f) => {
+      if (f.getAttribute("aria-invalid") === "true") f.removeAttribute("aria-invalid");
+      if (/-err$/.test(f.getAttribute("aria-describedby") || "")) f.removeAttribute("aria-describedby");
+    });
+    const err = box.nextElementSibling;
+    if (err && err.classList.contains("js-field-err")) err.remove();
+  }
+
+  function clearFieldErrors(scope) {
+    if (scope) $$(".is-invalid", scope).forEach(clearFieldError);
+  }
+
+  // Timezone field: a soft client hint only (the browser's zone list can be older than the
+  // engine's own table, which decides; saving is never blocked). Intl.DateTimeFormat accepts
+  // every IANA name and alias the browser knows, case-insensitively.
+  function tzLooksValid(v) {
+    const s = asStr(v).trim();
+    if (!s) return true;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: s });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function hintEditorTimezone() {
+    const el = $("#f-timezone");
+    if (!el) return;
+    const v = el.value.trim();
+    if (!v || tzLooksValid(v)) {
+      if (el.classList.contains("is-invalid")) clearFieldError(el);
+      return;
+    }
+    setFieldError(el, "不像有效的 IANA 时区名（如 Europe/Berlin），以引擎校验为准", { soft: true });
+  }
+
+  // A 400 from the engine about an editor field (an invalid manual timezone on save, an invalid
+  // timezone for 生成指纹): a short note under the field (the engine's own text in its title), on
+  // the field's tab. Returns the short reason for the toast ("时区无效，见「高级指纹」"), or "".
+  function showEditorServerError(e) {
+    const msg = asStr(e?.message).trim();
+    if (Number(e?.status) !== 400 || !msg) return "";
+    let el = null;
+    if (/timezone/i.test(msg)) el = $("#f-timezone");
+    if (!el || !$("#drawer-editor")?.classList.contains("open")) return "";
+    const tab = el.closest(".fpane")?.dataset.fpane;
+    if (tab) {
+      $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
+      $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === tab));
+    }
+    // The engine's text is authoritative and shown as it is, after a short Chinese note saying what
+    // to enter (the note comes first, so the 2-line clamp never cuts the actionable part; all of it
+    // is in the tooltip).
+    setFieldError(el, `需为有效的 IANA 时区名（如 Europe/Berlin）。引擎：${msg}`, { detail: `引擎拒绝：不是有效的 IANA 时区名（如 Europe/Berlin）\n${msg}`, clamp: true });
+    const tabName = tab ? asStr($(`#drawer-editor .d-tab[data-ftab="${CSS.escape(tab)}"]`)?.textContent).trim() : "";
+    return `时区无效${tabName ? `（见「${tabName}」）` : ""}：${shortErr(msg, 56)}`;
+  }
+
+  // The toast for a failed editor request: short when the reason is already shown on a field.
+  function editorFailToast(prefix, e) {
+    const where = showEditorServerError(e);
+    toast(where ? `${prefix}：${where}` : `${prefix}: ${asStr(e?.message)}`, "err");
+  }
+
+  // A failed validateProxyFields() result on its form: mark the field it names.
+  function markProxyFieldError(v, ids) {
+    const el = $(`#${v.field === "port" ? ids.port : v.field === "scheme" ? ids.scheme : ids.host}`);
+    clearFieldError(el); // one message per combo, for the field at fault now
+    setFieldError(el, v.error);
+    return el;
+  }
+
   function getProfileGeo(p) {
     if (p?.status?.resolvedGeo && typeof p.status.resolvedGeo === "object") return p.status.resolvedGeo;
     const cached = safeGet(A.getExtras().proxyGeoCache, p?.id, null);
     return cached && typeof cached === "object" ? cached : null;
   }
 
-  function toast(msg, type = "ok") {
+  // The exit a proxy config leads to: scheme, host, port and username (a rotating-session username
+  // is another exit); a password-only change keeps the exit.
+  function proxyExitSig(px) {
+    return proxySig(px).split("|").slice(0, 4).join("|");
+  }
+
+  // Proxy change (another proxy, 直连): the values derived from the OLD exit go stale and are reset
+  // so the engine re-detects them from the new one (U2, UI half). A pinned WebRTC public IP is
+  // always cleared (Manual IP → Automatic 防漏: the engine prefers a stored IP over the detected
+  // exit); a manual timezone / geolocation / language is reset to automatic only when it equals what
+  // the old exit reported (同步出口 Geo wrote it), so a value the user typed by hand stays.
+  // Returns the new spoofing object, or null when nothing was derived from the old exit.
+  function resetProxyDerivedSpoofing(sp, oldGeo) {
+    if (!sp || typeof sp !== "object") return null;
+    const out = { ...sp };
+    let changed = false;
+    const wr = (sp.webrtc && typeof sp.webrtc === "object") ? sp.webrtc : null;
+    if (wr && asStr(wr.publicIp).trim()) {
+      out.webrtc = { ...wr, mode: wr.mode === "manual" ? "automatic" : (asStr(wr.mode) || "automatic"), publicIp: "" };
+      changed = true;
+    }
+    const g = (oldGeo && typeof oldGeo === "object") ? oldGeo : null;
+    if (!g) return changed ? out : null;
+    const tz = (sp.timezone && typeof sp.timezone === "object") ? sp.timezone : null;
+    if (tz && tz.mode === "manual" && asStr(g.timezone) && asStr(tz.value) === asStr(g.timezone)) {
+      out.timezone = { ...tz, mode: "automatic" };
+      changed = true;
+    }
+    const geo = (sp.geolocation && typeof sp.geolocation === "object") ? sp.geolocation : null;
+    const near = (a, b) => Number.isFinite(Number(a)) && Number.isFinite(Number(b)) && Math.abs(Number(a) - Number(b)) < 1e-3;
+    if (geo && geo.mode === "manual" && near(geo.latitude, g.latitude) && near(geo.longitude, g.longitude)) {
+      out.geolocation = { mode: "automatic" };
+      changed = true;
+    }
+    if (asStr(g.language) && asStr(sp.language) === asStr(g.language)) {
+      out.language = "automatic";
+      out.languages = "";
+      changed = true;
+    }
+    return changed ? out : null;
+  }
+
+  // Patches a window's proxy and, when the exit changes, drops the old exit's derived values
+  // (resetProxyDerivedSpoofing). Resolves to true when such values were reset.
+  async function patchProfileProxy(id, proxy) {
+    const full = await A.getProfile(id);
+    const patch = { proxy };
+    if (proxyExitSig(full?.proxy) !== proxyExitSig(proxy)) {
+      const cur = state.profiles.find((x) => x.id === id);
+      const sp = resetProxyDerivedSpoofing(full?.spoofing, getProfileGeo(cur || full));
+      if (sp) patch.spoofing = sp;
+    }
+    await A.patchProfileQuick(id, patch);
+    return Boolean(patch.spoofing);
+  }
+  const STALE_GEO_NOTE = "已清除旧代理的 WebRTC IP / 时区 / 定位，启动时按新出口重新检测";
+  const DIRECT_PROXY = Object.freeze({ scheme: "none", host: "", port: 0, username: "", password: "", useLocalTunnel: true, webrtcSocks5Udp: true, quicSocks5Udp: true });
+
+  // 解除代理绑定 (one name in the proxy menu, the context menu and a multi-selection): the windows go
+  // direct, after a confirm. Windows without a proxy are left out; running ones are skipped (the
+  // engine refuses the write) and reported. A proxy-pool entry is never touched.
+  async function unbindProxies(idsIn) {
+    const cands = idsIn.map((x) => state.profiles.find((p) => p.id === x)).filter((t) => t && (hasValidProxy(t) || hasIncompleteProxy(t)));
+    if (!cands.length) return toast(idsIn.length > 1 ? "所选窗口均未绑定代理 IP" : "该窗口未绑定代理 IP", "warn");
+    const targets = cands.filter((t) => !isRunLocked(t.id));
+    if (!targets.length) return runLockedToast(cands.map((t) => t.id), "解除代理绑定");
+    const skipped = cands.length - targets.length;
+    const one = targets.length === 1 ? targets[0] : null;
+    const addr = one && hasValidProxy(one) ? `${asStr(one.proxy?.host)}:${asStr(one.proxy?.port)}` : "";
+    const r = await confirmDialog({
+      title: "解除代理绑定",
+      message: `确认解除${confirmNameList(targets.map((t) => t.name), targets.length)}的代理 IP${addr ? `（${addr}）` : ""}？
+窗口将切换为直连，代理地址和账号密码会从窗口中移除；代理池中的代理不受影响。${skipped ? `
+另有 ${skipped} 个窗口正在运行，将跳过。` : ""}`,
+      okText: "解除绑定",
+      danger: true,
+    });
+    if (!r.ok) return;
+    let ok = 0, fail = 0, locked = skipped, firstErr = "", resetCnt = 0;
+    for (const t of targets) {
+      if (isRunLocked(t.id)) { locked++; continue; }
+      try {
+        if (await patchProfileProxy(t.id, { ...DIRECT_PROXY })) resetCnt++;
+        A.cacheProxyGeo(t.id, null);
+        safeDel(state.proxyLatency, t.id);
+        safeDel(A.getExtras().proxyMeta, t.id);
+        ok++;
+      } catch (err) {
+        if (err?.status === 409) locked++;
+        else { fail++; if (!firstErr) firstErr = asStr(err?.message, "未知错误"); }
+      }
+    }
+    A.saveExtras();
+    if (idsIn.length === 1 && ok === 1) toast(resetCnt ? `已解除代理绑定，切换为直连；${STALE_GEO_NOTE}` : "已解除代理绑定，切换为直连");
+    else {
+      batchEditToast(ok, fail, locked, firstErr, `已为 ${ok} 个窗口解除代理绑定`, "解除代理绑定失败");
+      if (resetCnt) toast(STALE_GEO_NOTE);
+    }
+    await refreshAll(true);
+  }
+
+  // Toasts (Roxy rx-toast): white card, filled 16px severity icon, message, close X. Inserted
+  // synchronously; top-centre; at most 3 (a 4th drops the oldest). ok/info live 3s, warn/err 5s,
+  // +2s for long messages. A toast with the same text and type already on screen just restarts
+  // its timer (DOM-based dedupe only, T12). The message always goes in through textContent.
+  const TOAST_ICONS = Object.freeze({
+    ok: `<svg class="t-ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M5 8.2l2 2 4-4.2" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    info: `<svg class="t-ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 7.2v4" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".95" fill="#fff"/></svg>`,
+    warn: `<svg class="t-ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.6v4.2" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.2" r=".95" fill="#fff"/></svg>`,
+    err: `<svg class="t-ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+  });
+  const ICON_X_SVG = `<svg class="ic-x" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+  const toastTimers = new WeakMap();
+  const toastTexts = new WeakMap(); // toast element -> the text it was made from (dedupe)
+  let toastLast = null; // the element the last toast() call showed or refreshed (toast() itself returns nothing: many handlers "return toast(...)")
+
+  function dismissToast(el) {
+    if (!el || !el.isConnected || el.classList.contains("leaving")) return;
+    clearTimeout(toastTimers.get(el));
+    el.classList.add("leaving");
+    setTimeout(() => { if (el.isConnected) el.remove(); }, 260);
+  }
+
+  function armToast(el, life) {
+    clearTimeout(toastTimers.get(el));
+    toastTimers.set(el, setTimeout(() => { if (el.isConnected) dismissToast(el); }, life));
+  }
+
+  // opts.list: the first line is a one-line title and every further line a bullet ("· " prefix:
+  // the dot is drawn in the hanging indent, so a long unbroken line never leaves a lone '·' line);
+  // such a toast is never line-clamped (each line is information that must stay readable: start
+  // warnings), is a little wider and stays longer (2s per line, or opts.life).
+  // opts.replace: a toast of this page to update in place (same slot in the stack, no new toast).
+  // toastLast is the element shown (or refreshed) by this call.
+  function toast(msg, type = "ok", opts = {}) {
     const stack = $("#toast");
-    if (!stack) return;
-    while (stack.children.length >= 2) stack.firstElementChild.remove();
+    if (!stack) { toastLast = null; return; }
+    const kind = hasOwn(TOAST_ICONS, type) ? type : "ok";
+    const text = String(msg ?? "");
+    const list = Boolean(opts?.list);
+    const lines = list ? text.split("\n") : [];
+    const life = Number(opts?.life) > 0 ? Number(opts.life) : list
+      ? Math.min(16000, 6000 + 2000 * Math.max(1, lines.length - 1))
+      : (kind === "warn" || kind === "err" ? 5000 : 3000) + (text.length > 40 ? 2000 : 0);
+    const dup = Array.from(stack.children).find((el) => el.classList.contains(kind)
+      && !el.classList.contains("leaving") && (toastTexts.get(el) ?? el.querySelector(".t-msg")?.textContent) === text);
+    if (dup) { armToast(dup, life); toastLast = dup; return; }
+    const old = opts?.replace;
+    const inPlace = Boolean(old && old.parentNode === stack && !old.classList.contains("leaving"));
+    if (inPlace) clearTimeout(toastTimers.get(old));
+    else while (stack.children.length >= 3) stack.firstElementChild.remove();
     const el = document.createElement("div");
-    el.className = `toast-item ${type}`;
-    el.textContent = String(msg ?? "");
-    stack.appendChild(el);
-    setTimeout(() => {
-      if (!el.isConnected) return;
-      el.style.opacity = "0";
-      el.style.transform = "translateY(-6px)";
-      el.style.transition = "0.18s";
-      setTimeout(() => el.remove(), 200);
-    }, 2600);
+    el.className = `toast-item ${kind}${list ? " is-list" : ""}`;
+    el.setAttribute("role", kind === "err" ? "alert" : "status");
+    el.innerHTML = `${TOAST_ICONS[kind]}<span class="t-msg"></span><button type="button" class="t-close" aria-label="关闭">${ICON_X_SVG}</button>`;
+    const msgEl = el.querySelector(".t-msg");
+    if (list) {
+      const head = document.createElement("span");
+      head.className = "t-title";
+      head.textContent = lines[0];
+      msgEl.appendChild(head);
+      for (const ln of lines.slice(1)) {
+        const li = document.createElement("span");
+        const dot = ln.startsWith("· ");
+        li.className = dot ? "t-li has-dot" : "t-li";
+        li.textContent = dot ? ln.slice(2) : ln;
+        msgEl.appendChild(li);
+      }
+      if (opts.foot) {
+        const foot = document.createElement("span");
+        foot.className = "t-foot";
+        foot.textContent = String(opts.foot);
+        msgEl.appendChild(foot);
+      }
+    } else {
+      msgEl.textContent = text;
+    }
+    toastTexts.set(el, text);
+    if (inPlace) {
+      el.classList.add("is-update"); // no second entry animation for an update in place
+      stack.replaceChild(el, old);
+    } else stack.appendChild(el);
+    armToast(el, life);
+    toastLast = el;
+  }
+
+  // Busy state of a button whose request is in flight: aria-busy + aria-disabled and the delayed
+  // .is-loading dim, but never the disabled property: Chrome moves focus off a focused button that
+  // becomes disabled (to <body>), so a keyboard user pressing it would lose their place. The
+  // button's handler ignores a press meanwhile (isBtnBusy).
+  function setBtnBusy(btn, on) {
+    if (!btn) return;
+    btn.classList.toggle("is-loading", on);
+    if (on) {
+      btn.setAttribute("aria-busy", "true");
+      btn.setAttribute("aria-disabled", "true");
+    } else {
+      btn.removeAttribute("aria-busy");
+      btn.removeAttribute("aria-disabled");
+    }
+  }
+  const isBtnBusy = (btn) => btn?.getAttribute("aria-busy") === "true";
+
+  // One run at a time for a button that starts a request (测活, 保存 …): busy (setBtnBusy) until it
+  // settles; a click meanwhile (a double-click, Enter again) does nothing.
+  async function withBusy(btn, fn) {
+    if (!btn) return fn();
+    if (btn.disabled || isBtnBusy(btn)) return undefined;
+    setBtnBusy(btn, true);
+    try {
+      return await fn();
+    } finally {
+      setBtnBusy(btn, false);
+    }
   }
 
   function fallbackExecCopy(str) {
@@ -237,7 +635,8 @@
     return ok;
   }
 
-  async function copyText(text, label) {
+  // opts.quiet: no success toast (the caller says what was copied); a failure still says so.
+  async function copyText(text, label, opts = {}) {
     const str = asStr(text);
     if (!str) {
       toast(label ? `${label}为空，未复制` : "内容为空，未复制", "warn");
@@ -256,27 +655,145 @@
     }
     if (ok) {
       // Never print raw sensitive values into Toast when label is omitted
-      toast(label ? `已复制 ${label}` : "已复制到剪贴板");
+      if (!opts.quiet) toast(label ? `已复制 ${label}` : "已复制到剪贴板");
     } else {
       toast(label ? `复制${label}失败，请手动复制` : "复制失败，请手动复制", "err");
     }
     return ok;
   }
 
+  // Focus management for drawers and dialogs: opening remembers the focused element and moves focus
+  // inside (an [autofocus]/[data-autofocus] element, else the first enabled field, else the panel);
+  // closing gives focus back to the remembered element; Tab cycles inside the topmost one.
+  const maskReturnFocus = new WeakMap();
+  const maskReturnKey = new WeakMap(); // its rowReturnKey (a save's refresh can replace that row)
+  // The last element focused inside each open drawer / dialog (focusin, bound in bindEvents): when a
+  // layer on top of it closes with nothing to return to (e.g. the discard prompt opened by a
+  // backdrop click, which had already blurred the field), the caret goes back where the user was.
+  const maskLastFocus = new WeakMap();
+  const FOCUSABLE_SEL = "a[href], button, input, select, textarea, [tabindex]";
+
+  function isShown(el) {
+    return Boolean(el) && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  }
+
+  function focusablesIn(root) {
+    return $$(FOCUSABLE_SEL, root).filter((el) => !el.disabled && el.tabIndex >= 0 && !el.closest("[inert]") && isShown(el));
+  }
+
+  function maskPanel(mask) {
+    return $(".drawer, .modal-box, .cmd-box", mask) || mask;
+  }
+
+  function focusIntoMask(mask) {
+    if (!mask.classList.contains("open") || mask.contains(document.activeElement)) return;
+    const shown = (el) => el && !el.disabled && isShown(el);
+    const auto = $$("[autofocus], [data-autofocus]", mask).find(shown);
+    // A visible [data-autofocus] field wins (#drawer-editor → #f-name: naming the window comes
+    // first). Centre dialogs otherwise put the caret in their first field; other side drawers (like
+    // Roxy's) focus the panel itself so the form opens calm while Tab / Esc still work inside it.
+    const isDialog = mask.classList.contains("center") || !mask.querySelector(".drawer");
+    const field = auto || (isDialog ? $$("input.input, select.input, textarea.input, .proxy-combo input, .proxy-combo select", mask).find((el) => shown(el) && !el.readOnly) : null);
+    if (field) { field.focus({ preventScroll: true }); return; }
+    const panel = maskPanel(mask);
+    if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+    panel.focus({ preventScroll: true });
+  }
+
+  // Focus back into a drawer / dialog that is open again on top: its last focused element when it
+  // still exists and is usable, else its usual entry point.
+  function restoreMaskFocus(mask) {
+    if (!mask || !mask.classList.contains("open")) return;
+    const last = maskLastFocus.get(mask);
+    if (last && last.isConnected && mask.contains(last) && !last.disabled && isShown(last)) {
+      try { last.focus({ preventScroll: true }); return; } catch {}
+    }
+    focusIntoMask(mask);
+  }
+
+  function topOpenMask() {
+    for (let i = state.overlayStack.length - 1; i >= 0; i--) {
+      const el = document.getElementById(state.overlayStack[i]);
+      if (el && el.classList.contains("open")) return el;
+    }
+    const open = $$(".drawer-mask.open");
+    return open.length ? open[open.length - 1] : null;
+  }
+
+  // Tab / Shift+Tab stay inside the topmost open drawer or dialog.
+  function trapTabInMask(e) {
+    const mask = topOpenMask();
+    if (!mask) return false;
+    const items = focusablesIn(maskPanel(mask));
+    if (!items.length) { e.preventDefault(); maskPanel(mask).focus?.({ preventScroll: true }); return true; }
+    const first = items[0], last = items[items.length - 1];
+    const ae = document.activeElement;
+    if (!mask.contains(ae)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); return true; }
+    if (e.shiftKey && (ae === first || !items.includes(ae) && ae === maskPanel(mask))) { e.preventDefault(); last.focus(); return true; }
+    if (!e.shiftKey && ae === last) { e.preventDefault(); first.focus(); return true; }
+    return false;
+  }
+
   function openMask(selOrEl) {
     const el = typeof selOrEl === "string" ? $(selOrEl) : selOrEl;
     if (!el) return;
+    // A drawer / dialog never opens under a menu (the menu's click shield would sit on top of it,
+    // e.g. "?" pressed with the context menu open): close menus and popovers first, which also hands
+    // focus back to the menu's trigger so closing this layer later returns there.
+    if ($(".rx-menu.open, .popover.open")) closeAllMenus();
+    const wasOpen = el.classList.contains("open");
+    // The themed confirm is modal: a layer whose opening finishes while it is up (an awaited load)
+    // goes under it, in the stack (Esc / Tab act on the confirm first) and for focus.
+    const underConfirm = el.id !== "modal-confirm" && Boolean($("#modal-confirm.open"));
+    if (!wasOpen) {
+      const ae = document.activeElement;
+      maskReturnFocus.set(el, !underConfirm && ae && ae !== document.body && !el.contains(ae) ? ae : null);
+      maskReturnKey.set(el, rowReturnKey(maskReturnFocus.get(el)));
+      clearFieldErrors(el); // a fresh form never opens with last time's validation marks
+    }
     el.classList.add("open");
     if (el.id) {
       state.overlayStack = state.overlayStack.filter((id) => id !== el.id);
-      state.overlayStack.push(el.id);
+      const ci = underConfirm ? state.overlayStack.indexOf("modal-confirm") : -1;
+      if (ci >= 0) state.overlayStack.splice(ci, 0, el.id);
+      else state.overlayStack.push(el.id);
     }
+    hideTooltip();
+    if (!wasOpen && !underConfirm) requestAnimationFrame(() => focusIntoMask(el));
   }
 
   function closeMask(selOrEl) {
     const el = typeof selOrEl === "string" ? $(selOrEl) : selOrEl;
     if (!el) return;
+    const wasOpen = el.classList.contains("open");
     el.classList.remove("open");
+    if (wasOpen) {
+      // Give focus back to what had it before this layer opened (if it still exists and is not
+      // behind another drawer / dialog that is still open), unless the user already moved it
+      // somewhere outside this layer.
+      const back = maskReturnFocus.get(el);
+      const backKey = maskReturnKey.get(el);
+      maskReturnFocus.delete(el);
+      maskReturnKey.delete(el);
+      maskLastFocus.delete(el);
+      const under = topOpenMask(); // the layer on top now (el is no longer .open)
+      const ae = document.activeElement;
+      const free = !ae || ae === document.body || el.contains(ae);
+      if (back && back.isConnected && free && !back.closest(".drawer-mask:not(.open)") && (!under || under.contains(back))) {
+        try { back.focus({ preventScroll: true }); } catch {}
+      } else {
+        if (el.contains(ae)) ae.blur();
+        // The row control it came from was replaced meanwhile (a poll re-rendered that row): the
+        // same control in the row's current node (or the row) takes it.
+        if (back && !back.isConnected && backKey && free && !under) focusReturnTarget(null, backKey);
+      }
+      // Nothing to return to but another drawer / dialog is still open underneath: focus goes back
+      // into it (its last focused field), never to <body> where typing would go nowhere.
+      let now = document.activeElement;
+      if (now && now !== document.body && el.contains(now)) { now.blur(); now = document.activeElement; }
+      if ((!now || now === document.body) && under && under !== el) restoreMaskFocus(under);
+    }
+    if (el.id === "modal-confirm") settleConfirm(false);
     if (el.id) {
       state.overlayStack = state.overlayStack.filter((id) => id !== el.id);
       if (el.id === "drawer-editor") {
@@ -285,14 +802,43 @@
         state.edTestSeq++;
         state.pendingFpPromise = null;
         state.pendingFpKey = "";
+        // A closed editor keeps no proxy password, refresh URL (vault secrets) or pasted connection
+        // string (every open fills the fields again; a save reads them before it awaits).
+        $$("#f-px-pass, #f-px-refresh-url, #f-px-smart").forEach((f) => { f.value = ""; });
+        $$("#f-px-pass, #f-px-refresh-url").forEach((f) => { f.type = "password"; });
+        $$("#btn-f-px-toggle-pass, #btn-f-px-toggle-refresh").forEach((b) => { b.setAttribute("aria-pressed", "false"); });
       } else if (el.id === "drawer-edit-proxy") {
         state.epTestSeq++;
+        // A closed drawer keeps no proxy password, refresh URL (vault secrets) or pasted connection
+        // string (every open fills the fields again; a save reads them before it awaits).
+        $$("#ep-pass, #ep-refresh-url, #ep-smart-input").forEach((f) => { f.value = ""; });
+        $$("#ep-pass, #ep-refresh-url").forEach((f) => { f.type = "password"; });
+        $$("#btn-ep-toggle-pass, #btn-ep-toggle-refresh").forEach((b) => { b.setAttribute("aria-pressed", "false"); });
       } else if (el.id === "drawer-inspector") {
         state.inspId = null;
         state.inspReqSeq++;
+        // A closed inspector keeps no account data in the DOM: its body is emptied once the
+        // slide-out (0.5s) is over, unless it was opened again meanwhile.
+        if (wasOpen) {
+          setTimeout(() => {
+            if (!el.classList.contains("open")) { const b = $("#insp-body"); if (b) b.innerHTML = ""; }
+          }, 560);
+        }
       } else if (el.id === "modal-cookies") {
         state.cookieModalReqSeq++;
         state.cookieProfileId = null;
+      } else if (el.id === "modal-action") {
+        // A closed dialog keeps no typed secret (account password, 2FA seed, pool host:port:user:pass):
+        // those fields are emptied now, the whole body once the fade-out is over (unless reopened).
+        $$("#ma-body input[type=password], #ma-a2, #ma-px-raw").forEach((f) => { f.value = ""; });
+        if (wasOpen) {
+          setTimeout(() => {
+            if (!el.classList.contains("open")) { const b = $("#ma-body"); if (b) b.innerHTML = ""; }
+          }, 400);
+        }
+      } else if (el.id === "modal-quick-prefs") {
+        // No typed password / refresh URL (or a full string holding them) stays in a closed dialog.
+        $$("#qp-proxy-pw, #qp-proxy-refresh, #qp-proxy").forEach((f) => { f.value = ""; });
       }
     }
   }
@@ -315,6 +861,71 @@
     return false;
   }
 
+  // Themed confirm (Roxy ConfirmDialog): 384px dialog, title + message (textContent), optional
+  // checkbox, Cancel + OK (.btn.danger for destructive actions, Cancel focused first).
+  // Enter and the focus ring never disagree, and Enter's meaning depends on the dialog only:
+  //  - reversible (the default), opened with the mouse (the usual case): Cancel holds the focus
+  //    without a ring (.no-ring) and Enter confirms;
+  //  - reversible, opened from the keyboard: OK holds the focus with the ring, Enter confirms;
+  //  - irreversible (enterConfirms:false): Cancel shows the ring (.force-ring) and Enter on it
+  //    keeps its native meaning, cancel;
+  //  - any other key (Tab, arrows ...) in a mouse-opened dialog reveals the ring, and from then on
+  //    Enter on a ringed Cancel / X cancels too.
+  // Escape / X / Cancel resolve { ok: false }. The four native confirm() sites tests drive (T1)
+  // stay native.
+  let confirmResolve = null;
+  let confirmTabbed = false;
+  let confirmEnterOk = true;
+  // Whether the focused Cancel / X shows the ring (see above).
+  let confirmRing = false;
+  // Input modality (bindEvents, capture phase): a pointer press is held / the latest press was a key.
+  let pointerHeld = false;
+  let lastInputWasKey = false;
+
+  function settleConfirm(ok) {
+    const resolve = confirmResolve;
+    if (!resolve) return;
+    confirmResolve = null;
+    const checked = Boolean($("#cf-check")?.checked);
+    const m = $("#modal-confirm");
+    if (m && m.classList.contains("open")) closeMask(m);
+    resolve({ ok: Boolean(ok), checked: ok ? checked : false });
+  }
+
+  function confirmDialog({ title = "确认", message = "", okText = "确认", cancelText = "取消", danger = true, checkbox = null, enterConfirms = true } = {}) {
+    const m = $("#modal-confirm");
+    if (!m) return Promise.resolve({ ok: false, checked: false });
+    settleConfirm(false); // a newer request replaces (cancels) a pending one
+    $("#cf-title").textContent = asStr(title, "确认");
+    $("#cf-msg").textContent = asStr(message);
+    const okBtn = $("#btn-confirm-ok"), cancelBtn = $("#btn-confirm-cancel");
+    okBtn.textContent = asStr(okText, "确认");
+    cancelBtn.textContent = asStr(cancelText, "取消");
+    okBtn.className = `btn ${danger ? "danger solid" : "primary"}`;
+    confirmTabbed = false;
+    confirmEnterOk = enterConfirms !== false;
+    // What Enter does depends on the dialog only (reversible: confirm; irreversible: cancel), never
+    // on how it was opened. A keyboard-opened reversible dialog therefore starts on the ringed OK
+    // (Enter confirms, the ring says so); opened with the mouse it rests on Cancel without a ring
+    // and Enter still confirms.
+    const kbdOpened = lastInputWasKey;
+    const focusOk = !danger || (kbdOpened && confirmEnterOk);
+    okBtn.toggleAttribute("data-autofocus", focusOk);
+    cancelBtn.toggleAttribute("data-autofocus", !focusOk);
+    const wrap = $("#cf-check-wrap");
+    wrap.classList.toggle("hidden", !checkbox);
+    $("#cf-check").checked = Boolean(checkbox?.checked);
+    $("#cf-check-label").textContent = checkbox ? asStr(checkbox.label) : "";
+    const quiet = confirmEnterOk && !kbdOpened;
+    confirmRing = !quiet;
+    m.classList.toggle("no-ring", quiet);
+    m.classList.toggle("force-ring", !quiet);
+    return new Promise((resolve) => {
+      confirmResolve = resolve;
+      openMask(m);
+    });
+  }
+
   function fmtTime(iso) {
     const raw = asStr(iso);
     if (!raw) return "-";
@@ -322,6 +933,18 @@
     if (Number.isNaN(d.getTime())) return raw.slice(0, 19);
     const pad = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  // Disk size of a deleted window (大小未知 when the engine did not report one).
+  function fmtBytes(n) {
+    const v = Number(n);
+    if (n === null || n === undefined || n === "" || !Number.isFinite(v) || v < 0) return "大小未知";
+    if (v < 1024) return `${Math.round(v)} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let x = v / 1024;
+    let i = 0;
+    while (x >= 1024 && i < units.length - 1) { x /= 1024; i++; }
+    return `${x >= 100 ? Math.round(x) : x.toFixed(1).replace(/\.0$/, "")} ${units[i]}`;
   }
 
   function fmtRelTime(iso) {
@@ -337,57 +960,167 @@
   }
 
   const OS_SVG = Object.assign(Object.create(null), {
-    windows: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#11a3fd"><path d="M2 3.8l8.8-1.2v8.6H2V3.8zm9.8-1.3L22 1v10.2h-10.2V2.5zM2 12.2h8.8v8.6L2 19.6v-7.4zm9.8 0H22V23l-10.2-1.5v-9.3z"/></svg>`,
-    macos: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
-    ios: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
-    android: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#1dc94d"><path d="M6 18c0 .55.45 1 1 1h1v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h2v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h1c.55 0 1-.45 1-1V8H6v10zM16.6 5.1l1.3-2.2c.1-.2 0-.5-.2-.6-.2-.1-.5 0-.6.2l-1.4 2.3C14.6 4.3 13.3 4 12 4s-2.6.3-3.7.8L6.9 2.5c-.1-.2-.4-.3-.6-.2-.2.1-.3.4-.2.6l1.3 2.2C5.9 6 5 7.4 5 9h14c0-1.6-.9-3-2.4-3.9z"/></svg>`,
-    linux: `<svg width="14" height="14" viewBox="0 0 24 24" fill="#64748b"><circle cx="12" cy="12" r="9"/><circle cx="9.5" cy="10" r="1.4" fill="#fff"/><circle cx="14.5" cy="10" r="1.4" fill="#fff"/><path d="M9 14.5c1 .9 5 .9 6 0" stroke="#fff" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>`,
+    windows: `<svg width="16" height="16" viewBox="0 0 24 24" fill="#11a3fd"><path d="M2 3.8l8.8-1.2v8.6H2V3.8zm9.8-1.3L22 1v10.2h-10.2V2.5zM2 12.2h8.8v8.6L2 19.6v-7.4zm9.8 0H22V23l-10.2-1.5v-9.3z"/></svg>`,
+    macos: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
+    ios: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M18.7 19.5c-.8 1.2-1.7 2.4-3 2.4-1.3 0-1.7-.8-3.2-.8-1.5 0-2 .8-3.2.8-1.3 0-2.3-1.3-3.1-2.5-1.7-2.5-3-7-1.2-10.1.9-1.5 2.4-2.5 4.1-2.5 1.3 0 2.5.9 3.3.9.8 0 2.2-1.1 3.8-.9.6 0 2.5.3 3.7 2-3.2 1.9-2.7 6.1.6 7.3-.5 1.3-1.1 2.5-1.8 3.4zM15.4 5.4c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg>`,
+    android: `<svg width="16" height="16" viewBox="0 0 24 24" fill="#1dc94d"><path d="M6 18c0 .55.45 1 1 1h1v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h2v3.5c0 .83.67 1.5 1.5 1.5s1.5-.67 1.5-1.5V19h1c.55 0 1-.45 1-1V8H6v10zM16.6 5.1l1.3-2.2c.1-.2 0-.5-.2-.6-.2-.1-.5 0-.6.2l-1.4 2.3C14.6 4.3 13.3 4 12 4s-2.6.3-3.7.8L6.9 2.5c-.1-.2-.4-.3-.6-.2-.2.1-.3.4-.2.6l1.3 2.2C5.9 6 5 7.4 5 9h14c0-1.6-.9-3-2.4-3.9z"/></svg>`,
+    linux: `<svg width="16" height="16" viewBox="0 0 24 24" fill="#64748b"><circle cx="12" cy="12" r="9"/><circle cx="9.5" cy="10" r="1.4" fill="#fff"/><circle cx="14.5" cy="10" r="1.4" fill="#fff"/><path d="M9 14.5c1 .9 5 .9 6 0" stroke="#fff" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>`,
   });
+
+  // Display names for the lowercase OS / browser ids (ids stay the values; users read these).
+  const OS_NAMES = Object.freeze(Object.assign(Object.create(null), {
+    windows: "Windows", macos: "macOS", linux: "Linux", android: "Android", ios: "iOS",
+  }));
+  const BROWSER_NAMES = Object.freeze(Object.assign(Object.create(null), {
+    chrome: "Chrome", edge: "Edge", firefox: "Firefox", safari: "Safari",
+  }));
+  function osName(v, fallback = "") {
+    const raw = asStr(v, fallback);
+    return safeGet(OS_NAMES, raw.toLowerCase(), "") || raw;
+  }
+  function browserName(v, fallback = "") {
+    const raw = asStr(v, fallback);
+    return safeGet(BROWSER_NAMES, raw.toLowerCase(), "") || raw;
+  }
 
   function browserSvg(product) {
     const bp = asLow(product, "chrome");
-    if (bp === "firefox") return `<svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#fff1e6"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#ea580c" stroke-width="2.5"/><path d="M12 6.5a5.5 5.5 0 1 1-4.8 8.2" fill="none" stroke="#f97316" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="12" r="2.5" fill="#ea580c"/></svg>`;
-    if (bp === "safari") return `<svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#e0f2fe"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#0284c7" stroke-width="2.3"/><polygon points="15.8,8.2 13.4,13.4 8.2,15.8 10.6,10.6" fill="#ef4444"/></svg>`;
-    if (bp === "edge") return `<svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#ecfeff"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#0891b2" stroke-width="2.5"/><path d="M8.5 13.5c0-2.4 2-4.2 4.6-4.2 1.7 0 3 .7 3.8 1.8" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linecap="round"/></svg>`;
-    return `<svg width="15" height="15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#e3f4ff"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#11a3fd" stroke-width="2.5"/><circle cx="12" cy="12" r="3.3" fill="#11a3fd"/></svg>`;
+    if (bp === "firefox") return `<svg width="16" height="16" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#fff1e6"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#ea580c" stroke-width="2.5"/><path d="M12 6.5a5.5 5.5 0 1 1-4.8 8.2" fill="none" stroke="#f97316" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="12" r="2.5" fill="#ea580c"/></svg>`;
+    if (bp === "safari") return `<svg width="16" height="16" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#e0f2fe"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#0284c7" stroke-width="2.3"/><polygon points="15.8,8.2 13.4,13.4 8.2,15.8 10.6,10.6" fill="#ef4444"/></svg>`;
+    if (bp === "edge") return `<svg width="16" height="16" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#ecfeff"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#0891b2" stroke-width="2.5"/><path d="M8.5 13.5c0-2.4 2-4.2 4.6-4.2 1.7 0 3 .7 3.8 1.8" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linecap="round"/></svg>`;
+    return `<svg width="16" height="16" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#e3f4ff"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="#11a3fd" stroke-width="2.5"/><circle cx="12" cy="12" r="3.3" fill="#11a3fd"/></svg>`;
   }
 
-  function inferRegion(p) {
-    const geo = getProfileGeo(p);
-    const cc = asLow(geo?.countryCode);
-    if (cc) {
-      if (cc === "gb" || cc === "uk") return "uk";
-      if (cc === "vn") return "vn";
-      if (cc === "us" || cc === "ca") return "us";
-      if (cc === "de" || cc === "at" || cc === "ch") return "de";
-      if (cc === "jp") return "jp";
-      if (cc === "sg") return "sg";
-      if (cc === "cn" || cc === "hk" || cc === "tw") return "cn";
+  // --------------------------------------------------------------------------
+  // Honest proxy state (never guessed): the flag only comes from a real detection
+  // (status.resolvedGeo or a proxy test result cached in extras.proxyGeoCache).
+  // --------------------------------------------------------------------------
+  const FLAG_CODES = new Set(["vn", "us", "cn", "de", "jp", "sg", "uk"]);
+
+  function proxyFlagState(p) {
+    if (hasIncompleteProxy(p)) return { kind: "bad", cc: "" };
+    if (!hasValidProxy(p)) return { kind: "direct", cc: "" };
+    // failed: the last proxy test of this session failed (the reason is in proxyFailReason)
+    const failed = Boolean(proxyFailReason(p?.id));
+    const cc = asLow(getProfileGeo(p)?.countryCode);
+    if (/^[a-z]{2}$/.test(cc)) return { kind: "geo", cc: cc === "gb" ? "uk" : cc, failed };
+    return { kind: "unknown", cc: "", failed };
+  }
+
+  // Why the last proxy test of a window failed ("" when untested or passing). Plain text: callers
+  // escape it (HTML) or put it in a data-tip (textContent).
+  function proxyFailReason(id) {
+    const lat = id ? safeGet(state.proxyLatency, id, null) : null;
+    if (!lat || lat.ok) return "";
+    return asStr(lat.err).trim() || asStr(lat.label).trim() || "代理连接失败";
+  }
+
+  // Latency label ("9ms") of the last passing proxy test of this session ("" when untested or failing).
+  // A pass without a location (status partial_success, geo null: the GeoIP probe was unreachable)
+  // is still a pass: the UI says 已连通, never 未检测.
+  function proxyOkLatency(id) {
+    const lat = id ? safeGet(state.proxyLatency, id, null) : null;
+    return lat && lat.ok ? (asStr(lat.label).trim() || "—") : "";
+  }
+
+  // Common engine / network failure details of a proxy test, in words (the raw text follows in
+  // parentheses). Checked in order: the first match wins.
+  const PROXY_ERR_ZH = [
+    [/\b407\b|auth|credential|unauthori[sz]ed|password|username/i, "账号或密码错误"],
+    [/early eof|unexpected eof|connection (?:reset|closed|aborted)|reset by peer|broken pipe|closed by (?:remote|peer)/i, "代理服务器提前断开连接"],
+    [/empty (?:http )?(?:proxy )?response|no response|empty reply/i, "代理无响应"],
+    [/timed? ?out|timeout|deadline/i, "连接超时"],
+    [/refused/i, "连接被拒绝（端口未开放或代理未运行）"],
+    [/dns|resolve|lookup|no such host|name or service/i, "无法解析代理主机名"],
+    [/unreachable|no route/i, "网络不可达"],
+    // A handshake: SSH's first, TLS's only when the text says so, else neither. The engine writes
+    // exactly "SSH handshake failed: …" / "TLS handshake failed: …"; matching the phrase (not "ssh"
+    // anywhere) keeps a TLS error about a host like sshgate.example.com labelled TLS.
+    [/\bssh handshake\b/i, "SSH 握手失败"],
+    [/tls|ssl|certificate/i, "TLS / 握手失败"],
+    [/handshake/i, "握手失败"],
+  ];
+  // Why a proxy test failed, for people: Chinese engine / validation text as it is; a known English
+  // detail as its Chinese reason with the raw text after it; anything else raw. "" when empty.
+  function proxyErrReason(raw) {
+    const t = asStr(raw).replace(/\s+/g, " ").trim();
+    if (!t) return "";
+    const clip = t.length > 120 ? `${t.slice(0, 119)}…` : t;
+    if (/[\u4e00-\u9fff]/.test(t)) return clip;
+    const hit = PROXY_ERR_ZH.find(([re]) => re.test(t));
+    return hit ? `${hit[1]}（${clip}）` : clip;
+  }
+  // The verdict line of a failed test: 连接失败：<reason>.
+  const proxyFailText = (reason) => {
+    const r = asStr(reason).trim();
+    if (!r || r === "代理连接失败" || r === "连接失败") return "连接失败";
+    return /^(代理)?连接失败/.test(r) ? r : `连接失败：${r}`;
+  };
+
+  // The reason a proxy test failed, from the API result: the last failing diagnostic step.
+  function proxyTestErrText(res) {
+    const steps = Array.isArray(res?.steps) ? res.steps : [];
+    const failStep = [...steps].reverse().find((s) => s && s.ok === false) || steps[steps.length - 1];
+    return proxyErrReason(asStr(failStep?.detail).trim() || asStr(res?.error).trim()) || "代理连接失败";
+  }
+
+  // Tip of the row speed icon (the result lives here, not as text in the narrow 其他 cell).
+  function proxyTestTip(st, lat, testing) {
+    if (st.kind === "direct") return "未绑定代理 IP";
+    if (testing) return "正在测试代理 IP…";
+    if (!lat) return "测试代理 IP";
+    if (lat.ok) return `延迟 ${asStr(lat.label)}${st.kind === "geo" ? "" : " · 地区未知"} · 点击重新测试`;
+    return `检测失败：${asStr(lat.err).trim() || asStr(lat.label)} · 点击重试`;
+  }
+
+  // Node content for a proxyFlagState: a real flag (or a 2-letter ISO chip when we have no SVG),
+  // a "no proxy" globe-with-slash, a grey "not yet detected" globe, or a red "!" for a broken config.
+  function flagNodeHtml(st, size = 16) {
+    const sz = Math.max(10, Math.min(64, Math.round(Number(size) || 16)));
+    if (st.kind === "geo") {
+      return FLAG_CODES.has(st.cc)
+        ? flagSvg(st.cc, sz)
+        : `<span class="cc-chip">${esc(st.cc.toUpperCase())}</span>`;
     }
-    const px = p?.proxy && typeof p.proxy === "object" ? p.proxy : {};
-    const pxHost = asLow(px.host);
-    const pxUser = asLow(px.username);
-    if (!hasValidProxy(p)) {
-      const tz = asLow(p?.status?.effectiveTimezone || p?.spoofing?.timezone?.value || p?.fingerprint?.timezone);
-      const lang = asLow(p?.spoofing?.language || p?.fingerprint?.language);
-      const s = `${tz} ${lang}`;
-      if (s.includes("shanghai") || s.includes("zh-cn")) return "cn";
-      if (s.includes("tokyo") || s.includes("ja")) return "jp";
-      if (s.includes("berlin") || s.includes("de-")) return "de";
-      if (s.includes("london") || s.includes("en-gb")) return "uk";
-      if (s.includes("ho_chi_minh") || s.includes("vi-vn")) return "vn";
-      if (s.includes("singapore")) return "sg";
-      if (s.includes("america") || s.includes("en-us")) return "us";
-      return "direct";
+    // The accessible name doubles as the T-contract hook (P0-1g: the row must say 代理配置不完整).
+    if (st.kind === "bad") return `<span class="node-bad" role="img" aria-label="代理配置不完整">!</span>`;
+    const globe = `<circle cx="8" cy="8" r="6.25"/><path d="M1.75 8h12.5M8 1.75c1.75 1.7 2.65 3.8 2.65 6.25S9.75 12.55 8 14.25M8 1.75C6.25 3.45 5.35 5.55 5.35 8s.9 4.55 2.65 6.25"/>`;
+    if (st.kind === "direct") {
+      // globe with a slash (no proxy bound); the halo stroke (node background) keeps the slash legible
+      return `<svg class="flag-ico is-direct" width="${sz}" height="${sz}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true">${globe}<path class="halo" d="M2.6 2.6l10.8 10.8" stroke-width="3.4"/><path d="M2.6 2.6l10.8 10.8"/></svg>`;
     }
-    const hay = `${pxHost} ${pxUser}`;
-    if (hay.includes("-vn") || hay.includes("vn.") || hay.includes("hanoi")) return "vn";
-    if (hay.includes("jp") || hay.includes("tyo") || hay.includes("tokyo")) return "jp";
-    if (hay.includes("de") || hay.includes("fra") || hay.includes("berlin")) return "de";
-    if (hay.includes("uk") || hay.includes("gb") || hay.includes("lon")) return "uk";
-    if (hay.includes("sg") || hay.includes("sin")) return "sg";
-    if (hay.includes("cn") || hay.includes("hk")) return "cn";
-    return "us";
+    return `<svg class="flag-ico is-unknown${st.failed ? " is-failed" : ""}" width="${sz}" height="${sz}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">${globe}</svg>`;
+  }
+
+  // "US/New York", "US" or 地区未知 for a detected exit (plain text: callers escape it). Never a
+  // dangling slash for a missing city, never a default country.
+  function geoLabel(geo) {
+    const cc = asStr(geo?.countryCode).trim().toUpperCase();
+    const city = asStr(geo?.city).trim();
+    if (!cc) return city || "地区未知";
+    return city ? `${cc}/${city}` : cc;
+  }
+
+  // Plain-text proxy summary for tooltips / inspector: never guesses a location.
+  // Returns { addr, note, warn }: note says why the last test failed, that it passed (with or
+  // without a location), or 未检测 when this session has no test result.
+  function proxyStateTip(p, st) {
+    const px = (p?.proxy && typeof p.proxy === "object") ? p.proxy : {};
+    const scheme = asLow(px.scheme, "none").toUpperCase();
+    if (st.kind === "direct") return { addr: "未绑定代理 IP · 本机直连", note: "", warn: false };
+    if (st.kind === "bad") return { addr: "代理配置不完整", note: "", warn: true };
+    const host = A.stripHostBrackets(asStr(px.host).trim());
+    const addr = `${scheme} ${host.includes(":") ? `[${host}]` : host}:${asStr(px.port)}`;
+    const fail = proxyFailReason(p?.id);
+    // A click on the flag opens the proxy menu (测活 is in there), so the hint says so.
+    if (fail) return { addr, note: `检测失败：${fail} · 点击打开代理菜单可重新测活`, warn: true };
+    const okLat = proxyOkLatency(p?.id);
+    if (okLat) {
+      return st.kind === "geo"
+        ? { addr, note: `已连通 · 延迟 ${okLat}`, warn: false }
+        : { addr, note: `已连通 · 延迟 ${okLat} · 未获取到出口地区（GeoIP 不可达）`, warn: false };
+    }
+    return { addr, note: "未检测 · 点击打开代理菜单可测活", warn: false };
   }
 
   function flagSvg(code, size = 18) {
@@ -405,71 +1138,464 @@
   function tagColor(name) {
     const s = asStr(name);
     const ex = A.getExtras();
-    const stored = safeCssColor(safeGet(ex.tagColors, s, ""), "");
+    const stored = uiColor(safeGet(ex.tagColors, s, ""), "");
     if (stored) return stored;
     let h = 0;
     for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
     return TAG_PALETTE[h % TAG_PALETTE.length];
   }
 
-  function closeAllMenus() {
-    $$(".rx-menu.open, .popover.open").forEach((el) => el.classList.remove("open"));
-    $$(".chain-node.is-open").forEach((el) => el.classList.remove("is-open"));
-    hideTooltip();
+  // The row whose context menu / quick menu / quick popover is open keeps the hover band (.is-ctx).
+  // Applied to existing nodes only (never in row HTML, T7); syncRowSelectedClasses() re-applies it.
+  function setCtxRow(id) {
+    state.ctxRowId = id ? String(id) : null;
+    $$("#profiles-tbody tr.is-ctx").forEach((tr) => {
+      if (tr.dataset.rowId !== state.ctxRowId) tr.classList.remove("is-ctx");
+    });
+    if (state.ctxRowId) $(`#profiles-tbody tr[data-row-id="${CSS.escape(state.ctxRowId)}"]`)?.classList.add("is-ctx");
   }
 
+  // An edited quick note is saved whenever its popover is dismissed (an outside click, a right-click
+  // or button on another row, a dialog opening, scroll, resize ...); only an explicit discard
+  // (Escape, 取消) drops the edit. Roxy: clicking away keeps the note.
+  let commitQuickNote = null; // set in bindEvents (savePopNote)
+  function commitDirtyQuickNote() {
+    const note = $("#pop-note");
+    if (note?.classList.contains("open") && state.popNoteId && commitQuickNote && $("#pop-note-input").value !== state.popNoteOrig) {
+      commitQuickNote();
+    }
+  }
+
+  // Closes every menu (.rx-menu) and popover. The click shield goes with the menus (R4: menus only
+  // open through openMenu() and only close here). When focus was inside the menu or popover it goes
+  // back to the trigger (openMenu / openPopover remember it).
+  // A dirty quick note is saved first unless the caller discards it ({ discardNote: true }, which
+  // also drops a kept draft of that note).
+  function closeAllMenus({ discardNote = false } = {}) {
+    if (!discardNote) commitDirtyQuickNote();
+    else if (state.popNoteId && $("#pop-note")?.classList.contains("open")) safeDel(state.popNoteDrafts, state.popNoteId);
+    cancelSubIntent();
+    const ae = document.activeElement;
+    const menuHadFocus = Boolean(ae && ae.closest && ae.closest(".rx-menu.open, .popover.open"));
+    state.popTrigger = null;
+    $$(".rx-menu.open, .popover.open").forEach((el) => el.classList.remove("open"));
+    $$(".ctx-row.sub-open").forEach((r) => r.classList.remove("sub-open"));
+    $$(".rx-menu .is-focus").forEach((x) => x.classList.remove("is-focus"));
+    $$(".chain-node.is-open").forEach((el) => el.classList.remove("is-open"));
+    $("#menu-shield")?.classList.add("hidden");
+    state.menuKbdItem = null;
+    setCtxRow(null);
+    hideTooltip();
+    const back = state.menuReturnFocus;
+    const backKey = state.menuReturnKey;
+    state.menuReturnFocus = null;
+    state.menuReturnKey = null;
+    if (menuHadFocus) {
+      // A row trigger a re-render replaced meanwhile (a save's refresh) is found again in its row.
+      focusReturnTarget(back, backKey);
+      // A trigger that cannot take focus (e.g. the tags cell) never leaves it in the closed layer.
+      if (document.activeElement === ae) ae.blur();
+    }
+  }
+
+  // Outside dismissal (document click, scroll): closeAllMenus, which saves an edited quick note.
+  function dismissMenusOutside() {
+    closeAllMenus();
+  }
+
+  // Places a menu / popover and opens it.
+  // - point {x, y} (right-click): at the pointer +1px, flipped to the other side of the pointer when
+  //   it would overflow; the scale animation starts from the corner nearest the pointer.
+  // - element anchor: under the anchor with a 2px gap (above when there is no room), left-aligned
+  //   (right-aligned with alignRight); menus are at least max(200, anchor width) wide.
   function placeFloating(el, anchorOrPt, alignRight = false) {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const a = anchorOrPt instanceof Element ? anchorOrPt.getBoundingClientRect() : null;
+    if (el.classList.contains("rx-menu")) el.style.minWidth = a ? `${Math.round(Math.max(200, a.width))}px` : "";
+    el.style.left = "0px";
+    el.style.top = "0px";
     el.classList.add("open");
     const w = el.offsetWidth || el.getBoundingClientRect().width;
     const h = el.offsetHeight || el.getBoundingClientRect().height;
-    let x = 0, y = 0;
-    if (anchorOrPt instanceof Element) {
-      const a = anchorOrPt.getBoundingClientRect();
+    let x = 0, y = 0, fromRight = false, fromBottom = false;
+    if (a) {
       x = alignRight ? a.right - w : a.left;
-      y = a.bottom + 6;
-      if (y + h > window.innerHeight - 10) y = Math.max(10, a.top - h - 6);
+      fromRight = alignRight;
+      y = a.bottom + 2;
+      if (y + h > vh - 8 && a.top - h - 2 >= 8) { y = a.top - h - 2; fromBottom = true; }
     } else {
-      x = anchorOrPt.x;
-      y = anchorOrPt.y;
+      const px = Number(anchorOrPt?.x) || 0, py = Number(anchorOrPt?.y) || 0;
+      x = px + 1;
+      y = py + 1;
+      if (x + w > vw - 8 && px - w - 1 >= 8) { x = px - w - 1; fromRight = true; }
+      if (y + h > vh - 8 && py - h - 1 >= 8) { y = py - h - 1; fromBottom = true; }
     }
-    x = Math.max(8, Math.min(window.innerWidth - w - 8, x));
-    y = Math.max(8, Math.min(window.innerHeight - h - 8, y));
-    el.style.left = `${x}px`;
-    el.style.top = `${y}px`;
+    x = Math.max(8, Math.min(vw - w - 8, x));
+    y = Math.max(8, Math.min(vh - h - 8, y));
+    el.style.left = `${Math.round(x)}px`;
+    el.style.top = `${Math.round(y)}px`;
+    el.style.setProperty("--menu-origin", `${fromBottom ? "bottom" : "top"} ${fromRight ? "right" : "left"}`);
+  }
+
+  // Opens an .rx-menu (context menu, proxy / account quick menus): placement, click shield, focus on
+  // the menu itself for the keyboard. A keyboard-opened menu starts with its first item focused.
+  function openMenu(menu, anchorOrPt, { alignRight = false, byKeyboard = false } = {}) {
+    const ae = document.activeElement;
+    state.menuReturnFocus = ae && ae !== document.body && !menu.contains(ae) ? ae : null;
+    state.menuReturnKey = rowReturnKey(state.menuReturnFocus);
+    $$(".ctx-row.sub-open", menu).forEach((r) => r.classList.remove("sub-open"));
+    $$(".is-focus", menu).forEach((x) => x.classList.remove("is-focus"));
+    $$(".ctx-submenu", menu).forEach((s) => { s.classList.remove("flip-left"); s.style.top = ""; });
+    state.menuKbdItem = null;
+    cancelSubIntent();
+    placeFloating(menu, anchorOrPt, alignRight);
+    $("#menu-shield")?.classList.remove("hidden");
+    try { menu.focus({ preventScroll: true }); } catch {}
+    if (byKeyboard) menuMoveFocus(menu, menuLevelItems(menu)[0] || null);
+  }
+
+  // Opens a .popover (pass-through outside clicks, no shield: T6). Like a menu it remembers what had
+  // focus (else its trigger) so Escape / Tab out hand focus back there (closeAllMenus), and it moves
+  // focus inside so the keyboard reaches its content: `focus` is an element, "panel" (the popover
+  // itself, a Tab starting point), false (the caller focuses), or null (the first focusable).
+  function openPopover(pop, anchor, { alignRight = false, focus = null } = {}) {
+    const ae = document.activeElement;
+    const trig = anchor instanceof Element ? anchor : null;
+    state.menuReturnFocus = ae && ae !== document.body && !pop.contains(ae) ? ae : trig;
+    state.menuReturnKey = rowReturnKey(state.menuReturnFocus);
+    state.popTrigger = trig;
+    placeFloating(pop, anchor, alignRight);
+    if (focus === false) return;
+    const target = focus === "panel" ? pop : (focus && isShown(focus) && !focus.disabled ? focus : null) || focusablesIn(pop)[0] || pop;
+    if (target === pop && !pop.hasAttribute("tabindex")) pop.setAttribute("tabindex", "-1");
+    try { target.focus({ preventScroll: true }); } catch {}
+  }
+
+  // ---- Menu keyboard model (virtual focus: DOM focus stays on the menu, .is-focus marks the item) ----
+  function menuItemUsable(el) {
+    return Boolean(el) && !el.disabled && el.getClientRects().length > 0;
+  }
+
+  // Items of one level: the root menu (tiles, items, colour dots; never submenu content) or a submenu.
+  function menuLevelItems(level) {
+    const isSub = level.classList.contains("ctx-submenu");
+    return $$(".ctx-top-btn, .ctx-item, .ctx-color-dot", level).filter((el) => {
+      const sub = el.closest(".ctx-submenu");
+      return (isSub ? sub === level : !sub) && menuItemUsable(el);
+    });
+  }
+
+  function menuMoveFocus(menu, item) {
+    $$(".is-focus", menu).forEach((x) => x.classList.remove("is-focus"));
+    state.menuKbdItem = item || null;
+    if (!item) return;
+    item.classList.add("is-focus");
+    item.scrollIntoView?.({ block: "nearest" });
+  }
+
+  // DOM focus left on an item of another .ctx-row (e.g. a programmatic focus) would keep that row's
+  // submenu shown through :focus-within (kept for keyboard users, T5) beside the one being opened:
+  // hand focus back to the menu itself (the keyboard cursor is the virtual .is-focus anyway).
+  function releaseRowFocus(menu, keepRow = null) {
+    const ae = document.activeElement;
+    if (!menu || !ae || ae === menu || !menu.contains(ae)) return;
+    const r = ae.closest(".ctx-row");
+    if (r && (!keepRow || !r.contains(keepRow))) { try { menu.focus({ preventScroll: true }); } catch {} }
+  }
+
+  // Opens the submenu of a .ctx-row (closing its siblings) and keeps it on screen: flips it to the
+  // left when there is no room on the right (measured width, not a constant), and lifts it when it
+  // would overflow the bottom.
+  function openSubmenu(row) {
+    if (!row) return;
+    releaseRowFocus(row.closest(".rx-menu"), row);
+    const parent = row.parentElement;
+    $$(":scope > .ctx-row.sub-open", parent).forEach((r) => { if (r !== row) r.classList.remove("sub-open"); });
+    const sub = $(":scope > .ctx-submenu", row);
+    if (sub && !row.classList.contains("sub-open")) subOpenedAt.set(sub, performance.now());
+    row.classList.add("sub-open");
+    if (!sub) return;
+    sub.classList.remove("flip-left");
+    sub.style.top = "";
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const r = row.getBoundingClientRect();
+    const sw = sub.offsetWidth, sh = sub.offsetHeight;
+    if (r.right + sw > vw - 8 && r.left - sw >= 8) sub.classList.add("flip-left");
+    if (r.top - 4 + sh > vh - 8) {
+      // Grow upward (Roxy: top = -(h - itemH), last item level with the parent item); lift further
+      // only when that still overflows, and never above the viewport.
+      const aligned = -(sh - r.height) + 4;
+      const fit = vh - 8 - sh - r.top;
+      sub.style.top = `${Math.round(Math.max(8 - r.top, Math.min(aligned, fit)))}px`;
+    }
+  }
+
+  function closeSubmenus(scope) {
+    releaseRowFocus(scope?.closest?.(".rx-menu") || null);
+    $$(".ctx-row.sub-open", scope).forEach((r) => r.classList.remove("sub-open"));
+  }
+
+  // Submenu hover intent (menu-aim): with no submenu open, hovering a .ctx-row opens its submenu at
+  // once. Once one is open, entering another parent-level item never switches (or closes) it while
+  // the pointer is on the move: the switch happens once the pointer rests on that item
+  // (SWITCH_REST_MS, within SWITCH_JITTER_PX), or after SWITCH_MAX_MS; a pointer that reaches the
+  // open submenu cancels it. So any path into the submenu (straight, diagonal, or one that sags
+  // down, even down-left, across the rows below before turning right) keeps it, and a deliberate
+  // move to a sibling switches as soon as the pointer settles there (about SWITCH_REST_MS + one
+  // SWITCH_CHECK_MS after it stops).
+  // A mouse click on a submenu item counts only when the press began on that same item and the
+  // submenu has been open for SUB_CLICK_GUARD_MS: content that just appeared under the pointer
+  // is never activated by a click meant for what was there before.
+  // (CSS keeps the :hover-only submenus of the other rows hidden meanwhile.)
+  // Aim (aimAtSubmenu): the triangle from the point where the pointer left the open row (or its
+  // submenu) to the submenu's near corners (SWITCH_AIM_SLACK_PX), plus any net sideways move toward
+  // the submenu's side (at least SWITCH_AIM_MIN_PX and a fifth of the vertical move), is the path of
+  // a pointer heading for the submenu. A pointer resting on a sibling there switches only after a
+  // grace time: SWITCH_AIMED_REST_MS, or SWITCH_DEEP_REST_MS in the approach zone right in front of
+  // the submenu (within SWITCH_AIM_DEEP_PX of its near edge, level with it give or take one row),
+  // where a curved path that dips onto a sibling turns and hesitates. A move straight down / up to a
+  // sibling, or back away from the submenu, is a deliberate choice and switches after
+  // SWITCH_REST_MS; a click on the sibling switches at once. The aim only protects a row the pointer
+  // settled on (switched to by a rest or click, or rested on for SWITCH_SETTLE_MS): a row merely
+  // passed over on the way to another one (it opened at once, no submenu being open) never holds
+  // that one back.
+  // A hover switch the pointer did not wait for (it moved on within SWITCH_REACT_MS of the switch:
+  // a move planned before the new submenu appeared, e.g. a hesitation longer than the grace) never
+  // lets that move's click land on the new submenu: until the pointer has rested SUB_CONFIRM_REST_MS
+  // inside it, a mouse click there is ignored. So a hover switch can never activate a sibling's item.
+  const SWITCH_REST_MS = 90;
+  const SWITCH_AIMED_REST_MS = 350;
+  const SWITCH_DEEP_REST_MS = 750;
+  const SWITCH_SETTLE_MS = 120;
+  const SWITCH_AIM_MIN_PX = 6;
+  const SWITCH_AIM_SLACK_PX = 12;
+  const SWITCH_AIM_DEEP_PX = 72;
+  const SWITCH_JITTER_PX = 3;
+  const SWITCH_CHECK_MS = 40;
+  const SWITCH_MAX_MS = 1500;
+  const SWITCH_REACT_MS = 250;
+  const SUB_CONFIRM_REST_MS = 250;
+  const SUB_CLICK_GUARD_MS = 250;
+
+  // Point p inside triangle a-b-c (edges included).
+  function inTriangle(p, a, b, c) {
+    const s = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+    const d1 = s(p, a, b);
+    const d2 = s(p, b, c);
+    const d3 = s(p, c, a);
+    const neg = d1 < 0 || d2 < 0 || d3 < 0;
+    const pos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(neg && pos);
+  }
+
+  // Is the pointer (p), which left the open row `openRow` at `from`, heading for its submenu?
+  // "deep": in the approach zone right in front of it; "aimed": on a path toward it; "": neither.
+  function aimAtSubmenu(openRow, from, p) {
+    const sub = openRow && $(":scope > .ctx-submenu", openRow);
+    if (!sub || !from || !p) return "";
+    const sr = sub.getBoundingClientRect();
+    const rr = openRow.getBoundingClientRect();
+    if (!sr.width || !sr.height) return "";
+    const right = sr.left + sr.width / 2 >= rr.left + rr.width / 2;
+    const dx = (p.x - from.x) * (right ? 1 : -1);
+    const nx = right ? sr.left : sr.right;
+    const toward = dx >= Math.max(SWITCH_AIM_MIN_PX, Math.abs(p.y - from.y) * 0.2);
+    if (!toward && !(dx > 0 && inTriangle(p, from, { x: nx, y: sr.top - SWITCH_AIM_SLACK_PX }, { x: nx, y: sr.bottom + SWITCH_AIM_SLACK_PX }))) return "";
+    const gap = (nx - p.x) * (right ? 1 : -1); // what is left to the submenu's near edge
+    const level = p.y >= sr.top - rr.height && p.y <= sr.bottom + rr.height;
+    return dx >= SWITCH_AIM_MIN_PX && gap <= SWITCH_AIM_DEEP_PX && level ? "deep" : "aimed";
+  }
+  const subOpenedAt = new WeakMap();
+  let subIntentTimer = 0;
+  function cancelSubIntent() {
+    if (subIntentTimer) clearTimeout(subIntentTimer);
+    subIntentTimer = 0;
+  }
+
+  // Keydown while an .rx-menu is open (document, capture): ↑/↓ (horizontal groups such as the
+  // shortcut tiles and the colour dots count as one stop), ←/→ inside a group, → opens a submenu and
+  // ← closes it, Home/End, Enter/Space activate, Tab closes, a letter jumps to the next item whose
+  // label starts with it. Escape is left to the global handler (menus close first).
+  function handleMenuKeydown(e) {
+    const menu = $(".rx-menu.open");
+    if (!menu || e.isComposing) return;
+    if (e.target?.closest?.("input, textarea, select") && !menu.contains(e.target)) return;
+    cancelSubIntent(); // the keyboard takes over from a pending hover switch
+    const k = e.key;
+    if (k === "Escape") return;
+    if (k === "Tab") { closeAllMenus(); return; }
+    let cur = state.menuKbdItem && menu.contains(state.menuKbdItem) && menuItemUsable(state.menuKbdItem) ? state.menuKbdItem : null;
+    const level = cur?.closest(".ctx-submenu") || menu;
+    const items = menuLevelItems(level);
+    const group = (el) => el?.closest(".ctx-top-3, .ctx-colors-row") || null;
+    const groupEntry = (el) => {
+      const g = group(el);
+      if (!g) return el;
+      return $(".ctx-color-dot.is-sel", g) && menuItemUsable($(".ctx-color-dot.is-sel", g)) ? $(".ctx-color-dot.is-sel", g) : items.find((x) => group(x) === g) || el;
+    };
+    const handled = () => { e.preventDefault(); e.stopPropagation(); };
+    if (k === "ArrowDown" || k === "ArrowUp") {
+      handled();
+      if (!items.length) return;
+      if (level === menu) closeSubmenus(menu);
+      if (!cur) return menuMoveFocus(menu, groupEntry(k === "ArrowDown" ? items[0] : items[items.length - 1]));
+      const dir = k === "ArrowDown" ? 1 : -1;
+      const g = group(cur);
+      let i = items.indexOf(cur);
+      do { i = (i + dir + items.length) % items.length; } while (g && group(items[i]) === g && items[i] !== cur);
+      menuMoveFocus(menu, groupEntry(items[i]));
+    } else if (k === "Home" || k === "End") {
+      handled();
+      if (items.length) menuMoveFocus(menu, groupEntry(k === "Home" ? items[0] : items[items.length - 1]));
+    } else if (k === "ArrowRight" || k === "ArrowLeft") {
+      handled();
+      if (!cur) return;
+      const g = group(cur);
+      if (g) {
+        const gi = items.filter((x) => group(x) === g);
+        const j = gi.indexOf(cur) + (k === "ArrowRight" ? 1 : -1);
+        if (j >= 0 && j < gi.length) menuMoveFocus(menu, gi[j]);
+        return;
+      }
+      const row = cur.parentElement?.classList.contains("ctx-row") ? cur.parentElement : null;
+      if (k === "ArrowRight" && row && cur === $(":scope > .ctx-item", row)) {
+        openSubmenu(row);
+        const sub = $(":scope > .ctx-submenu", row);
+        if (sub) menuMoveFocus(menu, menuLevelItems(sub)[0] || cur);
+      } else if (k === "ArrowLeft" && level !== menu) {
+        const parentRow = level.closest(".ctx-row");
+        parentRow?.classList.remove("sub-open");
+        menuMoveFocus(menu, parentRow ? $(":scope > .ctx-item", parentRow) : null);
+      }
+    } else if (k === "Enter" || k === " " || k === "Spacebar") {
+      handled();
+      if (!cur) return;
+      const row = cur.parentElement?.classList.contains("ctx-row") ? cur.parentElement : null;
+      if (row && cur === $(":scope > .ctx-item", row)) {
+        openSubmenu(row);
+        const sub = $(":scope > .ctx-submenu", row);
+        if (sub) menuMoveFocus(menu, menuLevelItems(sub)[0] || cur);
+        return;
+      }
+      cur.click();
+    } else if (k.length === 1 && /\S/.test(k) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ch = k.toLowerCase();
+      const start = cur ? items.indexOf(cur) : -1;
+      for (let n = 1; n <= items.length; n++) {
+        const it = items[(start + n) % items.length];
+        const label = (it.textContent || it.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (label.startsWith(ch)) { handled(); menuMoveFocus(menu, it); return; }
+      }
+    }
   }
 
   // --------------------------------------------------------------------------
-  // Roxy Rich Black Hover Tooltip
+  // Tooltips: one rich card (#rx-tooltip, chain nodes) + one simple tip (#tip-sm, [data-tip]).
+  // Both: centred above the anchor (below when there is no room), clamped 8px inside the viewport,
+  // pointer-events none (never block a click), hidden at once on leave / scroll / wheel / press /
+  // Escape / resize. Text of simple tips goes in via textContent.
   // --------------------------------------------------------------------------
+  const RICH_TIP_DELAY = 120; // T4: the P2-4i budget is 180ms (Roxy uses 200)
+  const SMALL_TIP_DELAY = 500;
+
+  function placeTip(tip, anchor, gap) {
+    // Measure at the viewport origin: a fixed box with width:auto is sized to the room right of its
+    // current left, so a tip last placed near the right edge would be measured narrow and tall
+    // (wrapped) here and then lay out wider once moved, off-centre and floating above its anchor.
+    tip.classList.remove("below", "right");
+    tip.style.left = "0px";
+    tip.style.top = "0px";
+    const a = anchor.getBoundingClientRect();
+    const w = tip.offsetWidth;
+    const h = tip.offsetHeight;
+    if (anchor.dataset?.tipPos === "right" && a.right + gap + w + 8 <= window.innerWidth) {
+      // Beside the anchor (collapsed sidebar rail), vertically centred, arrow on the left edge.
+      const cy = a.top + a.height / 2;
+      const ry = Math.max(8, Math.min(window.innerHeight - h - 8, cy - h / 2));
+      tip.classList.add("right");
+      tip.style.left = `${Math.round(a.right + gap)}px`;
+      tip.style.top = `${Math.round(ry)}px`;
+      tip.style.setProperty("--arrow-y", `${Math.round(Math.max(8, Math.min(h - 8, cy - Math.round(ry))))}px`);
+      return;
+    }
+    const cx = a.left + a.width / 2;
+    const x = Math.max(8, Math.min(window.innerWidth - w - 8, cx - w / 2));
+    let y = a.top - h - gap;
+    const below = y < 8;
+    if (below) y = a.bottom + gap;
+    tip.classList.toggle("below", below);
+    tip.style.left = `${Math.round(x)}px`;
+    tip.style.top = `${Math.round(y)}px`;
+    tip.style.setProperty("--arrow-x", `${Math.round(Math.max(10, Math.min(w - 10, cx - Math.round(x))))}px`);
+  }
+
   function showTooltip(anchor, html) {
     clearTimeout(state.ttTimer);
     if (!anchor || !anchor.isConnected) return;
     if ($(".rx-menu.open, .popover.open")) return;
     state.ttAnchor = anchor;
     state.ttTimer = setTimeout(() => {
-      if (!anchor || !anchor.isConnected || $(".rx-menu.open, .popover.open")) {
+      if (state.ttAnchor !== anchor || !anchor.isConnected || $(".rx-menu.open, .popover.open")) {
         hideTooltip();
         return;
       }
+      hideSmallTip();
       const tt = $("#rx-tooltip");
+      tt.classList.remove("show");
       tt.innerHTML = html;
+      placeTip(tt, anchor, 4);
+      void tt.offsetWidth; // start the slide from the side chosen above
       tt.classList.add("show");
-      const a = anchor.getBoundingClientRect();
-      const r = tt.getBoundingClientRect();
-      let x = a.left - 8;
-      let y = a.top - r.height - 8;
-      if (y < 8) y = a.bottom + 8;
-      x = Math.max(8, Math.min(window.innerWidth - r.width - 8, x));
-      tt.style.left = `${x}px`;
-      tt.style.top = `${y}px`;
-    }, 80);
+    }, RICH_TIP_DELAY);
   }
 
-  function hideTooltip() {
+  function showSmallTip(anchor) {
+    const text = asStr(anchor?.dataset?.tip).trim();
+    if (!text || !anchor.isConnected) return;
+    const tip = $("#tip-sm");
+    if (!tip) return;
+    tip.classList.remove("show");
+    tip.classList.toggle("wide", anchor.dataset.tipWide === "1"); // e.g. a whole window id on one line
+    tip.textContent = text;
+    placeTip(tip, anchor, 6);
+    void tip.offsetWidth;
+    tip.classList.add("show");
+  }
+
+  function hideSmallTip() {
+    clearTimeout(state.tipTimer);
+    state.tipAnchor = null;
+    $("#tip-sm")?.classList.remove("show");
+  }
+
+  // Rich card only: leaving a chain node must not cancel a simple tip just armed on the element the
+  // pointer moved onto (pointerover on the new target fires before the node's mouseout).
+  function hideRichTooltip() {
     state.ttHoverSeq++;
     clearTimeout(state.ttTimer);
     state.ttAnchor = null;
     $("#rx-tooltip")?.classList.remove("show");
+  }
+
+  function hideTooltip() {
+    hideRichTooltip();
+    hideSmallTip();
+  }
+
+  // "最后刷新: 3分钟前" on the list refresh buttons (attribute only; refreshed every 60s)
+  function relTimeFromMs(ts) {
+    if (!ts) return "尚未刷新";
+    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diff < 60) return "刚刚";
+    if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+    return `${Math.floor(diff / 86400)}天前`;
+  }
+
+  function updateRefreshTips() {
+    const rel = relTimeFromMs(state.lastRefreshAt);
+    $("#btn-tb-refresh")?.setAttribute("data-tip", `最后刷新: ${rel}`);
+    $("#btn-top-refresh")?.setAttribute("data-tip", `最后刷新: ${rel}`);
   }
 
   // --------------------------------------------------------------------------
@@ -491,8 +1617,34 @@
     $$("[data-density]").forEach((b) => b.classList.toggle("primary", b.dataset.density === v));
   }
 
+  // Collapsed rail: every nav icon (and the create button) gets its label as a right-hand tip; the
+  // expanded sidebar shows the labels, so the tips are removed again. The collapsed rail hides the
+  // label spans (display:none drops them from the accessibility tree), so each icon button also gets
+  // the label as its aria-label while collapsed; expanded, the visible label names it again.
   function applySidebarCollapsed(flag) {
-    $("#sidebar").classList.toggle("collapsed", Boolean(flag));
+    const on = Boolean(flag);
+    $("#sidebar").classList.toggle("collapsed", on);
+    $$("#sidebar .nav-item").forEach((el) => {
+      const label = asStr(el.querySelector(".nav-label")?.textContent).trim();
+      if (on && label) {
+        el.dataset.tip = label;
+        el.dataset.tipPos = "right";
+        el.dataset.tipDelay = "200";
+        el.setAttribute("aria-label", label);
+      } else {
+        delete el.dataset.tip;
+        delete el.dataset.tipPos;
+        delete el.dataset.tipDelay;
+        el.removeAttribute("aria-label");
+      }
+    });
+    const cta = $("#btn-new-profile"); // keeps its own tip (with the shortcut); only its side changes
+    if (cta) {
+      const ctaLabel = asStr(cta.querySelector(".cta-label")?.textContent).trim();
+      if (on) { cta.dataset.tipPos = "right"; if (ctaLabel) cta.setAttribute("aria-label", ctaLabel); }
+      else { delete cta.dataset.tipPos; cta.removeAttribute("aria-label"); }
+    }
+    hideSmallTip();
     A.getExtras().sidebarCollapsed = Boolean(flag);
     A.saveExtras();
   }
@@ -500,38 +1652,163 @@
   // --------------------------------------------------------------------------
   // Data Refresh & Status Rendering (Preserving Open Dropdowns & Active Inputs)
   // --------------------------------------------------------------------------
+  // Quick-tag toggles still being saved stay visible on top of any snapshot (a poll that was served
+  // before the save landed), so the popover and the row never flicker back or toggle twice.
+  function applyTagOverlay(p) {
+    const ov = p && state.tagOverlay[p.id];
+    if (!ov) return;
+    const set = new Set(safeTagsList(p));
+    ov.forEach((on, t) => { if (on) set.add(t); else set.delete(t); });
+    p.tags = Array.from(set);
+  }
+
+  // Engine reachability, from consecutive failed refreshes: 2 in a row (one blip is not an outage,
+  // 10s of polls is), or one that timed out (a hung engine), says so in the shell (status bar,
+  // header pill, a banner over the list) until the next good answer.
+  const OFFLINE_AFTER_FAILURES = 2;
+  function setEngineOffline(on) {
+    if (state.engineOffline === on) return;
+    state.engineOffline = on;
+    $("#engine-offline-banner")?.classList.toggle("hidden", !on);
+    $("#pv-windows")?.classList.toggle("is-offline", on);
+    renderShellStatus();
+  }
+
   async function refreshAll(silent = true, isBackgroundPoll = false) {
     if (isBackgroundPoll && (state.resizingCol || $(".name-inline-input"))) return;
+    // The 5s poll never stacks: a slow or hung engine gets one poll at a time, so user requests
+    // (start / stop / save) are not queued behind dead GETs. A hung one ends at the adapter's GET
+    // timeout, so the poll carries on.
+    if (isBackgroundPoll && state.pollInFlight) return;
+    const seq = ++state.refreshSeq;
+    if (isBackgroundPoll) state.pollInFlight = true;
     try {
-      const [profData, health, kernData] = await Promise.all([A.listProfiles(), A.getHealth(), A.listKernels()]);
+      // A background poll re-reads the recycle bin only now and then (the engine sums each deleted
+      // window's directory size), unless the recycle tab is on screen.
+      const trashOpt = isBackgroundPoll && state.activeTab !== "recycle" ? "cached" : "fresh";
+      const [profData, health, kernData] = await Promise.all([A.listProfiles({ trash: trashOpt }), A.getHealth(), A.listKernels()]);
+      // An older request that answers after a newer one was applied (a poll served before a start
+      // finished) would put the old state back: drop it.
+      if (seq < state.appliedRefreshSeq) return;
+      state.appliedRefreshSeq = seq;
+      state.pollFailures = 0;
       state.profiles = profData.profiles || [];
+      state.profiles.forEach(applyTagOverlay);
+      // A window that runs now (started by the API, another client or a retry) has no launch error.
+      for (const p of state.profiles) {
+        if (p?.status?.state === "Running" && hasOwn(state.launchErr, p.id)) {
+          safeDel(state.launchErr, p.id);
+          if (state.launchErrId === p.id && $("#pop-launch-err")?.classList.contains("open")) closeAllMenus();
+        }
+      }
+      // Start warnings of runs this page did not start (API, another tab): once per run. The first
+      // load only takes note of the runs already going.
+      noteRunWarnings(!state.loaded || Boolean(state.loadError));
       state.recycleBin = profData.recycleBin || [];
+      state.trashMode = asStr(profData.trashMode, "unknown");
       state.folders = profData.folders || [];
       state.health = health || {};
       state.kernels = kernData.kernels || [];
+      if (!state.loaded || state.loadError) state.lastTbodyHtml = ""; // skeleton / error rows -> real rows
+      state.loaded = true;
+      state.loadError = "";
+      state.lastRefreshAt = Date.now();
+      state.engineOffline = false; // renderShellStatus below paints the live values again
+      $("#engine-offline-banner")?.classList.add("hidden");
+      $("#pv-windows")?.classList.remove("is-offline");
 
       renderFilterOptions();
       renderSavedViewTabs();
       renderShellStatus();
       renderWindowsTable();
       renderSecondaryDynamic();
+      updateRefreshTips();
       if (!silent) toast("列表与引擎状态已刷新");
     } catch (e) {
+      if (seq < state.appliedRefreshSeq) return; // a newer refresh already answered
+      state.pollFailures++;
+      // A GET that timed out (adapter GET_TIMEOUT_MS, 2 poll periods with no answer) is already an
+      // outage, not a blip: a hung engine says so at once.
+      if (e?.timeout) state.pollFailures = Math.max(state.pollFailures, OFFLINE_AFTER_FAILURES);
+      if (state.loaded && state.pollFailures >= OFFLINE_AFTER_FAILURES) setEngineOffline(true);
+      if (!state.loaded) {
+        // First load failed: leave the skeleton for an error empty state (重试); the 5s poll retries.
+        state.loaded = true;
+        state.loadError = asStr(e?.message, "未知错误") || "未知错误";
+        state.lastTbodyHtml = "";
+        renderWindowsTable();
+        // The shell stops saying 检测中: nothing is known until the poll reaches the engine.
+        const cdbEl = $("#st-cdb");
+        if (cdbEl) { cdbEl.textContent = "—"; cdbEl.style.color = "var(--text-3)"; }
+        $("#hdr-kernel-summary").textContent = "引擎未连接 · 自动重试中";
+        $("#btn-banner-kernels")?.setAttribute("aria-label", "内核管理：引擎未连接 · 自动重试中");
+        $("#btn-banner-kernels")?.classList.add("is-offline");
+        return;
+      }
       if (!isBackgroundPoll) toast("刷新失败: " + e.message, "err");
+    } finally {
+      if (isBackgroundPoll) state.pollInFlight = false;
     }
   }
   window.refreshProfiles = () => refreshAll(true, false);
 
+  // Refresh buttons: spinning icon + aria-busy, no toast (the list itself shows the result). A click
+  // while a refresh is in flight never runs a second fetch in parallel: it only joins the running
+  // refresh (its button spins too) and queues one more pass, so the list still reflects everything
+  // that changed before the click. The call that owns the refresh clears the busy state of every
+  // joined button once its whole loop (queued pass included) is done. Never sets `disabled`.
+  function setRefreshBusy(btn, on) {
+    if (on) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
+    $("svg", btn)?.classList.toggle("spinning", on);
+  }
+
+  async function manualRefresh(btn) {
+    hideTooltip();
+    if (btn) {
+      state.refreshBtns.add(btn);
+      setRefreshBusy(btn, true);
+    }
+    if (state.refreshing) {
+      state.refreshQueued = true;
+      return;
+    }
+    state.refreshing = true;
+    const t0 = Date.now();
+    try {
+      do {
+        state.refreshQueued = false;
+        await refreshAll(true, false);
+      } while (state.refreshQueued);
+    } finally {
+      state.refreshing = false;
+      const btns = [...state.refreshBtns];
+      state.refreshBtns.clear();
+      // keep one visible turn of the icon even when the fetch is instant; a button that joined a
+      // newer refresh in the meantime stays busy (that refresh's owner clears it)
+      setTimeout(() => {
+        btns.forEach((b) => { if (!state.refreshBtns.has(b)) setRefreshBusy(b, false); });
+      }, Math.max(0, 600 - (Date.now() - t0)));
+    }
+  }
+
   function renderShellStatus() {
     const h = state.health || {};
-    $("#st-addr").textContent = `${h.host || "127.0.0.1"}:${h.port || 5055}`;
+    // The engine serves this page: without a health answer its address is the page's own host.
+    $("#st-addr").textContent = h.host && h.port ? `${h.host}:${h.port}` : (location.host || "—");
     if (h.name && asLow(h.name).includes("rust")) $("#hdr-engine-tag").textContent = "Rust";
-    $("#legacy-dot")?.classList.toggle("hidden", !h.hasLegacyWorkspace);
+    // A brand dot while an original Workspace is detected and not yet imported in this session.
+    const legacyHint = Boolean(h.hasLegacyWorkspace) && !state.legacyImported;
+    $("#legacy-dot")?.classList.toggle("hidden", !legacyHint);
+    const legacyTip = legacyHint ? "已检测到原版 Kameleo Workspace：点击导入 profile.bin" : "从原版 Kameleo Workspace 导入 profile.bin";
+    $("#btn-top-legacy")?.setAttribute("aria-label", legacyTip);
+    $("#btn-top-legacy")?.setAttribute("data-tip", legacyTip);
 
     const cdbEl = $("#st-cdb");
+    const known = Boolean(state.health) && !state.engineOffline; // offline: last answers are not facts
     if (cdbEl) {
-      cdbEl.textContent = h.hasCdb ? "已就绪" : "缺失";
-      cdbEl.style.color = h.hasCdb ? "var(--green)" : "var(--red)";
+      // Text-only status: the AA text tokens (the bright --green / --red are for dots and icons).
+      cdbEl.textContent = !known ? "—" : h.hasCdb ? "已就绪" : "缺失";
+      cdbEl.style.color = !known ? "var(--text-3)" : h.hasCdb ? "var(--green-text)" : "var(--red-text)";
     }
 
     const runCnt = Number.isFinite(h.runningCount)
@@ -542,15 +1819,21 @@
 
     const ch = state.kernels.filter((k) => asLow(k.engine, "chroma") !== "junglefox");
     const jf = state.kernels.filter((k) => asLow(k.engine) === "junglefox");
-    if (ch.length && jf.length) {
-      $("#hdr-kernel-summary").textContent = `Chroma ${ch[0].majorVersion || ""} · Junglefox ${jf[0].majorVersion || ""} · 无限窗口 →`;
+    // Offline, the pill is a neutral status (no brand gradient, no → call to action).
+    $("#btn-banner-kernels")?.classList.toggle("is-offline", Boolean(state.engineOffline));
+    if (state.engineOffline) {
+      $("#hdr-kernel-summary").textContent = "引擎未连接 · 自动重试中";
+    } else if (ch.length && jf.length) {
+      $("#hdr-kernel-summary").textContent = `Chroma ${ch[0].majorVersion || ""} · Junglefox ${jf[0].majorVersion || ""} · 无限窗口`;
     } else if (ch.length) {
-      $("#hdr-kernel-summary").textContent = `离线 Chroma ${ch[0].majorVersion || ""} · 无限窗口 →`;
+      $("#hdr-kernel-summary").textContent = `离线 Chroma ${ch[0].majorVersion || ""} · 无限窗口`;
     } else if (jf.length) {
-      $("#hdr-kernel-summary").textContent = `离线 Junglefox ${jf[0].majorVersion || ""} · 无限窗口 →`;
+      $("#hdr-kernel-summary").textContent = `离线 Junglefox ${jf[0].majorVersion || ""} · 无限窗口`;
     } else {
-      $("#hdr-kernel-summary").textContent = "未检测到本地内核 · 点击安装 →";
+      $("#hdr-kernel-summary").textContent = "未检测到本地内核 · 点击安装";
     }
+    // Below 1100px the pill is icon-only (its text is display:none), so it carries its own name.
+    $("#btn-banner-kernels")?.setAttribute("aria-label", `内核管理：${$("#hdr-kernel-summary").textContent}`);
     $("#nav-kernel-cnt").textContent = String(state.kernels.length);
     $("#nav-folder-cnt").textContent = String(state.folders.length);
     const liveIds = new Set(state.profiles.map((p) => p.id));
@@ -621,7 +1904,7 @@
     $("#custom-views-host").innerHTML = views.map((v) => `
       <button class="tab-btn ${state.activeTab === "view:" + v.id ? "active" : ""}" data-wt="view:${esc(v.id)}">
         <span>${esc(v.name)}</span>
-        <span class="tab-close-x" data-del-view="${esc(v.id)}" title="删除视图">×</span>
+        <span class="tab-close-x" data-del-view="${esc(v.id)}" data-tip="删除视图" aria-hidden="true">×</span>
       </button>
     `).join("");
     $$(".tab-btn[data-wt]").forEach((b) => b.classList.toggle("active", b.dataset.wt === state.activeTab));
@@ -648,16 +1931,58 @@
     };
   }
 
+  // The project a new / moved window lands in when none is given: the existing default project
+  // (默认项目, else an English "Default" the engine made), never a second one next to it; 默认项目
+  // when neither exists yet.
+  const DEFAULT_FOLDER_NAMES = Object.freeze(["默认项目", "Default"]);
+  function knownFolderNames() {
+    return new Set([...state.folders.map((f) => asStr(f).trim()), ...state.profiles.map((p) => asStr(p.folder).trim())]);
+  }
+  function defaultFolderName() {
+    const have = knownFolderNames();
+    return DEFAULT_FOLDER_NAMES.find((n) => have.has(n)) || DEFAULT_FOLDER_NAMES[0];
+  }
+  // A stored quick-create project: the untouched old default "Default" while no such project
+  // exists means the default project too.
+  function resolveFolderPref(raw) {
+    const f = asStr(raw).trim();
+    if (!f || (f === "Default" && !knownFolderNames().has("Default"))) return defaultFolderName();
+    return f;
+  }
+  // The project the windows share (the move dialog's starting value), else the default project.
+  function commonFolderOf(ids) {
+    const fs = new Set(ids.map((x) => asStr(state.profiles.find((p) => p.id === x)?.folder).trim()));
+    const one = fs.size === 1 ? [...fs][0] : "";
+    return one || defaultFolderName();
+  }
+
+  // 编号 (KM-n) of a live window, from one stable code map per profiles array (state.profiles is
+  // replaced, never mutated, on each refresh), so a search does not rebuild it for every row.
+  let liveCodeCache = { src: null, map: null };
+  function liveProfileCode(id) {
+    if (liveCodeCache.src !== state.profiles) liveCodeCache = { src: state.profiles, map: buildStableProfileCodeMap(state.profiles) };
+    return liveCodeCache.map.get(id) || 0;
+  }
+
   function matchesBaseSearch(p) {
     const q = $("#search-input").value.trim().toLowerCase();
     if (!q) return true;
     const tags = safeTagsList(p);
     if (q.startsWith("#")) return tags.some((t) => t.toLowerCase().includes(q.slice(1)));
     const geo = getProfileGeo(p);
-    return [
+    const parts = [
       asStr(p.name), asStr(p.id), asStr(p.folder, "Default"),
       asStr(p.notes), asStr(p.proxy?.host), asStr(geo?.ip), ...tags,
-    ].join(" ").toLowerCase().includes(q);
+    ];
+    // The 编号 column (KM-n; live windows only, the bin shows the id instead): a whole code ("KM-8")
+    // finds that window alone, not KM-80..KM-89; a partial one ("km-") matches as text.
+    const code = p?.id ? liveProfileCode(p.id) : 0;
+    if (code) {
+      const whole = /^km-?(\d+)$/.exec(q);
+      if (whole && Number(whole[1]) === code) return true;
+      if (!whole) parts.push(`km-${code}`);
+    }
+    return parts.join(" ").toLowerCase().includes(q);
   }
 
   function getFilteredRows() {
@@ -694,14 +2019,25 @@
     });
 
     const codeRank = buildStableProfileCodeMap(src);
-    const dir = state.sortDir === "asc" ? 1 : -1;
+    // No active sort ("none" in the tri-state) = the first-load order: 编号 newest first; in the
+    // recycle bin the most recently deleted window first (its 最后更新 column shows 删除时间).
+    const key = state.sortKey || (isRecycle ? "updated" : "code");
+    const dir = state.sortKey ? (state.sortDir === "asc" ? 1 : -1) : -1;
+    const byCode = (a, b) => (codeRank.get(a.id) || 0) - (codeRank.get(b.id) || 0);
+    const tsOf = (v) => {
+      const t = new Date(v || 0).getTime();
+      return Number.isFinite(t) ? t : 0;
+    };
     list.sort((a, b) => {
-      if (state.sortKey === "code") return dir * ((codeRank.get(a.id) || 0) - (codeRank.get(b.id) || 0));
-      if (state.sortKey === "name") return dir * asStr(a.name).localeCompare(asStr(b.name), "zh-CN");
-      if (state.sortKey === "folder") return dir * asStr(a.folder, "Default").localeCompare(asStr(b.folder, "Default"), "zh-CN");
-      if (state.sortKey === "updated") return dir * (new Date(a.updatedAt || a.createdAt || 0).getTime() - new Date(b.updatedAt || b.createdAt || 0).getTime());
-      // Default sort by createdAt / updatedAt order
-      return dir * (new Date(a.createdAt || a.updatedAt || 0).getTime() - new Date(b.createdAt || b.updatedAt || 0).getTime());
+      let r = 0;
+      if (key === "code") r = byCode(a, b);
+      else if (key === "name") r = asStr(a.name).localeCompare(asStr(b.name), "zh-CN");
+      else if (key === "folder") r = asStr(a.folder, "Default").localeCompare(asStr(b.folder, "Default"), "zh-CN");
+      else if (key === "updated" && isRecycle) r = tsOf(a.deletedAt) - tsOf(b.deletedAt);
+      else if (key === "updated") r = new Date(a.updatedAt || a.createdAt || 0).getTime() - new Date(b.updatedAt || b.createdAt || 0).getTime();
+      else r = new Date(a.createdAt || a.updatedAt || 0).getTime() - new Date(b.createdAt || b.updatedAt || 0).getTime();
+      // ties keep a stable, predictable order (newest 编号 first) so a refresh never reshuffles rows
+      return dir * r || (key === "code" ? 0 : -byCode(a, b));
     });
     return list;
   }
@@ -753,29 +2089,40 @@
       sortKey: state.sortKey,
       sortDir: state.sortDir,
       showNotes: Boolean(ex.showNotes),
+      recycle: state.activeTab === "recycle",
     });
+    // In the recycle bin the 最后更新 column shows when the window was deleted (and its size).
+    const colLabel = (c) => (c.key === "updated" && state.activeTab === "recycle" ? "删除时间" : c.label);
     if (state.lastTheadSig === sig && $("#profiles-thead").children.length) {
       return;
     }
     state.lastTheadSig = sig;
-    const arrow = (key) => state.sortKey !== key
-      ? `<span class="sort-ind">⇅</span>`
-      : `<span class="sort-ind" style="color:var(--brand)">${state.sortDir === "asc" ? "▲" : "▼"}</span>`;
+    // Tri-state sort (Roxy removable-sort, rx_ic_chevron_2): two solid triangles; the active one is
+    // brand, the other (and both when unsorted) --icon-note. aria-sort on every sortable th.
+    const sortDirOf = (key) => (state.sortKey && state.sortKey === key && (state.sortDir === "asc" || state.sortDir === "desc") ? state.sortDir : "");
+    const arrow = (key) => {
+      const dir = sortDirOf(key);
+      return `<svg class="sort-ind${dir ? ` ${dir}` : ""}" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path class="up" d="M6 1.75 9.25 5.25H2.75z"/><path class="dn" d="M6 10.25 2.75 6.75h6.5z"/></svg>`;
+    };
+    const ariaSort = (key) => {
+      const dir = sortDirOf(key);
+      return dir === "asc" ? "ascending" : dir === "desc" ? "descending" : "none";
+    };
 
     $("#profiles-thead").innerHTML = `
       <tr>
-        <th style="width:40px;text-align:center"><input type="checkbox" class="cb" id="cb-all" /></th>
+        <th class="c-cb" style="width:52px"><input type="checkbox" class="cb" id="cb-all" /></th>
         ${cols.map((c, idx) => {
           const w = safeColWidth(c.width);
           const isStickyRight = c.key === "other" && idx === cols.length - 1;
           const noteEye = c.key === "notes"
-            ? ` <button class="micro-btn" id="btn-th-eye-notes" style="display:inline-grid;width:22px;height:22px;vertical-align:middle;color:${ex.showNotes ? "var(--brand)" : "var(--text-3)"}" title="切换显示 / 隐藏备注原文"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>`
+            ? ` <button class="micro-btn th-eye${ex.showNotes ? " on" : ""}" id="btn-th-eye-notes" aria-label="显示 / 隐藏备注原文" aria-pressed="${ex.showNotes ? "true" : "false"}" data-tip="${ex.showNotes ? "收起备注" : "展开备注"}" data-tip-delay="0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>`
             : "";
-          const thCls = [c.sortable ? "sortable" : "", isStickyRight ? "col-sticky-right" : ""].filter(Boolean).join(" ");
+          const thCls = [`c-${esc(c.key)}`, c.sortable ? "sortable" : "", isStickyRight ? "col-sticky-right" : ""].filter(Boolean).join(" ");
           return `
-            <th style="width:${w}px;${c.key === "other" ? "text-align:right" : ""}"
-                class="${thCls}" data-sort-col="${c.sortable ? esc(c.key) : ""}">
-              ${esc(c.label)}${noteEye}${c.sortable ? arrow(c.key) : ""}
+            <th style="width:${w}px" data-col="${esc(c.key)}"
+                class="${thCls}" data-sort-col="${c.sortable ? esc(c.key) : ""}"${c.sortable ? ` aria-sort="${ariaSort(c.key)}" tabindex="0"` : ""}>
+              ${esc(colLabel(c))}${noteEye}${c.sortable ? arrow(c.key) : ""}
               <span class="th-resizer" data-resize-col="${esc(c.key)}"></span>
             </th>`;
         }).join("")}
@@ -806,43 +2153,289 @@
       };
     }
 
+    // asc -> desc -> none (default order: 编号 newest first, as on first load)
+    const cycleSort = (k) => {
+      if (state.sortKey !== k) { state.sortKey = k; state.sortDir = "asc"; }
+      else if (state.sortDir === "asc") state.sortDir = "desc";
+      else { state.sortKey = ""; state.sortDir = ""; }
+      state.page = 1;
+      setAnchor(null);
+      renderWindowsTable();
+    };
     $$("th[data-sort-col]", $("#profiles-thead")).forEach((th) => {
       if (!th.dataset.sortCol) return;
       th.addEventListener("click", (e) => {
         if (e.target.closest(".th-resizer, button")) return;
+        // A resize drag that ends inside the header fires a click on the th: it is not a sort.
+        if (state.resizingCol || Date.now() < state.sortClickBlockedUntil) {
+          state.sortClickBlockedUntil = 0;
+          return;
+        }
+        cycleSort(th.dataset.sortCol);
+      });
+      // Sortable headers are tabbable (tabindex 0): Enter / Space sort like a click. The header is
+      // re-rendered by the sort, so focus moves to the new th of the same column.
+      th.addEventListener("keydown", (e) => {
+        if (e.target !== th || e.altKey || e.ctrlKey || e.metaKey) return;
+        if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+        e.preventDefault();
         const k = th.dataset.sortCol;
-        if (state.sortKey === k) state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
-        else { state.sortKey = k; state.sortDir = "asc"; }
-        renderWindowsTable();
+        cycleSort(k);
+        $(`#profiles-thead th[data-sort-col="${CSS.escape(k)}"]`)?.focus({ preventScroll: true });
       });
     });
 
     $$(".th-resizer", $("#profiles-thead")).forEach((handle) => {
+      // The click that may follow a drag is swallowed by the sort handler (see sortClickBlockedUntil).
+      handle.addEventListener("click", (e) => { e.stopPropagation(); });
       handle.addEventListener("mousedown", (e) => {
         e.preventDefault(); e.stopPropagation();
-        state.resizingCol = true;
+        // The mouseup of this press must not sort (the click lands on the th when the drag ends
+        // inside it): any click until shortly after mouseup is swallowed by the sort handler.
+        state.sortClickBlockedUntil = Date.now() + 400;
         const colKey = handle.dataset.resizeCol;
         const th = handle.closest("th");
-        const startX = e.clientX, startW = th.getBoundingClientRect().width;
+        const scroller = $("#pv-windows .table-scroll");
+        const col = A.getExtras().columns.find((x) => x.key === colKey);
+        if (!th || !col || !scroller) return;
+        // Model the table exactly as laid out now (configured widths + the current fit) so the
+        // dragged edge follows the cursor 1:1, including on a wide card where table-layout:fixed
+        // stretches every column proportionally. Widths stay in configured px (what is stored).
+        const shown = getVisibleColumns().filter((c) => !(tableFit.hideUpdated && c.key === "updated") && !(tableFit.hideNotes && c.key === "notes"));
+        const modelW = (c) => safeColWidth(c.width) - (safeGet(tableFit.cuts, c.key, 0) || 0);
+        const idx = shown.findIndex((c) => c.key === colKey);
+        if (idx < 0) return;
+        const startW = modelW(shown[idx]);
+        const sum0 = FIT_CB_COL_W + shown.reduce((s, c) => s + modelW(c), 0);
+        const pre0 = FIT_CB_COL_W + shown.slice(0, idx + 1).reduce((s, c) => s + modelW(c), 0);
+        const avail = scroller.clientWidth || sum0;
+        const edge0 = pre0 * Math.max(1, avail / sum0);
+        const isLast = idx === shown.length - 1;
+        const colStock = stockColWidth(colKey);
+        const stockNeed = FIT_CB_COL_W + shown.reduce((s, c) => s + stockColWidth(c.key), 0);
+        const startX = e.clientX;
+        state.resizingCol = true; // freezes applyTableFit until mouseup
         handle.classList.add("resizing");
         const onMove = (ev) => {
-          const nw = Math.max(70, Math.min(460, Math.round(startW + ev.clientX - startX)));
+          const dx = ev.clientX - startX;
+          const target = edge0 + dx; // where the dragged edge should sit, in table px
+          let d;
+          if (isLast) d = dx * Math.min(1, sum0 / avail); // sticky last column: its edge is pinned, track its width
+          else if (sum0 + target - pre0 >= avail) d = target - pre0; // table at/over the card width: 1:1
+          else d = (target * sum0 - avail * pre0) / (avail - target); // stretched: solve avail*pre/sum = target
+          let nw = Math.max(70, Math.min(460, Math.round(startW + d)));
+          // A squeezable column at exactly its stock width is auto-squeezed on a narrow card; keep
+          // a dragged width 1px off it so the release never snaps back to the squeezed width.
+          if (hasOwn(FIT_MIN_W, colKey) && nw === colStock && stockNeed > avail) nw += 1;
           th.style.width = `${nw}px`;
-          const col = A.getExtras().columns.find((x) => x.key === colKey);
-          if (col) col.width = nw;
+          col.width = nw;
         };
         const onUp = () => {
           state.resizingCol = false;
+          state.sortClickBlockedUntil = Date.now() + 250; // the click (if any) is dispatched right after this mouseup
           handle.classList.remove("resizing");
           document.removeEventListener("mousemove", onMove);
           document.removeEventListener("mouseup", onUp);
           A.saveExtras();
+          applyTableFit();
         };
         document.addEventListener("mousemove", onMove);
         document.addEventListener("mouseup", onUp);
       });
     });
+    applyTableFit();
   }
+
+  // Column fit (the stock widths of adapter.js DEFAULT_COLUMNS, total 1189 with the checkbox
+  // column, in a narrower card):
+  //  1. The stock layout's overflow first comes out of the roomy 标签 / 项目 / 备注 columns together
+  //     (up to 45px: 142 -> 128, 150 -> 128, 85 -> 76: a tag chip + "+n", a project chip and the
+  //     备注 heading still fit), and only then out of 窗口名称 (up to 43px: 183 -> 140), so at 1366
+  //     (sidebar open) 最后更新 stays and the name gives only 16px. Depends on the stock widths
+  //     only. A user-sized column is never squeezed.
+  //  2. 最后更新 hides only when BOTH the stock layout and the configured layout (each with the
+  //     squeeze from 1 where it applies) overflow the card. The stock condition means a widening
+  //     drag can never hide it on a card where the defaults fit; the configured condition means
+  //     narrowing other columns (or hiding one in 列设置) brings it back. 列设置 marks it while hidden.
+  // A user-widened column therefore scrolls the table horizontally (Roxy columnResizeMode:'expand'),
+  // and the width shown is the width stored (proportionally stretched on a wider card). Computed
+  // from configured widths (safeColWidth), never from measured scrollWidth, so it cannot oscillate.
+  // Style-only: never persists a width and never touches tbody HTML (row DOM stays stable for the
+  // refresh diff). Frozen during a resizer drag; the drag re-applies it on mouseup.
+  const FIT_CB_COL_W = 52;
+  // How far each squeezable column may give (style width only, never persisted, only while at its
+  // stock width): 标签 / 项目 / 备注 first, together (in proportion to what each can give), then
+  // 窗口名称. 操作 never shrinks (the running button + its CDP button need its full 140).
+  const FIT_MIN_W = Object.freeze(Object.assign(Object.create(null), { name: 140, tags: 128, folder: 128, notes: 76 }));
+  const FIT_SECOND = Object.freeze(["tags", "folder", "notes"]);
+  const tableFit = { cut: 0, cuts: Object.create(null), hideUpdated: false, hideNotes: false };
+  function stockColWidth(key) {
+    const def = (A.DEFAULT_COLUMNS || []).find((c) => c.key === key);
+    return safeColWidth(def ? def.width : undefined);
+  }
+  function applyTableFit() {
+    if (state.resizingCol) return;
+    const table = $("#profiles-table");
+    const thead = $("#profiles-thead");
+    const scroller = $("#pv-windows .table-scroll");
+    if (!table || !thead || !scroller) return;
+    const avail = scroller.clientWidth;
+    if (!avail) return; // page view hidden: re-applied by the ResizeObserver when shown
+    const cols = getVisibleColumns();
+    const atStock = (c) => safeColWidth(c.width) === stockColWidth(c.key);
+    const slackOf = (c) => (hasOwn(FIT_MIN_W, c.key) ? Math.max(0, stockColWidth(c.key) - FIT_MIN_W[c.key]) : 0);
+    const nameCol = cols.find((c) => c.key === "name");
+    let seconds = cols.filter((c) => FIT_SECOND.includes(c.key));
+    const nameSlack = nameCol ? slackOf(nameCol) : 0;
+    let secondSlack = seconds.reduce((s, c) => s + slackOf(c), 0);
+    let stockNeed = FIT_CB_COL_W + cols.reduce((sum, c) => sum + stockColWidth(c.key), 0);
+    const cfgNeed = FIT_CB_COL_W + cols.reduce((sum, c) => sum + safeColWidth(c.width), 0);
+    // the squeeze only applies to columns at their stock width
+    const cfgSlack = cols.filter(atStock).reduce((s, c) => s + slackOf(c), 0);
+    const tooNarrow = cols.some((c) => c.key === "updated") && stockNeed - nameSlack - secondSlack > avail && cfgNeed - cfgSlack > avail;
+    // In the recycle bin that column is 删除时间 + size (清空 N 天前 works on it): it stays, and the
+    // read-only 备注 gives way instead.
+    const hideNotes = tooNarrow && state.activeTab === "recycle" && cols.some((c) => c.key === "notes");
+    const hide = tooNarrow && !hideNotes;
+    if (hide) stockNeed -= stockColWidth("updated");
+    if (hideNotes) {
+      stockNeed -= stockColWidth("notes");
+      seconds = seconds.filter((c) => c.key !== "notes");
+      secondSlack = seconds.reduce((s, c) => s + slackOf(c), 0);
+    }
+    // Overflow of the stock layout: 标签 / 项目 / 备注 give first, shared in proportion (rounded up,
+    // so the table never ends up 1px wider than the card), the name only what is still missing.
+    let over = Math.max(0, stockNeed - avail);
+    const cuts = Object.create(null);
+    if (over > 0 && secondSlack > 0) {
+      const take = Math.min(over, secondSlack);
+      seconds.forEach((c) => {
+        const give = Math.min(slackOf(c), Math.ceil((take * slackOf(c)) / secondSlack));
+        if (give && atStock(c)) cuts[c.key] = give;
+      });
+      over -= take;
+    }
+    const nameGive = Math.min(nameSlack, Math.max(0, over));
+    if (nameCol && atStock(nameCol) && nameGive) cuts.name = nameGive;
+    table.classList.toggle("fit-hide-updated", hide);
+    table.classList.toggle("fit-hide-notes", hideNotes);
+    cols.forEach((c) => {
+      if (!hasOwn(FIT_MIN_W, c.key)) return;
+      const th = $(`th[data-col="${c.key}"]`, thead);
+      if (th) th.style.width = `${safeColWidth(c.width) - (cuts[c.key] || 0)}px`;
+    });
+    tableFit.cut = cuts.name || 0;
+    tableFit.cuts = cuts;
+    tableFit.hideUpdated = hide;
+    tableFit.hideNotes = hideNotes;
+    const fitHint = $("#col-cfg-list .col-cfg-fit-hint");
+    if (fitHint) fitHint.classList.toggle("hidden", !hide);
+  }
+
+  let tableFitRaf = 0;
+  function scheduleTableFit() {
+    if (tableFitRaf) return;
+    tableFitRaf = requestAnimationFrame(() => {
+      tableFitRaf = 0;
+      applyTableFit();
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Loading skeleton (first load) and empty states
+  // --------------------------------------------------------------------------
+  function skelBar(w, h = 16, r = 6) {
+    return `<span class="skel" style="width:${w}px;height:${h}px;border-radius:${r}px"></span>`;
+  }
+
+  // Roxy shapes per column; no data-row-id / .name-text / .code-id and no .col-sticky-right (T8).
+  function skeletonRowsHtml(cols, otherIsSticky) {
+    const node = skelBar(24, 24, 4);
+    const cells = Object.assign(Object.create(null), {
+      code: `<span class="sk-chain">${skelBar(44)}<span class="sk-track">${node}<span class="sk-dash"></span>${node}<span class="sk-dash"></span>${node}</span></span>`,
+      name: skelBar(120),
+      action: skelBar(88, 24, 4),
+      notes: skelBar(24, 24, 4),
+      tags: skelBar(70, 24, 12),
+      folder: skelBar(80, 24, 4),
+      updated: skelBar(104),
+      proxy: skelBar(120),
+      kernel: skelBar(90),
+      other: `<span class="sk-pair">${skelBar(24, 24, 4)}${skelBar(24, 24, 4)}</span>`,
+    });
+    const row = `<tr class="sk-row" aria-hidden="true"><td>${skelBar(16, 16, 4)}</td>${cols.map((c, i) => {
+      const cls = [c.key === "updated" ? "c-updated" : c.key === "notes" ? "c-notes" : "", otherIsSticky && i === cols.length - 1 ? "sk-sticky" : ""].filter(Boolean).join(" ");
+      return `<td${cls ? ` class="${cls}"` : ""}>${hasOwn(cells, c.key) ? cells[c.key] : skelBar(60)}</td>`;
+    }).join("")}</tr>`;
+    return row.repeat(6);
+  }
+
+  // 90px line illustrations (stroke = --border-2 via currentColor; .ill-fill masks with the page bg)
+  const EMPTY_ILL = Object.freeze({
+    filter: `<svg viewBox="0 0 90 90" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="13" y="14" width="48" height="60" rx="6"/><path d="M23 28h28M23 38h22M23 48h14"/><circle class="ill-fill" cx="58" cy="57" r="14"/><path d="M68.5 67.5L78 77"/><path d="M53 57h10"/></svg>`,
+    windows: `<svg viewBox="0 0 90 90" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="11" y="17" width="68" height="52" rx="6"/><path d="M11 29h68"/><path d="M19 23h.01M25 23h.01M31 23h.01" stroke-width="3"/><path d="M45 40v18M36 49h18"/><path d="M31 77h28"/></svg>`,
+    recycle: `<svg viewBox="0 0 90 90" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 26h50"/><path d="M36 26v-6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v6"/><path d="M26 26l3 45a4 4 0 0 0 4 4h24a4 4 0 0 0 4-4l3-45"/><path d="M39 38v25M51 38v25"/></svg>`,
+    error: `<svg viewBox="0 0 90 90" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M27 66h37a14 14 0 0 0 1.5-27.9A20 20 0 0 0 27.6 33 16.5 16.5 0 0 0 27 66z"/><path d="M45 40v13"/><path d="M45 59.5h.01" stroke-width="3"/></svg>`,
+    accounts: `<svg viewBox="0 0 90 90" width="90" height="90" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="11" y="20" width="68" height="50" rx="6"/><circle cx="31" cy="40" r="7"/><path d="M20 58a11 11 0 0 1 22 0"/><path d="M50 36h20M50 45h14M50 54h17"/></svg>`,
+  });
+
+  function renderEmptyState(kind) {
+    const v = {
+      error: { ill: "error", title: "加载失败", desc: state.loadError || "无法读取窗口列表", actions: `<button type="button" class="btn" data-act="reload-list">重试</button>` },
+      // The banner above already explains what a snapshot keeps; the empty state does not repeat it.
+      recycle: { ill: "recycle", title: "回收站为空", desc: "删除的窗口会出现在这里。", actions: "" },
+      filtered: { ill: "filter", title: "暂无查询结果", desc: "当前条件下没有匹配的结果，请尝试更换其他筛选条件。", actions: `<button type="button" class="btn" data-act="clear-filters">清除筛选</button>` },
+      none: {
+        ill: "windows",
+        title: "暂无窗口",
+        desc: "创建一个浏览器窗口，即可为它配置独立的指纹环境与代理 IP。",
+        actions: `<button type="button" class="btn primary" data-act="empty-create">创建窗口</button><button type="button" class="btn" data-act="empty-quick">快速创建</button>`,
+      },
+    }[kind] || null;
+    if (!v) return;
+    const host = $("#profiles-empty");
+    if (host.dataset.kind !== kind || kind === "error") {
+      host.dataset.kind = kind;
+      $("#profiles-empty-ill").innerHTML = EMPTY_ILL[v.ill] || "";
+      $("#profiles-empty-actions").innerHTML = v.actions;
+    }
+    $("#profiles-empty-title").textContent = v.title;
+    $("#profiles-empty-desc").textContent = v.desc;
+  }
+
+  // Clears search + filters (清除筛选 in the empty state). Saved views / fav / open / mobile go back
+  // to 全部; the recycle tab stays where it is.
+  function clearListFilters() {
+    ["#flt-os", "#flt-browser", "#flt-proxy", "#flt-tag"].forEach((s) => { $(s).value = ""; });
+    $("#flt-folder").value = ALL_FOLDER;
+    $("#search-input").value = "";
+    $("#btn-search-clear").classList.add("hidden");
+    if (state.activeTab === "recycle") state.page = 1;
+    else resetToAllWindowsTab();
+    renderShellStatus();
+    renderWindowsTable();
+  }
+
+  const INFO_FILL_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.6v4.2" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.2" r=".95" fill="#fff"/></svg>`;
+  // Roxy's proxy-test glyph: two wifi arcs split by a speed needle (16-unit grid, optically centred).
+  const SPEED_TEST_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M.64 6.43A11 11 0 0 1 9.15 3.66M13.5 5.07A11 11 0 0 1 15.36 6.43M3.58 9.7A6.6 6.6 0 0 1 6.86 8.1M11.81 9.21A6.6 6.6 0 0 1 13.06 10.36M7 13.2l4.4-9.06"/></svg>`;
+  const SPIN_RING_SVG = `<svg class="spinning" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`;
+  // 16px stroke icons for secondary pages, the inspector and menus (static strings).
+  const RESTORE_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>`;
+  const KEY_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg>`;
+  const COPY_SVG = `<svg class="kv-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const PLAY_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg>`;
+  const STOP_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`;
+  const FOLDER_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg>`;
+  const BOOKMARK_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`;
+  const X_SM_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
+  const STAR_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`;
+  const ARROW_UP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
+  const ARROW_DOWN_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>`;
+  const CHECK_SM_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+  // Proxy test result line: green (ok) / red (failed) text, no ✓/✕ glyphs; always escaped.
+  const testResultHtml = (ok, text) => `<span class="${ok ? "test-ok" : "test-bad"}">${esc(asStr(text))}</span>`;
+  const MORE_V_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="12" cy="19" r="1.75"/></svg>`;
 
   function renderWindowsTable() {
     const ex = A.getExtras();
@@ -864,6 +2457,24 @@
     $("#t-mobile").textContent = mobCnt ? String(mobCnt) : "";
     $("#t-recycle").textContent = state.recycleBin.length ? String(state.recycleBin.length) : "";
     $("#recycle-banner").classList.toggle("hidden", !isRecycle);
+    // Recycle tab: its own toolbar (恢复全部 / 清空回收站 instead of 创建 / 快速创建 / filters), with
+    // both actions disabled while the bin is empty.
+    $("#win-toolbar").classList.toggle("is-recycle", isRecycle);
+    $("#tb-recycle").classList.toggle("hidden", !isRecycle);
+    const binEmpty = !state.recycleBin.length;
+    $("#btn-recycle-restore-all").disabled = binEmpty || state.recycleBusy;
+    $("#btn-recycle-empty").disabled = binEmpty || state.recycleBusy;
+    $("#btn-recycle-empty-older").disabled = binEmpty || state.recycleBusy;
+    if (isRecycle) {
+      const hasSnap = state.recycleBin.some((r) => r.trashKind === "legacy");
+      // Honest copy: an engine without its own bin (old version) only keeps config snapshots.
+      const bannerTxt = state.trashMode === "legacy"
+        ? "当前引擎版本不支持完整回收站：删除时只保存窗口的配置快照（指纹、代理、标签），Cookie、缓存和扩展数据会被永久删除；恢复时按配置新建窗口。"
+        : "删除的窗口连同 Cookie、缓存和扩展数据完整保留在回收站，恢复后原样可用（窗口 ID 不变）；彻底删除后无法找回。"
+          + (hasSnap ? "标有“仅配置快照”的是旧版界面留下的记录，只含配置，恢复时按配置新建窗口。" : "");
+      const bt = $("#recycle-banner-text");
+      if (bt && bt.textContent !== bannerTxt) bt.textContent = bannerTxt;
+    }
 
     const f = getActiveFilters();
     const fltCnt = [f.os, f.browser, f.folder !== ALL_FOLDER ? f.folder : "", f.proxy, f.tag].filter(Boolean).length;
@@ -879,7 +2490,29 @@
     const otherIsSticky = cols.length > 0 && cols[cols.length - 1].key === "other";
     renderTableHeader(cols);
 
+    const tb = $("#profiles-tbody");
+    const empty = $("#profiles-empty");
+
+    if (!state.loaded) {
+      // First load still pending: 6 skeleton rows (rendered synchronously from start()).
+      const skHtml = skeletonRowsHtml(cols, otherIsSticky);
+      if (skHtml !== state.lastTbodyHtml) {
+        tb.innerHTML = skHtml;
+        state.lastTbodyHtml = skHtml;
+      }
+      empty.classList.add("hidden");
+      state.pageIds = [];
+      state.filteredCount = 0;
+      $("#pg-total").textContent = "总计 — 个";
+      renderPager(1);
+      syncCbAll([]);
+      renderBatchBar();
+      applyTableFit();
+      return;
+    }
+
     const list = getFilteredRows();
+    state.filteredCount = list.length;
     const visSet = new Set(list.map((p) => p.id));
     for (const sid of Array.from(state.selected)) if (!visSet.has(sid)) state.selected.delete(sid);
 
@@ -887,24 +2520,40 @@
     if (state.page > totalPages) state.page = totalPages;
     const startIdx = (state.page - 1) * state.pageSize;
     const pageItems = list.slice(startIdx, startIdx + state.pageSize);
+    state.pageIds = pageItems.map((p) => asStr(p.id));
 
-    $("#pg-total").textContent = `总计 ${list.length} 个`;
+    // The Shift-range anchor belongs to one view: page, page size, sort, search, filters and tab.
+    const viewSig = JSON.stringify([state.activeTab, state.page, state.pageSize, state.sortKey, state.sortDir, $("#search-input").value.trim(), f]);
+    if (viewSig !== state.lastViewSig) {
+      state.lastViewSig = viewSig;
+      setAnchor(null);
+    }
+    if (state.anchorId && !state.pageIds.includes(state.anchorId)) setAnchor(null);
+
+    // A failed first load knows no count: "—", not a factual-looking 0.
+    $("#pg-total").textContent = state.loadError ? "总计 — 个" : `总计 ${list.length} 个`;
     $("#pg-jump").value = String(state.page);
     $("#pg-jump").max = String(totalPages);
     renderPager(totalPages);
 
-    const tb = $("#profiles-tbody");
-    const empty = $("#profiles-empty");
     if (!pageItems.length) {
+      let hadRowFocus = false;
       if (state.lastTbodyHtml !== "" || tb.children.length) {
+        hadRowFocus = Boolean(rowFocusKey(document.activeElement, tb));
         tb.innerHTML = "";
         state.lastTbodyHtml = "";
-        if (state.ttAnchor && !state.ttAnchor.isConnected) hideTooltip();
       }
-      $("#profiles-empty-title").textContent = isRecycle ? "回收站为空" : "暂无匹配的浏览器窗口";
+      if (state.ttAnchor && !state.ttAnchor.isConnected) hideTooltip();
+      if (state.tipAnchor && !state.tipAnchor.isConnected) hideSmallTip();
+      const src = isRecycle ? state.recycleBin : state.profiles;
+      renderEmptyState(state.loadError ? "error" : !src.length ? (isRecycle ? "recycle" : "none") : "filtered");
       empty.classList.remove("hidden");
+      // The last row went away under the keyboard focus (deleted, restored, purged): the empty
+      // state's action takes it, else the current list tab; never <body>.
+      if (hadRowFocus && (!document.activeElement || document.activeElement === document.body)) focusEmptyList();
       syncCbAll([]);
       renderBatchBar();
+      applyTableFit();
       return;
     }
     empty.classList.add("hidden");
@@ -923,38 +2572,43 @@
       const pxPort = asStr(px.port);
       const hasPx = hasValidProxy(p);
       const badPx = hasIncompleteProxy(p);
-      const region = inferRegion(p);
+      const flagSt = proxyFlagState(p);
       const lat = safeGet(state.proxyLatency, p.id, null);
+      // Proxy-test result goes in the speed icon's tint + tip only (no text in the narrow sticky cell).
+      const speedTip = proxyTestTip(flagSt, lat, pxTesting);
       const isFav = favSet.has(p.id);
-      const colorMark = safeCssColor(safeGet(winColors, p.id, ""), "");
+      const colorMark = uiColor(safeGet(winColors, p.id, ""), "");
       const acct = accts.find((a) => a.profileId === p.id);
       const pid = esc(asStr(p.id));
-      const codeTxt = `KM-${stableCodeMap.get(p.id) || (list.length - (startIdx + idx))}`;
+      // Live windows: KM-n. A deleted window shows the start of its id instead (it keeps that id
+      // when restored), so a bin row never looks like a live window's KM number.
+      // (# + 5 hex characters fits the 44px code slot like KM-n, keeping the gap to the chain nodes.)
+      const codeTxt = isRecycle ? `#${asStr(p.id).slice(0, 5)}` : `KM-${stableCodeMap.get(p.id) || (list.length - (startIdx + idx))}`;
+      const isSnapshot = isRecycle && p.trashKind === "legacy";
       const nameStr = asStr(p.name, "Profile");
       const notesStr = asStr(p.notes);
       const folderStr = asStr(p.folder, "Default") || "Default";
       const tags = safeTagsList(p);
+      const launchErr = !isRecycle && !busy && !running ? safeGet(state.launchErr, p.id, null) : null;
 
       const cellMap = Object.assign(Object.create(null), {
         code: () => `
           <td class="cell-noclip">
             <div class="chain-cell">
-              <span class="code-id" data-act="copy-id" data-id="${pid}" title="点击复制窗口 ID">${esc(codeTxt)}</span>
+              <span class="code-id${isRecycle ? " is-trash" : ""}" data-act="copy-id" data-id="${pid}" data-tip="${isRecycle ? `窗口 ID（点击复制，恢复后不变）\n${pid}` : "点击复制窗口 ID"}"${isRecycle ? " data-tip-wide=\"1\"" : ""}>${esc(codeTxt)}</span>
               <div class="chain-track">
-                <button type="button" class="chain-node" ${isRecycle ? "disabled title=\"回收站快照不可直接编辑，请先恢复\"" : `data-act="edit" data-id="${pid}" data-hover-node="os:${pid}"`}>
+                <button type="button" class="chain-node" ${isRecycle ? "disabled title=\"回收站中的窗口不可编辑，请先恢复\"" : `data-act="edit" data-id="${pid}" data-hover-node="os:${pid}" aria-label="编辑窗口"`}>
                   ${safeGet(OS_SVG, osFam, OS_SVG.windows)}
                 </button>
                 <span class="chain-dash"></span>
-                <button type="button" class="chain-node" ${isRecycle ? "disabled title=\"回收站快照不可操作代理\"" : `data-act="proxy-menu" data-id="${pid}" data-hover-node="proxy:${pid}"`}>
+                <button type="button" class="chain-node is-flag" data-flag-kind="${flagSt.kind}" ${isRecycle ? "disabled title=\"回收站中的窗口不可更换代理，请先恢复\"" : `data-act="proxy-menu" data-id="${pid}" data-hover-node="proxy:${pid}" aria-label="代理 IP"`}>
                   ${pxTesting
-                    ? `<svg class="spinning" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
-                    : badPx
-                      ? `<span style="color:var(--red);font-weight:700;font-size:13px" title="代理配置不完整">!</span>`
-                      : flagSvg(region, 18)}
+                    ? `<svg class="spinning tint-brand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
+                    : flagNodeHtml(flagSt, 16)}
                 </button>
                 <span class="chain-dash"></span>
-                <button type="button" class="chain-node ${acct ? "has-acct" : "plus"}" ${isRecycle ? "disabled title=\"回收站快照不可绑定账号\"" : `data-act="acct-menu" data-id="${pid}" data-hover-node="acct:${pid}"`}>
-                  ${acct ? esc(asStr(acct.short || asStr(acct.platform).slice(0, 2)).toUpperCase()) : "+"}
+                <button type="button" class="chain-node ${acct ? "has-acct" : "plus"}" ${isRecycle ? "disabled title=\"回收站中的窗口不可绑定账号，请先恢复\"" : `data-act="acct-menu" data-id="${pid}" data-hover-node="acct:${pid}" aria-label="平台账号"`}>
+                  ${acct ? esc(asStr(acct.short || asStr(acct.platform).slice(0, 2)).toUpperCase()) : `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>`}
                 </button>
               </div>
             </div>
@@ -962,67 +2616,74 @@
         name: () => `
           <td>
             <div class="name-cell">
-              ${colorMark ? `<span class="color-mark" style="background:${esc(colorMark)}"></span>` : ""}
-              ${isFav && !isRecycle ? `<span class="fav-mark" title="已收藏">★</span>` : ""}
+              ${colorMark ? `<span class="color-mark${colorClasses(colorMark)}" style="background-color:${esc(colorMark)}"></span>` : ""}
+              ${isFav && !isRecycle ? `<span class="fav-mark" role="img" aria-label="已收藏">${STAR_SVG}</span>` : ""}
+              ${isSnapshot ? `<span class="name-stack">` : ""}
               <span class="name-text" ${isRecycle ? "" : `data-dbl-rename="${pid}"`} title="${esc(nameStr)}${isRecycle ? "" : "（双击原地改名）"}">${esc(nameStr)}</span>
-              ${!isRecycle ? `
-                <div class="row-hover-tools">
-                  <button class="micro-btn" data-act="inspect" data-id="${pid}" title="查看详情与 2FA">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                  </button>
-                </div>` : ""}
+              ${isSnapshot ? `<span class="snap-pill" data-tip="旧版界面删除时只留下的配置（指纹、代理、标签），不含 Cookie、缓存和扩展数据；恢复时会按配置新建窗口" data-tip-delay="0">仅配置快照</span></span>` : ""}
             </div>
           </td>`,
-        action: () => isRecycle
-          ? `<td class="cell-noclip"><button class="btn sm soft" data-act="restore" data-id="${pid}">↩ 恢复窗口</button></td>`
-          : `<td class="cell-noclip">
+        action: () => {
+          if (isRecycle) {
+            // The same 24px outlined box as 打开窗口; busy (spinner, never disabled: a focused button
+            // keeps its focus) while the engine restores or purges this window.
+            const rb = state.recycleBusyIds.get(p.id);
+            return `<td class="cell-noclip"><div class="launch-wrap"><button type="button" class="launch-btn restore-btn${rb ? " busy" : ""}" data-act="restore" data-id="${pid}"${rb ? ` aria-busy="true" aria-disabled="true"` : ""}>${rb ? `<span class="ring" aria-hidden="true"></span><span>${rb === "purge" ? "删除中…" : "恢复中…"}</span>` : `${RESTORE_SVG}<span>恢复窗口</span>`}</button></div></td>`;
+          }
+          // One 24px box for every state (idle / busy / running): only the content changes.
+          let cls = "launch-btn";
+          let inner = `${browserSvg(bp)}<span>打开窗口</span>`;
+          if (busy) {
+            const kind = safeGet(state.busyKind, p.id, running ? "stop" : "start");
+            cls += " busy";
+            inner = `<span class="ring" aria-hidden="true"></span><span>${kind === "stop" ? "关闭中…" : hasPx ? "检测 IP…" : "启动中…"}</span>`;
+          } else if (running) {
+            cls += " running";
+            inner = `<span class="run-dot" aria-hidden="true"></span><span>关闭窗口</span>`;
+          }
+          return `<td class="cell-noclip">
               <div class="launch-wrap">
-                <button class="launch-btn ${running ? "running" : ""}" data-act="${running ? "stop" : "start"}" data-id="${pid}" ${busy ? "disabled" : ""}>
-                  ${busy
-                    ? `<svg class="spinning" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg><span>${running ? "关闭中" : "打开中"}</span>`
-                    : running
-                      ? `<span class="pulse-dot"></span><span class="lbl-open">运行中</span><span class="lbl-close">关闭窗口</span>`
-                      : `${browserSvg(bp)}<span>打开窗口</span>`}
-                </button>
-                ${running ? `<button class="micro-btn" data-act="auto" data-id="${pid}" title="CDP / Juggler 自动化接入"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--brand)" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>` : ""}
+                <button type="button" class="${cls}" data-act="${running ? "stop" : "start"}" data-id="${pid}"${busy ? ` disabled aria-busy="true"` : ""}>${inner}</button>
+                ${launchErr ? `<button type="button" class="launch-err ${launchErr.level === "warn" ? "warn" : "err"}" data-act="launch-err" data-id="${pid}" aria-label="启动失败详情" data-tip="${esc(launchErr.msg)}" data-tip-delay="0">${INFO_FILL_SVG}</button>` : ""}
+                ${running ? `<button type="button" class="micro-btn is-brand" data-act="auto" data-id="${pid}" aria-label="CDP / Juggler 自动化接入" data-tip="CDP / Juggler 自动化接入"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>` : ""}
               </div>
-            </td>`,
+            </td>`;
+        },
         notes: () => `
-          <td class="cell-noclip">
-            <button class="note-btn ${notesStr ? "has-note" : ""}" ${isRecycle ? "disabled" : `data-act="quick-note" data-id="${pid}"`} title="${esc(notesStr || (isRecycle ? "回收站快照只读" : "点击添加备注"))}">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex-shrink:0"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
-              ${ex.showNotes ? `<span class="truncate" style="font-size:12px">${esc(notesStr || "-")}</span>` : ""}
+          <td class="cell-noclip c-notes">
+            <button type="button" class="note-btn ${notesStr ? "has-note" : ""}" ${isRecycle ? `disabled title="${esc(notesStr || "回收站中只读")}"` : `data-act="quick-note" data-id="${pid}" aria-label="${notesStr ? "编辑备注" : "添加备注"}" data-tip="${esc(notesStr || "添加备注")}" data-tip-delay="${notesStr ? "0" : "500"}"`}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+              ${ex.showNotes ? `<span class="truncate note-txt">${esc(notesStr || "-")}</span>` : ""}
             </button>
           </td>`,
         tags: () => `
           <td class="cell-noclip">
-            <div class="tags-wrap" ${isRecycle ? "" : `data-act="quick-tag" data-id="${pid}"`} title="${tags.length ? esc("标签：" + tags.join("、") + (isRecycle ? "" : "（点击编辑）")) : (isRecycle ? "无标签" : "点击添加标签")}">
+            <div class="tags-wrap" ${isRecycle ? "" : `data-act="quick-tag" data-id="${pid}"`} data-tip="${tags.length ? esc("标签：" + tags.join("、") + (isRecycle ? "" : "（点击编辑）")) : (isRecycle ? "无标签" : "点击添加标签")}">
               ${tags.length
-                ? tags.slice(0, 1).map((t) => `<span class="rx-tag"><span class="rx-tag-dot" style="background:${esc(tagColor(t))}"></span>${esc(t)}</span>`).join("") +
-                  (tags.length > 1 ? `<span class="rx-tag">+${tags.length - 1}</span>` : "")
-                : `<span class="tag-circle-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span>`}
+                ? tags.slice(0, 1).map((t) => { const tc = tagColor(t); return `<span class="rx-tag"><span class="rx-tag-dot${colorClasses(tc)}" style="background-color:${esc(tc)}"></span><span class="rx-tag-label">${esc(t)}</span></span>`; }).join("") +
+                  (tags.length > 1 ? `<span class="rx-tag rx-tag-more">+${tags.length - 1}</span>` : "")
+                : `<span class="tag-circle-btn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span>`}
             </div>
           </td>`,
         folder: () => `
           <td class="cell-noclip">
-            <span class="proj-pill" ${isRecycle ? "" : `data-act="filter-proj" data-val="${esc(folderStr)}" title="点击按此项目筛选"`}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/></svg>
+            <span class="proj-pill" ${isRecycle ? "" : `data-act="filter-proj" data-val="${esc(folderStr)}" data-tip="点击按此项目筛选"`}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/></svg>
               <span class="truncate">${esc(folderStr)}</span>
             </span>
           </td>`,
-        updated: () => `<td class="mono" style="font-size:12px;color:var(--text-2)">${esc(fmtTime(p.updatedAt || p.createdAt))}</td>`,
-        proxy: () => `<td class="mono" style="font-size:11.5px;color:${badPx ? "var(--red)" : "var(--text-2)"}">${hasPx ? `${esc(pxScheme.toUpperCase())} ${esc(pxHost)}:${esc(pxPort)}` : badPx ? `⚠ ${esc(pxScheme.toUpperCase())} 配置不完整` : "直连"}</td>`,
-        kernel: () => `<td class="mono" style="font-size:11.5px;color:var(--text-2)">${esc(bp)} ${esc(major)} · ${esc(osFam)}</td>`,
+        updated: () => (isRecycle
+          ? `<td class="cell-date c-updated is-trash" title="删除于 ${esc(fmtTime(p.deletedAt))}"><span class="d-main">${esc(fmtTime(p.deletedAt).slice(0, 16))}</span><span class="d-sub">${isSnapshot ? "仅配置" : esc(fmtBytes(p.sizeBytes))}</span></td>`
+          : `<td class="cell-date c-updated">${esc(fmtTime(p.updatedAt || p.createdAt))}</td>`),
+        proxy: () => `<td class="mono" style="font-size:12px;color:${badPx ? "var(--red)" : "var(--text-2)"}">${hasPx ? `${esc(pxScheme.toUpperCase())} ${esc(pxHost)}:${esc(pxPort)}` : badPx ? `${esc(pxScheme.toUpperCase())} 配置不完整` : "直连"}</td>`,
+        kernel: () => `<td class="cell-kernel">${esc(browserName(bp))} ${esc(major)} · ${esc(osName(osFam))}</td>`,
         other: () => `
-          <td class="cell-noclip${otherIsSticky ? " col-sticky-right" : ""}" style="text-align:right">
+          <td class="cell-noclip${otherIsSticky ? " col-sticky-right" : ""}">
             <div class="other-actions">
-              ${!isRecycle && lat ? `<span class="${lat.ok ? "lat-ok" : "lat-err"}">${esc(lat.label)}</span>` : ""}
-              ${!isRecycle ? `<button class="micro-btn" data-act="test-proxy" data-id="${pid}" title="测试代理 IP">
-                <svg class="${pxTesting ? "spinning" : ""}" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="${lat ? (lat.ok ? "var(--green)" : "var(--red)") : "currentColor"}" stroke-width="1.9"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
-              </button>` : ""}
-              <button class="micro-btn" data-act="ctx" data-id="${pid}" title="更多操作（或直接右键此行）">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/></svg>
-              </button>
+              ${!isRecycle ? (flagSt.kind === "direct"
+                ? `<button type="button" class="micro-btn is-off" data-act="test-proxy" data-id="${pid}" aria-label="测试代理 IP（未绑定代理 IP）" data-tip="${esc(speedTip)}">${SPEED_TEST_SVG}</button>`
+                : `<button type="button" class="micro-btn${lat ? (lat.ok ? " is-ok" : " is-err") : ""}" data-act="test-proxy" data-id="${pid}" aria-label="${esc(speedTip)}" data-tip="${esc(speedTip)}">${pxTesting ? SPIN_RING_SVG : SPEED_TEST_SVG}</button>`) : ""}
+              <button type="button" class="micro-btn" data-act="ctx" data-id="${pid}" aria-label="更多操作" data-tip="更多操作">${MORE_V_SVG}</button>
             </div>
           </td>`,
       });
@@ -1030,21 +2691,143 @@
       const cls = state.flashIds.has(p.id) ? "is-flash" : "";
       return `
         <tr data-row-id="${pid}" class="${cls}">
-          <td style="text-align:center"><input type="checkbox" class="cb row-cb" data-id="${pid}" data-idx="${idx}" /></td>
+          <td><input type="checkbox" class="cb row-cb" data-id="${pid}" aria-label="选择 ${esc(nameStr)}" /></td>
           ${cols.map((c) => hasOwn(cellMap, c.key) ? cellMap[c.key]() : "<td>-</td>").join("")}
         </tr>`;
     }).join("");
 
-    const hasInlineInput = Boolean($(".name-inline-input", tb));
-    if (hasInlineInput || nextTbodyHtml !== state.lastTbodyHtml || tb.children.length !== pageItems.length) {
+    // Focus survives a re-render (poll, launch state, proxy test, another row's save): a focused row,
+    // or a control inside one (打开窗口 → 关闭窗口, 测试代理 IP, the note button after Ctrl+Enter ...),
+    // gets the same control of the same row back, else that row; never <body>, where the next Tab
+    // would restart at the top of the table.
+    let focusKey = null;
+    let liveEd = null;
+    let edState = null;
+    if (nextTbodyHtml !== state.lastTbodyHtml || tb.children.length !== pageItems.length) {
+      const ae = document.activeElement;
+      focusKey = rowFocusKey(ae, tb);
+      // A live inline-rename editor (another row's save refreshes the list while this name is being
+      // typed) is carried over into the new row with its text and caret; its blur on removal does
+      // not commit it.
+      liveEd = $(".name-inline-input", tb);
+      if (liveEd) {
+        edState = { focused: ae === liveEd, s: liveEd.selectionStart, e: liveEd.selectionEnd, d: liveEd.selectionDirection, x: liveEd.scrollLeft };
+        liveEd._moving = true;
+      }
       tb.innerHTML = nextTbodyHtml;
       state.lastTbodyHtml = nextTbodyHtml;
-      if (state.ttAnchor && !state.ttAnchor.isConnected) hideTooltip();
+      if (liveEd) {
+        const ed = liveEd;
+        const nameEl = $(`tr[data-row-id="${CSS.escape(asStr(ed.dataset.renameId))}"] .name-text`, tb);
+        if (nameEl) {
+          ed._nameSpan = nameEl;
+          nameEl.replaceWith(ed);
+          if (edState.focused) {
+            try { ed.focus({ preventScroll: true }); ed.setSelectionRange(edState.s, edState.e, edState.d); } catch {}
+            ed.scrollLeft = edState.x;
+          }
+        }
+        setTimeout(() => { ed._moving = false; }, 0);
+        // Its row left this page (filter, delete): the edit is dropped, nothing half-typed is saved.
+        if (!nameEl) ed._renameCommit?.(false);
+      }
     }
+    if (state.ttAnchor && !state.ttAnchor.isConnected) hideTooltip();
+    if (state.tipAnchor && !state.tipAnchor.isConnected) hideSmallTip();
     syncRowSelectedClasses();
+    if (focusKey && !(edState && edState.focused) && (!document.activeElement || document.activeElement === document.body)) {
+      restoreRowFocus(tb, focusKey);
+    }
 
     syncCbAll(pageItems);
     renderBatchBar();
+    applyTableFit();
+  }
+
+  // Where the focus was inside the list: { rowId, key } (key: the control, "" = the row itself).
+  // 打开窗口 / 关闭窗口 share one key (the same button changes its action).
+  // (index: the row's place on the page, so a neighbour can take the focus when the row is gone.)
+  const rowIndexOf = (tr) => Array.prototype.indexOf.call(tr.parentElement?.children || [], tr);
+  function rowFocusKey(el, tb) {
+    const pending = state.pendingRowFocus;
+    state.pendingRowFocus = null;
+    if (!el || el === document.body || !tb.contains(el) || el.classList.contains("name-inline-input")) return null;
+    const tr = el.closest("tr[data-row-id]");
+    if (!tr || tr.parentElement !== tb) return null;
+    const rowId = tr.dataset.rowId;
+    let key = "";
+    if (el !== tr) {
+      const act = el.dataset?.act;
+      if (act) key = act === "start" || act === "stop" ? "launch" : act;
+      else if (el.classList.contains("row-cb")) key = "row-cb";
+    } else if (pending && pending.rowId === rowId) {
+      // The row still holds the focus a busy control could not keep: aim for that control again.
+      key = pending.key;
+    }
+    return { rowId, key, index: rowIndexOf(tr) };
+  }
+
+  // The same { rowId, key, index } for a focus-return target (a row or one of its controls)
+  // remembered when a menu / popover / drawer opens, so closing it can find the control again after
+  // a re-render replaced it (restoreRowFocus). No side effects (rowFocusKey consumes pendingRowFocus).
+  function rowReturnKey(el) {
+    const tr = el?.closest?.("#profiles-tbody tr[data-row-id]");
+    if (!tr) return null;
+    let key = "";
+    if (el !== tr) {
+      const act = el.dataset?.act;
+      if (act) key = act === "start" || act === "stop" ? "launch" : act;
+      else if (el.classList.contains("row-cb")) key = "row-cb";
+    }
+    return { rowId: tr.dataset.rowId, key, index: rowIndexOf(tr) };
+  }
+
+  // The list emptied under the keyboard focus: the empty state's first action, else the active list
+  // tab (回收站 / 全部窗口 …).
+  function focusEmptyList() {
+    const target = $("#profiles-empty-actions button") || $(".tab-btn.active");
+    if (target && isShown(target)) { try { target.focus({ preventScroll: true }); } catch {} }
+  }
+
+  // Focus back to a remembered row target: the element itself while it is in the page, else the
+  // control with the same key in the row's current node (or the row).
+  function focusReturnTarget(back, key) {
+    if (back && back.isConnected) {
+      if (isShown(back)) { try { back.focus({ preventScroll: true }); } catch {} }
+      return;
+    }
+    const tb = $("#profiles-tbody");
+    if (key && tb && isShown(tb)) restoreRowFocus(tb, key);
+  }
+
+  function restoreRowFocus(tb, k) {
+    const tr = $(`tr[data-row-id="${CSS.escape(k.rowId)}"]`, tb);
+    if (!tr) {
+      // That row is gone (deleted, restored, purged, moved off the page): the row now at its place
+      // (or the new last row) takes the focus; with no row left, the empty state / the list tab.
+      const rows = $$("tr[data-row-id]", tb);
+      if (!rows.length) { focusEmptyList(); return; }
+      if (!Number.isInteger(k.index) || k.index < 0) return;
+      const nb = rows[Math.min(k.index, rows.length - 1)];
+      state.focusRowId = nb.dataset.rowId;
+      syncRowSelectedClasses();
+      try { nb.focus({ preventScroll: true }); } catch {}
+      return;
+    }
+    let el = null;
+    if (k.key === "launch") el = $('[data-act="start"], [data-act="stop"]', tr);
+    else if (k.key === "row-cb") el = $(".row-cb", tr);
+    else if (k.key) el = $(`[data-act="${CSS.escape(k.key)}"]`, tr);
+    if (el && !el.disabled && isShown(el)) {
+      try { el.focus({ preventScroll: true }); } catch {}
+      if (document.activeElement === el) return;
+    }
+    // The control is busy (disabled) or gone: the row keeps the focus meanwhile, and the next
+    // render puts it back on the control once it is usable (the launch button after its start).
+    state.focusRowId = k.rowId;
+    syncRowSelectedClasses();
+    try { tr.focus({ preventScroll: true }); } catch {}
+    if (k.key && el) state.pendingRowFocus = { rowId: k.rowId, key: k.key };
   }
 
   function syncCbAll(pageItems) {
@@ -1054,13 +2837,92 @@
     cbAll.indeterminate = !cbAll.checked && pageItems.some((p) => state.selected.has(p.id));
   }
 
+  // Selection / context-highlight / roving tabindex, applied to the existing row nodes after every
+  // render (never part of the row HTML, so an unchanged refresh keeps the same <tr> nodes, T7).
   function syncRowSelectedClasses() {
-    $$("#profiles-tbody tr").forEach((tr) => {
-      const isSel = state.selected.has(tr.dataset.rowId);
+    const rows = $$("#profiles-tbody tr[data-row-id]");
+    if (!state.focusRowId || !rows.some((tr) => tr.dataset.rowId === state.focusRowId)) {
+      state.focusRowId = rows.length ? rows[0].dataset.rowId : null;
+    }
+    rows.forEach((tr) => {
+      const id = tr.dataset.rowId;
+      const isSel = state.selected.has(id);
       tr.classList.toggle("is-selected", isSel);
+      tr.classList.toggle("is-ctx", Boolean(state.ctxRowId) && id === state.ctxRowId);
+      const ti = id === state.focusRowId ? "0" : "-1";
+      if (tr.getAttribute("tabindex") !== ti) tr.setAttribute("tabindex", ti);
       const rcb = $(".row-cb", tr);
       if (rcb && rcb.checked !== isSel) rcb.checked = isSel;
     });
+  }
+
+  // After any selection change from the table (row click, checkbox, keyboard, right-click).
+  function afterSelectionChange() {
+    syncRowSelectedClasses();
+    syncCbAll(state.pageIds.map((id) => ({ id })));
+    renderBatchBar();
+  }
+
+  // Shift ranges (Explorer / Finder / PrimeVue): setting the anchor snapshots the selection as the
+  // range base; every Shift step then sets selection = base ∪ range(anchor, target), so the range
+  // grows and shrinks while earlier single picks survive. A selection changed elsewhere since the
+  // last step (select-all, clear, a prune on filter) becomes the new base.
+  function setAnchor(id) {
+    state.anchorId = id ? String(id) : null;
+    state.rangeBase = state.anchorId ? new Set(state.selected) : null;
+    state.rangeSel = state.rangeBase ? new Set(state.selected) : null;
+  }
+
+  function sameIdSet(a, b) {
+    if (!a || !b || a.size !== b.size) return false;
+    for (const x of a) if (!b.has(x)) return false;
+    return true;
+  }
+
+  // Selects (on) or clears the rows between the anchor and toId (current page, display order) on top
+  // of the range base, replacing the previous Shift range.
+  function extendRange(toId, on = true) {
+    const a = state.pageIds.indexOf(state.anchorId);
+    const b = state.pageIds.indexOf(toId);
+    if (a < 0 || b < 0) return false;
+    if (!state.rangeBase || !sameIdSet(state.rangeSel, state.selected)) state.rangeBase = new Set(state.selected);
+    state.selected.clear();
+    state.rangeBase.forEach((x) => state.selected.add(x));
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+      if (on) state.selected.add(state.pageIds[i]);
+      else state.selected.delete(state.pageIds[i]);
+    }
+    state.rangeSel = new Set(state.selected);
+    return true;
+  }
+
+  // Shift+uncheck: clears the rows from the anchor to toId (current page, display order) and keeps
+  // the rest of the selection and the anchor; the result becomes the base of the next Shift step.
+  function clearRange(toId) {
+    const a = state.pageIds.indexOf(state.anchorId);
+    const b = state.pageIds.indexOf(toId);
+    if (a < 0 || b < 0) return false;
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) state.selected.delete(state.pageIds[i]);
+    state.rangeBase = new Set(state.selected);
+    state.rangeSel = new Set(state.selected);
+    return true;
+  }
+
+  // Targets inside a row that never toggle its selection on click (T14): they have their own action.
+  const ROW_SELECT_IGNORE = "button,a,input,textarea,select,label,.chain-node,.name-text,.code-id,[data-act],.launch-err";
+  // Keys of the row keyboard model (the focus ring shows only after one of these, or Tab).
+  const ROW_NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "Home", "End", " ", "Spacebar", "Enter"]);
+
+  // Row click (Roxy): toggles that row; Shift+click selects the range from the anchor.
+  function rowClickSelect(id, shift) {
+    if (shift && state.anchorId && extendRange(id, true)) {
+      // the anchor stays where the range started (Shift+click on the anchor shrinks the range to it)
+    } else {
+      if (state.selected.has(id)) state.selected.delete(id);
+      else state.selected.add(id);
+      setAnchor(id);
+    }
+    afterSelectionChange();
   }
 
   function renderBatchBar() {
@@ -1068,7 +2930,19 @@
     const isRec = state.activeTab === "recycle";
     const hasNormal = cnt > 0 && !isRec;
     $("#batch-cnt").textContent = String(cnt);
+    $("#batch-total").textContent = String(Math.max(cnt, state.filteredCount));
+    // The selection survives a page change (batch actions act on all of it), so the rows that are
+    // not on screen are counted out loud.
+    const onPage = new Set(state.pageIds);
+    const offPage = [...state.selected].filter((id) => !onPage.has(asStr(id))).length;
+    const offEl = $("#batch-offpage");
+    if (offEl) {
+      offEl.textContent = offPage ? `（含其他页 ${offPage} 个）` : "";
+      offEl.classList.toggle("hidden", !offPage);
+    }
     $("#batch-bar").classList.toggle("open", cnt > 0);
+    // Room under the last rows while the bar floats over the table.
+    $("#pv-windows").classList.toggle("has-batch", cnt > 0);
     $("#batch-normal-1").classList.toggle("hidden", isRec);
     $("#batch-normal-2").classList.toggle("hidden", isRec);
     $("#batch-danger-grp").classList.toggle("hidden", isRec);
@@ -1091,73 +2965,131 @@
   // --------------------------------------------------------------------------
   // Roxy Proxy Flag Quick Menu & Account Node Quick Menu
   // --------------------------------------------------------------------------
-  function openProxyQuickMenu(anchor, id) {
+  function openProxyQuickMenu(anchor, id, byKeyboard = false) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
     closeAllMenus();
     state.pxMenuId = id;
+    setCtxRow(id);
     anchor.classList.add("is-open");
 
     const hasPx = hasValidProxy(p);
-    const meta = safeGet(A.getExtras().proxyMeta, id, {});
-    const hasRefresh = hasPx && Boolean(meta.refreshUrl);
-    $("#pxm-refresh-btn").disabled = !hasRefresh;
-    $("#pxm-refresh-btn").title = hasRefresh ? `动态刷新 URL：${meta.refreshUrl}` : "静态代理无需刷新，可在「编辑代理 IP」配置刷新 URL";
-    $("#pxm-delete-btn").disabled = !hasPx && !hasIncompleteProxy(p);
+    const hasRefresh = hasPx && hasRefreshUrl(id);
+    const refreshBtn = $("#pxm-refresh-btn");
+    refreshBtn.disabled = !hasRefresh;
+    refreshBtn.removeAttribute("title");
+    // Disabled items say why (simple tip; Roxy disabledTooltip, 500ms).
+    // The refresh URL itself (it often carries an API token) never goes into an attribute.
+    if (hasRefresh) { refreshBtn.removeAttribute("data-tip"); refreshBtn.setAttribute("aria-label", "复制刷新链接（在浏览器中打开以更换出口 IP）"); }
+    else { refreshBtn.setAttribute("data-tip", "未配置刷新链接：可在「编辑代理 IP」中填写刷新 URL"); refreshBtn.removeAttribute("aria-label"); }
+    // A direct window has nothing to test or delete (Roxy filters noproxy rows out of testing).
+    const isDirect = !hasPx && !hasIncompleteProxy(p);
+    $("#pxm-test-btn").disabled = isDirect;
+    $("#pxm-test-btn").toggleAttribute("data-tip", isDirect);
+    if (isDirect) $("#pxm-test-btn").setAttribute("data-tip", "该窗口未绑定代理 IP");
+    // A running window's proxy cannot change (the engine refuses the write): pick / unbind say why.
+    const locked = isRunLocked(id);
+    const delBtn = $("#pxm-delete-btn"), pickBtn = $('#pop-proxy-menu [data-pxm="pick"]');
+    delBtn.disabled = isDirect || locked;
+    if (pickBtn) pickBtn.disabled = locked;
+    [delBtn, pickBtn].forEach((b) => {
+      if (!b) return;
+      if (locked) b.setAttribute("data-tip", "窗口运行中，请先关闭窗口");
+      else b.removeAttribute("data-tip");
+    });
 
-    placeFloating($("#pop-proxy-menu"), anchor);
+    openMenu($("#pop-proxy-menu"), anchor, { byKeyboard });
   }
 
-  function openAccountQuickMenu(anchor, id) {
+  function openAccountQuickMenu(anchor, id, byKeyboard = false) {
     closeAllMenus();
     state.acctMenuId = id;
+    setCtxRow(id);
     anchor.classList.add("is-open");
     const acct = (A.getExtras().accounts || []).find((a) => a.profileId === id);
     const has = Boolean(acct);
     $("#acm-bound-sep").classList.toggle("hidden", !has);
     $("#acm-copy-user").classList.toggle("hidden", !has);
-    $("#acm-copy-2fa").classList.toggle("hidden", !has || !acct?.secret2fa);
+    $("#acm-copy-2fa").classList.toggle("hidden", !has || !(acct?.secret2fa || A.secretPending("acct", acct?.id, "secret2fa")));
     $("#acm-unbind").classList.toggle("hidden", !has);
-    placeFloating($("#pop-acct-menu"), anchor);
+    openMenu($("#pop-acct-menu"), anchor, { byKeyboard });
   }
 
   // --------------------------------------------------------------------------
   // Roxy Authentic Row Right-Click Menu (Top 3 + Submenus + 8 Color Dots)
   // --------------------------------------------------------------------------
-  function openContextMenu(e, id) {
+  // Context-menu actions that also work on a multi-selection (right-click / ⋮ on a row that is part
+  // of it). Everything else acts on one window and is disabled while the menu targets several.
+  const CTX_MULTI_ACTS = new Set([
+    "quick-note", "quick-tag", "fav", "toggle-run", "upgrade-kernel", "add-sync", "test-proxy",
+    "pick-proxy", "unbind-proxy", "unbind-acct", "clear-cookies", "move-folder", "delete",
+    "restore", "purge",
+  ]);
+
+  // Right-click (point anchor) or ⋮ (element anchor, right-aligned under the button).
+  // Selection (Roxy + Explorer): on a row outside the selection the selection is cleared and only
+  // that row is targeted (it keeps the hover band while the menu is open); on a row that is part of
+  // a multi-selection the selection is kept and the batch-capable items act on all selected rows.
+  function openContextMenu(e, id, anchorEl = null) {
     e.preventDefault(); e.stopPropagation();
     closeAllMenus();
-    state.ctxId = id;
     const isRec = state.activeTab === "recycle";
-    const p = (isRec ? state.recycleBin : state.profiles).find((x) => x.id === id);
+    const src = isRec ? state.recycleBin : state.profiles;
+    const p = src.find((x) => x.id === id);
     if (!p) return;
+    state.ctxId = id;
+    const multi = state.selected.size > 1 && state.selected.has(id);
+    if (!multi && state.selected.size && !(state.selected.size === 1 && state.selected.has(id))) {
+      state.selected.clear();
+      setAnchor(null);
+      afterSelectionChange();
+    }
+    state.ctxIds = multi ? state.pageIds.filter((x) => state.selected.has(x)) : [id];
+    if (multi) Array.from(state.selected).forEach((x) => { if (!state.ctxIds.includes(x)) state.ctxIds.push(x); });
+    setCtxRow(id);
+    const targets = state.ctxIds.map((x) => src.find((q) => q.id === x)).filter(Boolean);
     const ex = A.getExtras();
-    const isFav = (ex.favorites || []).includes(id);
-    const curColor = safeCssColor(safeGet(ex.windowColors, id, ""), "");
-    const running = p.status?.state === "Running";
-    const hasRefresh = hasValidProxy(p) && Boolean(safeGet(ex.proxyMeta, id, {})?.refreshUrl);
+    const favs = new Set(ex.favorites || []);
+    const isFav = targets.every((t) => favs.has(t.id));
+    const curColor = multi ? "" : uiColor(safeGet(ex.windowColors, id, ""), "");
+    const anyStopped = targets.some((t) => t.status?.state !== "Running");
+    const hasRefresh = hasValidProxy(p) && hasRefreshUrl(id);
+    const menu = $("#ctx-menu");
 
+    menu.classList.toggle("is-recycle", isRec);
+    menu.classList.toggle("is-multi", multi);
     $("#ctx-normal-zone").classList.toggle("hidden", isRec);
     $("#ctx-recycle-zone").classList.toggle("hidden", !isRec);
+    const hd = $("#ctx-multi-hd");
+    if (hd) { hd.classList.toggle("hidden", !multi); hd.textContent = multi ? `已选 ${targets.length} 个窗口 · 批量操作` : ""; }
     $("#ctx-fav-btn").classList.toggle("is-active", isFav);
     $("#ctx-fav-lbl").textContent = isFav ? "已收藏" : "收藏";
-    $("#ctx-run-lbl").textContent = running ? "关闭窗口" : "打开窗口";
-    $("#ctx-px-refresh").disabled = !hasRefresh;
+    $("#ctx-run-lbl").textContent = anyStopped ? "打开窗口" : "关闭窗口";
+    // Single-window items are disabled while the menu targets several windows.
+    $$("#ctx-menu [data-ctx]").forEach((b) => { b.disabled = multi && !CTX_MULTI_ACTS.has(b.dataset.ctx); });
+    if (!multi) $("#ctx-px-refresh").disabled = !hasRefresh;
+    const noProxy = (t) => !hasValidProxy(t) && !hasIncompleteProxy(t);
+    const allDirect = !isRec && targets.every(noProxy);
+    $$('#ctx-menu [data-ctx="test-proxy"], #ctx-menu [data-ctx="unbind-proxy"]').forEach((b) => { if (allDirect) b.disabled = true; });
+    // A submenu whose items are all disabled disables its parent entry too.
+    $$("#ctx-menu .ctx-row").forEach((row) => {
+      const kids = $$(".ctx-submenu [data-ctx]", row);
+      $(":scope > .ctx-item", row).disabled = kids.length > 0 && kids.every((k) => k.disabled);
+    });
 
     $("#ctx-color-dots").innerHTML = WIN_COLORS.map((c) => {
-      const selected = curColor === c.val;
+      const selected = !multi && curColor === c.val;
       if (!c.val) {
-        return `<button type="button" class="ctx-color-dot none-dot" data-set-wcolor="" title="清除窗口标记色">${selected ? "✓" : ""}</button>`;
+        return `<button type="button" class="ctx-color-dot none-dot${selected ? " is-sel" : ""}" data-set-wcolor="" role="menuitemradio" aria-checked="${selected}" aria-label="清除颜色标记" data-tip="清除颜色" data-tip-delay="300"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="6.4"/><path d="M3.6 12.4l8.8-8.8"/></svg></button>`;
       }
-      const safeCol = safeCssColor(c.val, "#11a3fd");
-      return `<button type="button" class="ctx-color-dot" style="background:${esc(safeCol)}" data-set-wcolor="${esc(safeCol)}" title="标记为${esc(c.label)}">${selected ? "✓" : ""}</button>`;
+      const col = safeCssColor(c.val, DEFAULT_TAG_COLOR);
+      return `<button type="button" class="ctx-color-dot${colorClasses(col)}${selected ? " is-sel" : ""}" style="background-color:${esc(col)};color:${esc(col)}" data-set-wcolor="${esc(col)}" role="menuitemradio" aria-checked="${selected}" aria-label="标记为${esc(c.label)}" data-tip="${esc(c.label)}" data-tip-delay="300"></button>`;
     }).join("");
 
-    const menu = $("#ctx-menu");
-    placeFloating(menu, { x: e.clientX, y: e.clientY });
-    const rect = menu.getBoundingClientRect();
-    const flip = rect.right + 206 > window.innerWidth;
-    $$(".ctx-submenu", menu).forEach((sub) => sub.classList.toggle("flip-left", flip));
+    // Keyboard-opened (Enter / Space on ⋮, or the Menu key / Shift+F10 on a row): the first item
+    // gets the keyboard cursor at once.
+    const byKeyboard = (e.type === "click" && e.detail === 0) || (e.type === "contextmenu" && lastInputWasKey && !pointerHeld);
+    openMenu(menu, anchorEl || { x: e.clientX, y: e.clientY }, { alignRight: Boolean(anchorEl), byKeyboard });
   }
 
   // --------------------------------------------------------------------------
@@ -1191,7 +3123,15 @@
 
     $("#ep-profile-id").value = id;
     const shortName = asStr(p.name, id.slice(0, 6));
-    $("#ep-title").textContent = running ? `为[${shortName}]编辑代理 IP（运行中·只读）` : `为[${shortName}]编辑代理 IP`;
+    // What the drawer is for always shows; only the window name (secondary) truncates. The full
+    // name is in the title attribute.
+    const epTitle = $("#ep-title");
+    const epAct = running ? "编辑代理 IP（运行中·只读）" : "编辑代理 IP";
+    epTitle.classList.add("d-title-split");
+    epTitle.innerHTML = `<span class="d-title-act"></span><span class="d-title-sub"></span>`;
+    $(".d-title-act", epTitle).textContent = epAct;
+    $(".d-title-sub", epTitle).textContent = `「${shortName}」`;
+    epTitle.title = `为「${shortName}」${epAct}`;
     $("#btn-ep-save").disabled = running;
     $("#btn-ep-save").textContent = running ? "请先关闭窗口" : "保存";
     if (running) toast("窗口运行中，请先关闭窗口再保存代理修改", "warn");
@@ -1206,16 +3146,24 @@
     $("#ep-user").value = asStr(px.username);
     $("#ep-pass").value = asStr(px.password);
     $("#ep-pass").type = "password";
-    $("#ep-refresh-url").value = asStr(meta.refreshUrl);
+    $("#btn-ep-toggle-pass")?.setAttribute("aria-pressed", "false");
+    fillRefreshField($("#ep-refresh-url"), $("#btn-ep-toggle-refresh"), asStr(meta.refreshUrl), A.secretPending("pmeta", id, "refreshUrl"), "动态代理 IP 专用，静态代理 IP 无需填写");
     $("#ep-tunnel").checked = px.useLocalTunnel !== false;
     $("#ep-udp").checked = px.webrtcSocks5Udp !== false;
     $("#ep-quic").checked = px.quicSocks5Udp !== false;
     $("#btn-ep-sync-geo").classList.add("hidden");
 
     const geo = getProfileGeo(p);
+    const geoSt = proxyFlagState(p);
+    const lastFail = geoSt.failed ? proxyFailReason(id) : "";
+    const lastOkLat = !lastFail && geoSt.kind === "unknown" ? proxyOkLatency(id) : "";
     $("#ep-test-out").innerHTML = geo
-      ? `${flagSvg(inferRegion(p), 15)} <strong>${esc(asStr(geo.countryCode))}/${esc(asStr(geo.city))}</strong> · IP: <code>${esc(asStr(geo.ip))}</code> (${esc(fmtRelTime(geo.checkedAt))})`
-      : "点击检测可实时获取出口 IP、地区、时区与延迟。";
+      ? `${geoSt.kind === "geo" ? flagNodeHtml(geoSt, 15) : ""} <strong>${esc(geoLabel(geo))}</strong> · IP: <code>${esc(asStr(geo.ip))}</code> (${esc(fmtRelTime(geo.checkedAt))})${lastFail ? `<br><span class="lat-err">最近一次检测失败：${esc(lastFail)}</span>` : ""}`
+      : lastFail
+        ? `<span class="lat-err">上次检测失败：${esc(lastFail)}</span>`
+        : lastOkLat
+          ? `<span class="lat-ok">上次检测：已连通 · 延迟 ${esc(lastOkLat)}</span> · 未获取到出口地区（GeoIP 不可达）`
+          : "点击检测可实时获取出口 IP、地区、时区与延迟。";
 
     syncEditProxyUi(p);
     openMask("#drawer-edit-proxy");
@@ -1235,8 +3183,12 @@
   }
 
   function openPickPoolProxyModal(profileIds) {
+    // A running window's proxy cannot change (engine 409): all running -> say so, no dialog.
+    const lockedCnt = profileIds.filter(isRunLocked).length;
+    if (lockedCnt === profileIds.length) return runLockedToast(profileIds, "更换代理 IP");
     const pool = A.getExtras().proxyPool || [];
     openActionModal(`选择已有代理 IP (${profileIds.length} 个窗口)`, `
+      ${lockedCnt ? `<p class="ma-hint">其中 ${lockedCnt} 个窗口运行中，不会更换代理。</p>` : ""}
       <div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto">
         ${pool.length ? pool.map((px) => {
           const hasChecked = Boolean(px.checked) || px.ok === false || (Number(px.latency) > 0);
@@ -1244,14 +3196,14 @@
             ? (px.ok !== false
               ? `<span class="lat-ok">${px.latency ? esc(px.latency) + "ms" : "连通"}</span>`
               : `<span class="lat-err">失败</span>`)
-            : `<span style="color:var(--text-4);font-size:11.5px">待测</span>`;
+            : `<span style="color:var(--text-3);font-size:12px">待测</span>`;
           return `
           <button type="button" class="s-card" data-pick-pool-id="${esc(px.id)}" style="text-align:left;cursor:pointer;padding:10px 12px;gap:4px">
             <div style="display:flex;justify-content:space-between;align-items:center">
-              <strong class="mono" style="font-size:12.5px">[${esc(asStr(px.scheme, "socks5").toUpperCase())}] ${esc(asStr(px.host))}:${esc(asStr(px.port))}${px.username ? ` (${esc(asStr(px.username))})` : ""}</strong>
+              <strong class="mono" style="font-size:12px">[${esc(asStr(px.scheme, "socks5").toUpperCase())}] ${esc(asStr(px.host))}:${esc(asStr(px.port))}${px.username ? ` (${esc(asStr(px.username))})` : ""}</strong>
               ${statusHtml}
             </div>
-            <div style="font-size:12px;color:var(--text-3)">${esc(asStr(px.region) || "未检测")} · ${esc(asStr(px.ip))} · ${esc(asStr(px.notes))}</div>
+            <div style="font-size:12px;color:var(--text-3)">${[asStr(px.region).trim() || "未检测", asStr(px.ip).trim(), asStr(px.notes).trim()].filter(Boolean).map((s) => esc(s)).join(" · ")}</div>
           </button>`;
         }).join("") : `<div style="color:var(--text-3);padding:20px;text-align:center">代理池为空，请先在「代理 IP」页面批量添加代理。</div>`}
       </div>
@@ -1262,27 +3214,33 @@
       if (!btn) return;
       const px = pool.find((x) => x.id === btn.dataset.pickPoolId);
       if (!px) return;
+      if (!(await poolSecretReady(px.id, "应用代理", true))) return;
       const check = validateProxyFields(px.scheme, px.host, px.port);
       if (!check.ok) return toast(check.error, "err");
       const ex = A.getExtras();
       let okCnt = 0;
       let failCnt = 0;
       let firstErr = "";
+      let resetCnt = 0;
+      let lockedNow = 0;
       for (const id of profileIds) {
+        if (isRunLocked(id)) { lockedNow++; continue; }
         try {
-          await A.patchProfileQuick(id, {
-            proxy: {
-              scheme: check.scheme, host: check.host, port: check.port,
-              username: px.username || "", password: px.password || "",
-              useLocalTunnel: true, webrtcSocks5Udp: true, quicSocks5Udp: true,
-            },
-          });
+          // Before the new geo is cached: the reset compares against the OLD exit's location.
+          if (await patchProfileProxy(id, {
+            scheme: check.scheme, host: check.host, port: check.port,
+            username: px.username || "", password: px.password || "",
+            useLocalTunnel: true, webrtcSocks5Udp: true, quicSocks5Udp: true,
+          })) resetCnt++;
           ex.proxyMeta = ex.proxyMeta || Object.create(null);
           const ipVer = px.ipVersion || (check.host.includes(":") ? "ipv6" : "ipv4");
           safeSet(ex.proxyMeta, id, { ipVersion: ipVer, refreshUrl: px.refreshUrl || "" });
-          if (px.ip) {
+          // The pool entry's last real detection, never a default country (D5): a missing or malformed
+          // region leaves the window 未检测 instead of showing a guessed flag.
+          const pxCc = asStr(px.region).split("/")[0].trim().toUpperCase();
+          if (px.ip && /^[A-Z]{2}$/.test(pxCc)) {
             A.cacheProxyGeo(id, {
-              countryCode: asStr(px.region, "US").split("/")[0],
+              countryCode: pxCc,
               city: asStr(px.region).split("/")[1] || "",
               ip: px.ip,
               checkedAt: new Date().toISOString(),
@@ -1294,15 +3252,15 @@
           flashProfile(id);
           okCnt++;
         } catch (err) {
+          if (err?.status === 409) { lockedNow++; continue; }
           failCnt++;
           if (!firstErr) firstErr = err.message;
         }
       }
       A.saveExtras();
       closeMask("#modal-action");
-      if (okCnt && !failCnt) toast(`已为 ${okCnt} 个窗口绑定代理：${check.host}:${check.port}`);
-      else if (okCnt && failCnt) toast(`成功绑定 ${okCnt} 个，失败 ${failCnt} 个（${firstErr}）`, "warn");
-      else if (failCnt) toast(`绑定代理失败 (${failCnt} 个)：${firstErr}`, "err");
+      batchEditToast(okCnt, failCnt, lockedNow, firstErr, `已为 ${okCnt} 个窗口绑定代理：${check.host}:${check.port}`, "绑定代理失败");
+      if (resetCnt) toast(STALE_GEO_NOTE);
       await refreshAll(true);
     };
   }
@@ -1313,7 +3271,7 @@
       <div style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto">
         ${accts.length ? accts.map((ac) => `
           <button type="button" class="s-card" data-pick-acct-id="${esc(ac.id)}" style="text-align:left;cursor:pointer;padding:10px 12px;gap:4px">
-            <strong>🔑 ${esc(asStr(ac.platform))}</strong>
+            <strong class="card-title">${KEY_SVG}<span class="truncate">${esc(asStr(ac.platform))}</span></strong>
             <div style="font-size:12px;color:var(--text-3)">${esc(asStr(ac.username))} ${ac.secret2fa ? "· 含 2FA 密钥" : ""}</div>
           </button>
         `).join("") : `<div style="color:var(--text-3);padding:20px;text-align:center">暂无平台账号，可在「平台账号」页添加。</div>`}
@@ -1399,23 +3357,168 @@
     renderWindowsTable();
   }
 
+  // Launch lifecycle: the row button itself shows every state (检测 IP… / 启动中… / 关闭窗口 /
+  // 关闭中…), so a start shows no progress or success toast. A failure leaves a persistent ⓘ marker
+  // beside the button (state.launchErr, cleared on the next start) plus one error toast.
+  // "「name」(KM-x)" for toasts about one window: two failures never read as the same message.
+  function profToastLabel(id) {
+    const p = state.profiles.find((x) => x.id === id);
+    const n = buildStableProfileCodeMap(state.profiles).get(id);
+    return `「${asStr(p?.name, "窗口")}」${n ? `(KM-${n})` : ""}`;
+  }
+
+  // Start warnings (engine 2.1.2+: kernel replaced, GeoIP fallback, invalid stored timezone,
+  // Intelligent Canvas off, WebRTC blocked, audio block ...), in Chinese where the engine's text is
+  // known (anything else as it is): ONE warn toast per run (id + startedAt), a line per warning, so
+  // a start never stacks several toasts over the row it just opened.
+  const tzName = (s) => {
+    const t = asStr(s).trim().replace(/^"(.*)"$/, "$1");
+    return /^(?:the )?host timezone$/i.test(t) ? "本机时区" : t;
+  };
+  function startWarnText(raw) {
+    const w = asStr(raw).trim();
+    let m = /^pinned kernel (\S+) is not installed; launched (\S+)(?: \(version ([^)]+)\))? instead/i.exec(w);
+    if (m) return `指定内核 ${m[1]} 未安装，已改用 ${m[2]}${m[3] ? `（${m[3]}）` : " "}启动，并已同步 UA 版本`;
+    m = /^audio block: Chroma cannot disable Web Audio/i.exec(w);
+    if (m) return "Chroma 内核无法完全禁用 Web Audio，已改为音频指纹加噪并静音输出";
+    m = /^(?:manual )?timezone (".*?"|\S+) is not a valid IANA zone and was ignored; using (.+?)(?: \((.*)\))?$/i.exec(w);
+    if (m) return `时区 ${tzName(m[1])} 无效已忽略，改用 ${tzName(m[2])}${m[3] ? `（${startWarnText(m[3])}）` : ""}`;
+    m = /^proxy GeoIP lookup failed; automatic timezone\/language keep the stored values \(timezone (.*?), language (.*?)\)/i.exec(w);
+    if (m) return `代理 GeoIP 查询失败，自动时区 / 语言沿用已存值（${tzName(m[1])} / ${m[2]}），可能与代理出口不一致`;
+    m = /^automatic timezone: proxy GeoIP lookup failed, kept the stored timezone (\S+)/i.exec(w);
+    if (m) return `代理 GeoIP 查询失败，自动时区沿用已存值 ${m[1]}`;
+    if (/^automatic timezone: proxy GeoIP lookup failed and no stored timezone/i.test(w)) return "代理 GeoIP 查询失败且没有已存时区，浏览器使用本机时区";
+    m = /^automatic language: proxy GeoIP lookup failed, kept the stored language (\S+)/i.exec(w);
+    if (m) return `代理 GeoIP 查询失败，自动语言沿用已存值 ${m[1]}`;
+    m = /^automatic language: host UI language unavailable, using stored language (\S+)/i.exec(w);
+    if (m) return `无法读取本机界面语言，自动语言使用已存值 ${m[1]}`;
+    if (/^automatic WebRTC: proxy exit IP could not be resolved/i.test(w)) return "无法解析代理出口 IP，WebRTC 已阻断（防止真实 IP 泄露）";
+    if (/^intelligent canvas disabled \(canvas noise kept\)/i.test(w)) return "智能 Canvas 已关闭（保留 Canvas 噪声）";
+    return w;
+  }
+
+  const startWarnList = (warnings) => (Array.isArray(warnings) ? warnings : [])
+    .map((w) => asStr(w).trim()).filter(Boolean).slice(0, 20).map(startWarnText);
+
+  // The warnings of a window's current run (the status JSON carries them; the start answer of this
+  // page's own start is kept as a fallback): shown again in 查看指纹与详情 after the toast is gone.
+  function runWarningsOf(p) {
+    if (!p || p.status?.state !== "Running") return [];
+    const fromStatus = startWarnList(p.status?.warnings);
+    if (fromStatus.length) return fromStatus;
+    const kept = safeGet(state.runWarnList, p.id, null);
+    return kept && kept.key === runKeyOf(p) ? kept.list : [];
+  }
+
+  // One warn toast per run: a one-line title and a bullet per warning, never clipped (an .is-list
+  // toast has no line clamp; every warning, e.g. GeoIP fallback / WebRTC blocked, stays readable).
+  // Several windows never stack one list toast each over the rows just started: a batch start
+  // collects its windows' warnings and shows them once, and while a start-warning toast is up the
+  // next window's warnings fold into it. Two or more windows read as ONE summary toast, a line per
+  // window (KM code, name, count, first warning); every run's full list stays in 查看指纹与详情.
+  const START_WARN_FOOT = "运行期间可在右键「窗口操作 → 查看指纹与详情」再次查看";
+  const startWarnToast = { el: null, entries: [] }; // the start-warning toast now up, and its windows
+  const startWarnBatches = new Set(); // { ids, got: [{ id, list }] } of each batch start running
+
+  const clipLine = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  function startWarnWho(id, nameMax) {
+    const p = state.profiles.find((x) => x.id === id || asLow(x.id) === asLow(id));
+    const n = buildStableProfileCodeMap(state.profiles).get(p?.id || id);
+    return `${n ? `KM-${n} ` : ""}「${clipLine(asStr(p?.name, "窗口"), nameMax)}」`;
+  }
+
+  function postStartWarnings(add) {
+    const cur = startWarnToast.el;
+    const live = cur && cur.isConnected && !cur.classList.contains("leaving") ? cur : null;
+    const ids = new Set(add.map((e) => e.id));
+    const entries = [...(live ? startWarnToast.entries.filter((e) => !ids.has(e.id)) : []), ...add];
+    if (!entries.length) return;
+    if (entries.length === 1) {
+      const { id, list } = entries[0];
+      // Count and KM code first: a long name is what the one-line title cuts.
+      const title = `启动提示${list.length > 1 ? `（${list.length} 条）` : ""} · ${startWarnWho(id, 40)}`;
+      const shown = list.length > 6 ? [...list.slice(0, 5), `另有 ${list.length - 5} 条（见「查看指纹与详情」）`] : list;
+      toast(`${title}\n${shown.map((w) => `· ${w}`).join("\n")}`, "warn", { list: true, foot: START_WARN_FOOT, replace: live });
+    } else {
+      const shown = entries.length > 6 ? entries.slice(0, 5) : entries;
+      const lines = shown.map((e) => `· ${startWarnWho(e.id, 10)}${e.list.length > 1 ? ` ${e.list.length} 条` : ""}：${clipLine(e.list[0], 14)}`);
+      if (entries.length > 6) lines.push(`· 另有 ${entries.length - 5} 个窗口有启动提示`);
+      toast(`${entries.length} 个窗口有启动提示\n${lines.join("\n")}`, "warn",
+        { list: true, foot: "每个窗口的完整提示：右键「窗口操作 → 查看指纹与详情」", replace: live, life: Math.min(12000, 6000 + 1500 * lines.length) });
+    }
+    startWarnToast.el = toastLast;
+    startWarnToast.entries = entries;
+  }
+
+  function showStartWarnings(id, warnings) {
+    const list = startWarnList(warnings);
+    if (!list.length) return;
+    const batch = [...startWarnBatches].find((b) => b.ids.has(id));
+    if (batch) batch.got.push({ id, list });
+    else postStartWarnings([{ id, list }]);
+  }
+
+  // Runs fn (a batch start of ids) with those windows' start warnings collected, then shows them
+  // once; any other window's warnings meanwhile are shown as usual.
+  async function collectStartWarnings(ids, fn) {
+    const batch = { ids: new Set(ids), got: [] };
+    startWarnBatches.add(batch);
+    try {
+      return await fn();
+    } finally {
+      startWarnBatches.delete(batch);
+      if (batch.got.length) postStartWarnings(batch.got);
+    }
+  }
+
+  const runKeyOf = (p) => {
+    const st = p?.status;
+    if (!st || st.state !== "Running") return "";
+    return `run:${asStr(st.startedAt) || asStr(st.pid) || "?"}`;
+  };
+
+  function noteRunWarnings(silent) {
+    for (const p of state.profiles) {
+      const key = runKeyOf(p);
+      if (!key || state.busyIds.has(p.id)) continue; // this page's own start shows them (startProf)
+      if (safeGet(state.runWarnShown, p.id, "") === key) continue;
+      safeSet(state.runWarnShown, p.id, key);
+      if (!silent) showStartWarnings(p.id, p.status?.warnings);
+    }
+  }
+
   async function startProf(id) {
     if (state.busyIds.has(id)) return false;
     state.busyIds.add(id);
+    safeSet(state.busyKind, id, "start");
+    safeDel(state.launchErr, id);
+    if (state.launchErrId === id && $("#pop-launch-err")?.classList.contains("open")) closeAllMenus();
     renderWindowsTable();
-    const prof = state.profiles.find((x) => x.id === id);
-    const bp = asLow(prof?.fingerprint?.browser?.product, "chrome");
     let ok = false;
+    let res = null;
     try {
-      toast(bp === "firefox" ? "正在初始化 Juggler 通道并启动 Junglefox 内核..." : "正在加密写入 --kpp/opts 并启动 Chroma 内核...");
-      await A.startProfile(id);
-      toast(`浏览器窗口已打开：${asStr(prof?.name, id)}`);
+      res = await A.startProfile(id);
       ok = true;
     } catch (e) {
-      toast("启动失败: " + e.message, "err");
+      const msg = asStr(e?.message).trim() || "未知错误";
+      safeSet(state.launchErr, id, { msg, level: "err" });
+      toast(`${profToastLabel(id)} 启动失败：${msg}`, "err");
     } finally {
-      state.busyIds.delete(id);
+      // The busy mark stays until the list knows the new state: a click in between (a double-click,
+      // a batch run) never starts the same window again.
       await refreshAll(true);
+      if (ok) {
+        // This run's warnings: from the start answer, else from the status the list now has.
+        const p = state.profiles.find((x) => x.id === id || asLow(x.id) === asLow(id));
+        const key = runKeyOf(p);
+        if (key) safeSet(state.runWarnShown, p.id, key);
+        const ws = Array.isArray(res?.warnings) && res.warnings.length ? res.warnings : p?.status?.warnings;
+        if (key && Array.isArray(res?.warnings) && res.warnings.length) safeSet(state.runWarnList, p.id, { key, list: startWarnList(res.warnings) });
+        showStartWarnings(id, ws);
+      }
+      state.busyIds.delete(id);
+      safeDel(state.busyKind, id);
+      renderWindowsTable();
     }
     return ok;
   }
@@ -1423,19 +3526,123 @@
   async function stopProf(id) {
     if (state.busyIds.has(id)) return false;
     state.busyIds.add(id);
+    safeSet(state.busyKind, id, "stop");
     renderWindowsTable();
     let ok = false;
     try {
       await A.stopProfile(id);
-      toast("已发送 Browser.close 并关闭窗口");
       ok = true;
     } catch (e) {
-      toast("关闭失败: " + e.message, "err");
+      toast(`${profToastLabel(id)} 关闭失败：${asStr(e?.message).trim() || "未知错误"}`, "err");
     } finally {
-      state.busyIds.delete(id);
       await refreshAll(true);
+      state.busyIds.delete(id);
+      safeDel(state.busyKind, id);
+      renderWindowsTable();
     }
     return ok;
+  }
+
+  // While a window runs or is being opened / closed, the engine accepts only organisational edits
+  // (name, note, tags, project: a PUT with just those fields, see A.patchProfileQuick). Everything
+  // else (proxy, kernel, fingerprint …) gets a 409 "Cannot modify profile while running, starting,
+  // or busy": such edits of a running window stop here with a Chinese warning instead.
+  function isRunLocked(id) {
+    if (state.busyIds.has(id)) return true;
+    return state.profiles.find((x) => x.id === id)?.status?.state === "Running";
+  }
+  function runLockedToast(ids, what = "修改") {
+    toast(ids.length > 1 ? `所选窗口都在运行中，请先关闭窗口再${what}` : `窗口运行中，请先关闭窗口再${what}`, "warn");
+  }
+  // The toast of a batch edit: "成功 n 个，失败 m 个（reason）" whenever something failed; running
+  // windows (not sent) count as failed with one reason.
+  function batchEditToast(ok, fail, locked, firstErr, doneMsg, failMsg) {
+    const bad = fail + locked;
+    const why = [locked ? `${locked} 个运行中，请先关闭窗口` : "", fail ? firstErr : ""].filter(Boolean).join("；");
+    if (ok && !bad) toast(doneMsg);
+    else if (ok) toast(`成功 ${ok} 个，失败 ${bad} 个（${why}）`, "warn");
+    else if (bad) toast(`${failMsg}：成功 0 个，失败 ${bad} 个（${why}）`, locked && !fail ? "warn" : "err");
+  }
+  // One window patch of a batch edit. A non-metadata edit of a running window is "locked" (not
+  // sent, or the engine's 409); a metadata edit (opts.meta) is always sent and a 409 there is a
+  // plain failure (another change of that window was in progress).
+  async function batchPatchOne(id, patch, opts = {}) {
+    if (!opts.meta && isRunLocked(id)) return { locked: true };
+    try {
+      await A.patchProfileQuick(id, patch);
+      return { ok: true };
+    } catch (err) {
+      if (err?.status === 409 && !opts.meta) return { locked: true };
+      return { ok: false, error: asStr(err?.message, "未知错误") };
+    }
+  }
+  async function runBatchPatch(ids, patchFor, opts = {}) {
+    let ok = 0, fail = 0, locked = 0, firstErr = "";
+    for (const id of ids) {
+      const r = await batchPatchOne(id, patchFor(id), opts);
+      if (r.locked) locked++;
+      else if (r.ok) ok++;
+      else { fail++; if (!firstErr) firstErr = r.error; }
+    }
+    return { ok, fail, locked, firstErr };
+  }
+
+  // Closing a window from a place where the user may not see it (the command palette): ask first,
+  // since whatever is unsaved in that browser is lost.
+  async function stopProfConfirmed(id) {
+    const p = state.profiles.find((x) => x.id === id);
+    if (!p || p.status?.state !== "Running") return false;
+    const r = await confirmDialog({
+      title: "关闭窗口",
+      message: `确认关闭窗口${profToastLabel(id)}？\n该浏览器中未保存的内容（填写中的表单、编辑中的页面）会丢失。`,
+      okText: "关闭窗口",
+      danger: true,
+    });
+    if (!r.ok) return false;
+    return stopProf(id);
+  }
+
+  // 定位 (command palette Enter): shows the window's row in 窗口管理. The list switches there, drops
+  // the search / filters / tab that hide the row, turns to its page, selects it alone, scrolls it
+  // into view and focuses it; a short flash says which row it is.
+  function locateWindow(id) {
+    if (!state.profiles.some((x) => x.id === id)) return toast("该窗口已不存在", "warn");
+    closeAllMenus();
+    if (state.activeNav !== "windows") switchNav("windows");
+    if (state.activeTab === "recycle") resetToAllWindowsTab();
+    if (!getFilteredRows().some((x) => x.id === id)) clearListFilters();
+    const list = getFilteredRows();
+    const idx = list.findIndex((x) => x.id === id);
+    if (idx < 0) return;
+    state.page = Math.floor(idx / state.pageSize) + 1;
+    state.selected.clear();
+    state.selected.add(id);
+    state.focusRowId = id;
+    flashProfile(id);
+    renderWindowsTable();
+    setAnchor(id); // after the render: a new page / view drops the old anchor
+    const tr = $(`#profiles-tbody tr[data-row-id="${CSS.escape(id)}"]`);
+    if (!tr) return;
+    tr.scrollIntoView({ block: "nearest" });
+    try { tr.focus({ preventScroll: true }); } catch {}
+  }
+
+  function openLaunchErrPopover(anchor, id) {
+    const err = safeGet(state.launchErr, id, null);
+    const pop = $("#pop-launch-err");
+    if (!err || !pop) return;
+    if (pop.classList.contains("open") && state.launchErrId === id) return closeAllMenus();
+    closeAllMenus();
+    state.launchErrId = id;
+    setCtxRow(id);
+    const p = state.profiles.find((x) => x.id === id);
+    const warn = err.level === "warn";
+    pop.classList.toggle("is-warn", warn);
+    $("#pop-launch-err-title").textContent = warn ? "启动警告" : "启动失败";
+    $("#pop-launch-err-msg").textContent = err.msg;
+    $('#pop-launch-err [data-lea="test-proxy"]')?.classList.toggle("hidden", !hasValidProxy(p));
+    // Focus the panel, not 重试: a second Enter must not relaunch by accident; Tab reaches the actions.
+    openPopover(pop, anchor, { focus: "panel" });
   }
 
   async function testOneProxy(id, silent = false) {
@@ -1446,24 +3653,26 @@
     const pxHost = asStr(px.host).trim();
     const safeName = asStr(p.name, "Profile");
     if (pxScheme === "none") {
-      safeSet(state.proxyLatency, id, { ok: true, label: "直连" });
-      renderWindowsTable();
-      if (!silent) toast(`${safeName}: Direct 直连模式`);
-      return { ok: true, direct: true };
+      // Nothing to test: a direct window is never reported (or counted) as a passing proxy.
+      if (!silent) toast("该窗口未绑定代理 IP", "warn");
+      return { ok: false, skipped: true, direct: true };
     }
     const v = validateProxyFields(pxScheme, pxHost, px.port);
     if (!v.ok) {
-      safeSet(state.proxyLatency, id, { ok: false, label: "配置错误" });
+      safeSet(state.proxyLatency, id, { ok: false, label: "配置错误", err: asStr(v.error) });
       renderWindowsTable();
-      if (!silent) toast(`✕ ${safeName}: ${v.error}`, "err");
+      if (!silent) toast(`${safeName}: ${v.error}`, "err");
       return { ok: false };
     }
+    // Re-entry guard: a second click while this window's test runs does not start a duplicate.
+    if (state.testingProxyIds.has(id)) return { ok: false, skipped: true, busy: true };
     const testedSig = proxySig({
       scheme: v.scheme, host: v.host, port: v.port,
       username: asStr(px.username), password: asStr(px.password),
     });
     state.testingProxyIds.add(id);
     renderWindowsTable();
+    renderProxiesView(); // the proxies page shows 检测中… and a busy 测活 at once, like the table
     try {
       const t0 = performance.now();
       const res = await A.testProxy({
@@ -1473,14 +3682,18 @@
       const cur = state.profiles.find((x) => x.id === id);
       if (!cur || proxySig(cur.proxy) !== testedSig) return { ok: false, stale: true };
       const ms = res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0));
-      safeSet(state.proxyLatency, id, { ok: Boolean(res.ok), label: res.ok ? `${ms}ms` : "失败" });
+      // A failure keeps its reason (tips, inspector), also on the silent 测试全部 path.
+      const errTxt = res.ok ? "" : proxyTestErrText(res);
+      safeSet(state.proxyLatency, id, res.ok ? { ok: true, label: `${ms}ms` } : { ok: false, label: "失败", err: errTxt });
       if (res.ok && res.geo) A.cacheProxyGeo(id, res.geo);
-      const last = (res.steps || []).slice(-1)[0];
       if (!silent) {
+        // Only the fields the GeoIP probe returned: no "/ ()" for an empty location or IP.
+        const hasLoc = Boolean(asStr(res.geo?.countryCode).trim() || asStr(res.geo?.ip).trim());
+        const ipTxt = asStr(res.geo?.ip).trim();
         toast(
           res.ok
-            ? (res.geo ? `✓ ${safeName}: ${res.geo.countryCode || ""}/${res.geo.city || ""} (${res.geo.ip || ""}) · ${ms}ms` : `✓ ${safeName}: ${last ? last.detail : ms + "ms"}`)
-            : `✕ ${safeName}: ${last ? last.detail : "代理连接失败"}`,
+            ? (hasLoc ? `${safeName}: ${geoLabel(res.geo)}${ipTxt ? ` (${ipTxt})` : ""} · ${ms}ms` : `${safeName}: 已连通 · 延迟 ${ms}ms · 未获取到出口地区（GeoIP 不可达）`)
+            : `${safeName}: ${proxyFailText(errTxt)}`,
           res.ok ? "ok" : "err"
         );
       }
@@ -1488,9 +3701,9 @@
     } catch (e) {
       const cur = state.profiles.find((x) => x.id === id);
       if (cur && proxySig(cur.proxy) === testedSig) {
-        safeSet(state.proxyLatency, id, { ok: false, label: "异常" });
+        safeSet(state.proxyLatency, id, { ok: false, label: "异常", err: proxyErrReason(e?.message) || "请求异常" });
       }
-      if (!silent) toast("测速失败: " + e.message, "err");
+      if (!silent) toast(`${safeName}: 测试失败：${proxyErrReason(e?.message) || "请求异常"}`, "err");
       return { ok: false };
     } finally {
       state.testingProxyIds.delete(id);
@@ -1512,52 +3725,86 @@
     return results;
   }
 
+  // 复制刷新链接: the engine does not call a provider's rotation URL itself, so the UI cannot rotate
+  // the exit IP; it copies the link (a vault secret, copied on this click only, never shown) and says
+  // what to do next. No automatic re-test: the IP only changes once the link was opened.
+  const REFRESH_COPIED_MSG = "已复制刷新链接：在浏览器中打开以更换 IP，然后点「测试代理 IP」";
   async function refreshDynamicProxyForProfile(id) {
+    if (!(await refreshSecretReady("pmeta", id, "复制刷新链接"))) return;
     const meta = safeGet(A.getExtras().proxyMeta, id, {});
-    if (!meta.refreshUrl) return toast("该代理为静态代理，未配置刷新 URL", "warn");
-    await copyText(meta.refreshUrl, "刷新 URL");
-    toast("已复制动态刷新 URL，正在重新检测当前出口 IP...");
-    await testOneProxy(id);
+    if (!meta.refreshUrl) return toast("该代理为静态代理，未配置刷新链接", "warn");
+    if (await copyText(meta.refreshUrl, "刷新链接", { quiet: true })) toast(REFRESH_COPIED_MSG);
   }
 
+  // Tests only windows that have a proxy bound (Roxy filters noproxy rows). The button shows the
+  // run (aria-busy + spinner) and a second click while it runs does nothing.
   async function testAllProxies() {
-    if (!state.profiles.length) return toast("当前暂无窗口", "warn");
-    if (state.testingAllProxies) return toast("批量代理检测正在进行中...", "warn");
+    if (state.testingAllProxies) return;
+    const targets = state.profiles.filter(hasValidProxy);
+    if (!targets.length) return toast("当前没有已绑定代理 IP 的窗口", "warn");
     state.testingAllProxies = true;
+    const btn = $("#btn-test-all-proxy");
+    btn?.setAttribute("aria-busy", "true");
     try {
-      toast(`正在并发检测 ${state.profiles.length} 个窗口的代理节点...`);
-      const results = await runBoundedPool(state.profiles, 4, (p) => testOneProxy(p.id, true));
+      const results = await runBoundedPool(targets, 4, (p) => testOneProxy(p.id, true));
       const okCnt = results.filter((r) => r?.ok).length;
-      const failCnt = results.filter((r) => r && !r.ok && !r.skipped).length;
-      toast(
-        failCnt ? `代理检测完成：成功 ${okCnt} 个，失败 ${failCnt} 个` : `全部 ${okCnt} 个窗口代理检测通过`,
-        failCnt ? "warn" : "ok"
-      );
+      const failCnt = results.filter((r) => r && !r.ok && !r.skipped && !r.stale).length;
+      toast(`代理检测完成：成功 ${okCnt} / 失败 ${failCnt}`, failCnt ? "warn" : "ok");
     } finally {
       state.testingAllProxies = false;
+      btn?.removeAttribute("aria-busy");
     }
   }
 
   async function quickCreateWindow() {
     if (state.quickCreating) return;
-    const qp = A.getExtras().quickPrefs || {};
-    let os = qp.os || "windows";
-    let bp = qp.browser || "chrome";
-    if (bp === "safari" && os !== "macos") os = "macos";
-    if (bp === "firefox" && os === "android") {
-      return toast("快速创建偏好冲突：Android 移动端不支持 Firefox (Junglefox)，请调整偏好", "err");
-    }
-    const folder = $("#flt-folder").value !== ALL_FOLDER ? $("#flt-folder").value : (qp.folder || "Default");
-    let parsedPx = null;
-    if (asStr(qp.proxy).trim()) {
-      const det = A.parseProxyStringDetailed(qp.proxy);
-      if (!det.ok) {
-        return toast("快速创建已中止（拒绝静默直连）：" + det.error, "err");
-      }
-      parsedPx = det.value;
-    }
     state.quickCreating = true;
+    const qBtn = $("#btn-quick-create");
     try {
+      // The default proxy's password (with an older UI: the whole default proxy) is in the vault: a
+      // window is never created without it (the proxy login would fail, or it would connect directly).
+      if (A.quickProxyPending()) {
+        setBtnBusy(qBtn, true);
+        await A.ensureVault();
+        if (A.quickProxyPending()) {
+          const adv = A.getVaultState().permanent ? vaultRetryAdvice("在「快速创建偏好」中重新填写代理密码") : "请稍后重试，或在「快速创建偏好」中重新填写代理";
+          toast(`默认代理密码未能从加密存储读取，已中止快速创建（拒绝静默直连）。${adv}`, "err");
+          return;
+        }
+      }
+      // The saved password is gone from the (readable) vault: the window would get a proxy whose
+      // login fails, so nothing is created until the password is entered again.
+      if (A.quickProxyLost()) {
+        toast("默认代理已保存的密码在引擎加密存储中找不到（可能已被删除或存储被重置），已中止快速创建：请在「快速创建偏好」中重新填写代理密码", "err");
+        return;
+      }
+      // Its refresh URL (a vault secret too) is waited for once; the window works without it.
+      let refreshMissing = false;
+      if (A.quickRefreshPending()) {
+        setBtnBusy(qBtn, true);
+        await A.ensureVault();
+        refreshMissing = A.quickRefreshPending();
+      }
+      const qp = A.getExtras().quickPrefs || {};
+      let os = qp.os || "windows";
+      let bp = qp.browser || "chrome";
+      if (bp === "safari" && os !== "macos") os = "macos";
+      if (bp === "firefox" && os === "android") {
+        return toast("快速创建偏好冲突：Android 移动端不支持 Firefox (Junglefox)，请调整偏好", "err");
+      }
+      const folder = $("#flt-folder").value !== ALL_FOLDER ? $("#flt-folder").value : resolveFolderPref(qp.folder);
+      let parsedPx = null;
+      if (asStr(qp.proxy).trim()) {
+        const det = A.parseProxyStringDetailed(qp.proxy);
+        if (!det.ok) {
+          return toast("快速创建已中止（拒绝静默直连）：" + det.error, "err");
+        }
+        parsedPx = det.value;
+        const pw = asStr(qp.proxyPassword);
+        if (pw && !parsedPx.password) parsedPx.password = pw;
+        const ref = asStr(qp.proxyRefreshUrl).trim();
+        if (ref && !parsedPx.refreshUrl) parsedPx.refreshUrl = ref;
+      }
       const globalBs = getEnabledGlobalBrowserExtras();
       const payload = {
         name: `${qp.prefix || "Quick"}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
@@ -1583,7 +3830,8 @@
         A.saveExtras();
       }
       flashProfile(created.id);
-      toast(`已快速创建 ${created.name} (${os})`);
+      toast(`已快速创建 ${created.name}（${osName(os)} · ${browserName(bp)}）`);
+      if (parsedPx && refreshMissing && !parsedPx.refreshUrl) toast(`${vaultDownWord()}，默认代理的刷新 URL 未载入，新窗口未设置刷新 URL`, "warn");
       resetToAllWindowsTab();
       await refreshAll(true);
       if (qp.autoOpen) await startProf(created.id);
@@ -1591,28 +3839,101 @@
       toast("快速创建失败: " + e.message, "err");
     } finally {
       state.quickCreating = false;
+      setBtnBusy(qBtn, false);
     }
+  }
+
+  // Per-item outcome of a recycle-bin call ({ok, status, error}) in words. 409 means "running" for a
+  // delete and "a window with this id already exists" for a restore.
+  function recycleFailText(op, r) {
+    const st = Number(r?.status) || 0;
+    if (op === "delete" && st === 409) return "窗口运行中，请先关闭窗口再删除";
+    if (op === "delete" && st === 404) return "窗口已不存在";
+    if (op === "restore" && st === 409) return "已有同 ID 的窗口，请先删除或改名后再恢复";
+    if ((op === "restore" || op === "purge") && st === 404) return "回收站中已不存在该窗口";
+    return asStr(r?.error) || (st ? `HTTP ${st}` : "未知错误");
+  }
+
+  // One toast for a batch: "成功 8 个，2 个运行中未删除，1 个失败（原因）".
+  // (A raw engine error can be a paragraph with a full data-dir path: the toast gets its first ~80
+  // characters; the whole text goes to the console.)
+  function shortErr(text, max = 80) {
+    const s = asStr(text).replace(/\s+/g, " ").trim();
+    if (s.length <= max) return s;
+    console.warn("[kameleo] " + s);
+    return `${s.slice(0, max - 1)}…`;
+  }
+
+  function recycleSummary(op, results, extra = {}) {
+    const verb = { delete: "删除", restore: "恢复", purge: "彻底删除" }[op] || "操作";
+    const ok = results.filter((r) => r.ok).length;
+    const fails = results.filter((r) => !r.ok);
+    const running = (extra.skippedRunning || 0) + (op === "delete" ? fails.filter((r) => Number(r.status) === 409).length : 0);
+    const others = fails.filter((r) => !(op === "delete" && Number(r.status) === 409));
+    const firstErr = others.length ? shortErr(recycleFailText(op, others[0])) : "";
+    // An engine without the full bin (old version): the delete kept a config-only snapshot.
+    const legacy = op === "delete" && results.some((r) => r.ok && r.legacy);
+    const later = results.some((r) => r.ok && r.cleanupPending) ? "，部分文件稍后清理" : "";
+    if (!fails.length && !running) {
+      if (op === "delete" && legacy) return { level: "warn", text: (ok === 1 ? "已删除（引擎不支持完整回收站，仅保留配置快照）" : `已删除 ${ok} 个窗口（引擎不支持完整回收站，仅保留配置快照）`) + later };
+      if (op === "delete") return { level: "warn", text: (ok === 1 ? "已移至回收站，可在回收站恢复" : `已将 ${ok} 个窗口移至回收站，可在回收站恢复`) + later };
+      if (op === "restore") return { level: "ok", text: ok === 1 ? "已恢复窗口" : `已恢复 ${ok} 个窗口` };
+      return { level: "warn", text: (ok === 1 ? "已彻底删除" : `已彻底删除 ${ok} 个窗口`) + later };
+    }
+    if (!ok && !others.length) return { level: "warn", text: running === 1 ? "窗口运行中，请先关闭窗口再删除" : `${running} 个窗口运行中，请先关闭窗口再删除` };
+    if (!ok && others.length === 1 && !running) return { level: "err", text: `${verb}失败：${firstErr}` };
+    const parts = [`成功 ${ok} 个`];
+    if (running) parts.push(`${running} 个运行中未删除`);
+    if (others.length) parts.push(`${others.length} 个失败（${firstErr}）`);
+    return { level: ok ? "warn" : "err", text: parts.join("，") + (legacy ? "（仅保留配置快照）" : "") + later };
   }
 
   async function deleteProfiles(ids) {
     if (!ids.length) return;
-    if (!A.getExtras().skipRecycleConfirm && !confirm(`确认删除选中的 ${ids.length} 个窗口及其隔离缓存数据？（配置快照将保留在回收站）`)) return;
-    let ok = 0;
-    let fail = 0;
-    let firstErr = "";
-    for (const id of ids) {
+    // Roxy guard before the dialog: an open (or opening / closing) window cannot be deleted. Running
+    // ones in a batch are skipped and reported; the engine also refuses them (409).
+    const isLive = (x) => state.busyIds.has(x) || state.profiles.find((p) => p.id === x)?.status?.state === "Running";
+    const liveIds = ids.filter(isLive);
+    const todo = ids.filter((x) => !isLive(x));
+    if (!todo.length) return toast(ids.length === 1 ? "窗口运行中，请先关闭窗口再删除" : "所选窗口都在运行中，请先关闭窗口再删除", "warn");
+    const targets = todo.map((x) => state.profiles.find((p) => p.id === x)).filter(Boolean);
+    // An old-engine answer may be stale (one 404 while the engine restarted): ask again before the
+    // prompt promises that only a config snapshot is kept.
+    if (state.trashMode === "legacy") state.trashMode = asStr(await A.refreshTrashMode(), "unknown");
+    const fullBin = state.trashMode !== "legacy";
+    if (!A.getExtras().skipRecycleConfirm) {
+      // Name the targets (first 3 + 等 N 个), so the prompt can never be read as "the selected rows".
+      const names = confirmNameList(targets.map((p) => p.name), todo.length);
+      const keepNote = fullBin
+        ? "窗口的 Cookie、缓存和扩展数据会一起保留，可在回收站中原样恢复。"
+        : "当前引擎版本只能保留配置快照，窗口的隔离缓存数据（Cookie、本地存储等）会被清除。";
+      const skipNote = liveIds.length ? `\n另有 ${liveIds.length} 个窗口正在运行，将跳过。` : "";
+      const r = await confirmDialog({
+        title: "删除窗口",
+        message: `您确认要将${names}移至回收站吗？\n${keepNote}${skipNote}`,
+        okText: "确认",
+        danger: true,
+      });
+      if (!r.ok) return;
+    }
+    let results;
+    if (todo.length === 1) {
       try {
-        await A.moveToRecycle(id);
-        state.selected.delete(id);
-        ok++;
+        const res = await A.moveToRecycle(todo[0]);
+        results = [{ id: todo[0], ok: true, status: 200, error: "", legacy: Boolean(res?.legacy), cleanupPending: Boolean(res?.cleanupPending) }];
       } catch (e) {
-        fail++;
-        if (!firstErr) firstErr = e.message;
+        results = [{ id: todo[0], ok: false, status: e.status || 0, error: e.message || String(e) }];
+      }
+    } else {
+      try {
+        results = (await A.moveManyToRecycle(todo)).results || [];
+      } catch (e) {
+        results = todo.map((id) => ({ id, ok: false, status: e.status || 0, error: e.message || String(e) }));
       }
     }
-    if (ok && !fail) toast(`已删除 ${ok} 个窗口`, "warn");
-    else if (ok && fail) toast(`已删除 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-    else if (fail) toast(`删除失败 (${fail} 个)：${firstErr}`, "err");
+    results.forEach((r) => { if (r.ok) state.selected.delete(r.id); });
+    const sum = recycleSummary("delete", results, { skippedRunning: liveIds.length });
+    toast(sum.text, sum.level);
     await refreshAll(true);
   }
 
@@ -1622,103 +3943,184 @@
   function startInlineRename(id, span) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
-    if (p.status?.state === "Running") return toast("窗口运行中，请先关闭窗口再重命名", "warn");
+    // A running window can be renamed too (the save sends just {name}, which the engine accepts then).
     const origName = asStr(p.name, "Profile");
     const inp = document.createElement("input");
     inp.className = "name-inline-input";
     inp.value = origName;
+    inp.dataset.renameId = String(id);
+    // The name element this editor stands in for (a re-render moves the editor into the new row and
+    // points this at that row's name element).
+    inp._nameSpan = span;
     span.replaceWith(inp);
-    inp.focus(); inp.select();
+    // select() scrolls a name longer than the box to its end (synchronously, whatever the
+    // selection direction); scroll back so the start of the name stays in view.
+    inp.focus(); inp.select(); inp.scrollLeft = 0;
     let done = false;
-    const commit = async (save) => {
-      if (done) return; done = true;
-      const next = inp.value.trim();
-      if (save && next && next !== origName) {
-        try {
-          await A.patchProfileQuick(id, { name: next });
-          toast(`已重命名为「${next}」`);
-          return await refreshAll(true);
-        } catch (e) {
-          toast("重命名失败: " + e.message, "err");
+    // The name element comes back at once (never waiting for the save's refresh, so two editors
+    // never exist side by side), showing the new name while it is being saved. The keyboard
+    // (Enter / Escape) gets its row back as the focus.
+    const restore = (text, refocus) => {
+      const sp = inp._nameSpan;
+      if (!inp.isConnected || !sp) return;
+      sp.textContent = text;
+      inp.replaceWith(sp);
+      if (refocus) {
+        const tr = sp.closest("tr[data-row-id]");
+        if (tr && document.activeElement === document.body) {
+          state.focusRowId = tr.dataset.rowId;
+          syncRowSelectedClasses();
+          tr.focus({ preventScroll: true });
         }
       }
-      state.lastTbodyHtml = "";
-      renderWindowsTable();
     };
-    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(true); } else if (e.key === "Escape") commit(false); });
-    inp.addEventListener("blur", () => commit(true));
+    const commit = async (save, refocus = false) => {
+      if (done) return; done = true;
+      const next = inp.value.trim();
+      const changed = save && next && next !== origName;
+      restore(changed ? next : origName, refocus);
+      if (!changed) return;
+      try {
+        await A.patchProfileQuick(id, { name: next });
+        toast(`已重命名为「${next}」`);
+      } catch (e) {
+        toast("重命名失败: " + e.message, "err");
+        const sp = inp._nameSpan;
+        if (sp?.isConnected) sp.textContent = origName;
+      }
+      await refreshAll(true);
+    };
+    inp._renameCommit = commit;
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); commit(true, true); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); commit(false, true); }
+    });
+    // Only a real blur commits: the blur fired while a re-render moves the editor to the new row
+    // (or by its own removal) is not the user leaving the field.
+    inp.addEventListener("blur", () => { if (inp._moving || !inp.isConnected) return; commit(true); });
   }
 
   function openQuickNote(id, anchor) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
-    if (p.status?.state === "Running") return toast("窗口运行中，请先关闭窗口再修改备注", "warn");
+    // Running windows included: a note is sent alone ({notes}), which the engine accepts while it runs.
+    // Its own trigger toggles the open popover closed (an edited note is saved, like any dismissal).
+    if ($("#pop-note").classList.contains("open") && state.popNoteId === id) return closeAllMenus();
     closeAllMenus();
     state.popNoteId = id;
-    $("#pop-note-input").value = asStr(p.notes);
-    placeFloating($("#pop-note"), anchor);
-    setTimeout(() => $("#pop-note-input").focus(), 30);
+    state.popNoteOrig = asStr(p.notes);
+    setCtxRow(id);
+    // A draft whose save failed after the popover closed comes back (still unsaved, so dismissing
+    // the popover tries the save again; Escape / 取消 drop it).
+    const draft = safeGet(state.popNoteDrafts, id, null);
+    $("#pop-note-input").value = typeof draft === "string" ? draft : state.popNoteOrig;
+    openPopover($("#pop-note"), anchor, { focus: false });
+    setTimeout(() => { if ($("#pop-note").classList.contains("open")) $("#pop-note-input").focus(); }, 30);
   }
 
   function openQuickTag(id, anchor) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
-    if (p.status?.state === "Running") return toast("窗口运行中，请先关闭窗口再修改标签", "warn");
+    // Running windows included: tags are sent alone ({tags}), which the engine accepts while it runs.
     closeAllMenus();
     state.popTagId = id;
+    setCtxRow(id);
     renderQuickTagPopover(p);
-    placeFloating($("#pop-tag"), anchor);
-    setTimeout(() => $("#pop-tag-input").focus(), 30);
+    openPopover($("#pop-tag"), anchor, { focus: false });
+    setTimeout(() => { if ($("#pop-tag").classList.contains("open")) $("#pop-tag-input").focus(); }, 30);
   }
 
   function renderQuickTagPopover(p) {
+    // The tag / colour button that has focus (a Space / Enter toggle re-renders at once) gets it
+    // back in the new markup, so the keyboard user stays in the popover.
+    const ae = document.activeElement;
+    const inPop = Boolean(ae && ae !== document.body && $("#pop-tag").contains(ae));
+    const focusTag = inPop ? ae.dataset?.toggleTag : undefined;
+    const focusColor = inPop ? ae.dataset?.pickColor : undefined;
+    const focusIdx = focusTag !== undefined ? $$("#pop-tag-existing [data-toggle-tag]").indexOf(ae) : -1;
     const ex = A.getExtras();
     const cur = new Set(safeTagsList(p));
     const pool = Array.from(new Set([...Object.keys(ex.tagColors || {}), ...state.profiles.flatMap(safeTagsList)]));
-    $("#pop-tag-existing").innerHTML = pool.map((t) => `
-      <button type="button" class="rx-tag" data-toggle-tag="${esc(t)}" style="cursor:pointer;${cur.has(t) ? "border-color:var(--brand);background:var(--brand-soft)" : ""}">
-        <span class="rx-tag-dot" style="background:${esc(tagColor(t))}"></span>${esc(t)}${cur.has(t) ? " ✓" : ""}
-      </button>
-    `).join("") || `<span style="font-size:12px;color:var(--text-4)">输入标签名按回车添加</span>`;
-    $("#pop-tag-colors").innerHTML = TAG_PALETTE.map((c) => {
-      const sc = safeCssColor(c, TAG_PALETTE[0]);
-      return `<button type="button" class="swatch ${state.popTagColor === sc ? "active" : ""}" style="background:${esc(sc)}" data-pick-color="${esc(sc)}"></button>`;
+    $("#pop-tag-existing").innerHTML = pool.map((t) => {
+      const tc = tagColor(t);
+      return `
+      <button type="button" class="rx-tag${cur.has(t) ? " is-on" : ""}" data-toggle-tag="${esc(t)}" aria-pressed="${cur.has(t)}">
+        <span class="rx-tag-dot${colorClasses(tc)}" style="background-color:${esc(tc)}"></span>${esc(t)}${cur.has(t) ? `<svg class="rx-tag-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.4l3 3 6-6.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ""}
+      </button>`;
+    }).join("") || `<span class="field-help">输入标签名按回车添加</span>`;
+    $("#pop-tag-colors").innerHTML = RAINBOW.map((c) => {
+      const sc = safeCssColor(c.val, DEFAULT_TAG_COLOR);
+      const on = state.popTagColor === sc;
+      return `<button type="button" class="swatch${colorClasses(sc)}${on ? " active" : ""}" style="background-color:${esc(sc)};color:${esc(sc)}" data-pick-color="${esc(sc)}" aria-label="${esc(c.label)}" aria-pressed="${on}"></button>`;
     }).join("");
+    const tagBtns = $$("#pop-tag-existing [data-toggle-tag]");
+    let again = focusTag !== undefined ? tagBtns.find((b) => b.dataset.toggleTag === focusTag)
+      : focusColor !== undefined ? $$("#pop-tag-colors [data-pick-color]").find((b) => b.dataset.pickColor === focusColor) : null;
+    // The focused tag is gone (removed from the only window that used it): focus stays in the
+    // popover, on the tag now in its place (or the last one), else on the tag name field.
+    if (!again && focusTag !== undefined) {
+      again = tagBtns.length ? tagBtns[Math.min(Math.max(focusIdx, 0), tagBtns.length - 1)] : $("#pop-tag-input");
+    }
+    if (again && document.activeElement !== again) { try { again.focus({ preventScroll: true }); } catch {} }
+  }
+
+  // The string tags of a profile as the engine returned it (patch functions get the fresh profile).
+  function tagsOfProfile(full) {
+    return Array.isArray(full?.tags) ? full.tags.filter((t) => typeof t === "string") : [];
+  }
+
+  // Quick-tag edits (Roxy: each toggle applies to the current tag set):
+  //  - optimistic: the popover (and any re-render) shows the toggle at once, through state.tagOverlay
+  //    until every save of that window settled;
+  //  - the save applies just this toggle to the engine's current set (A.patchProfileQuick runs the
+  //    quick patches of one window one after another, each on a fresh GET), so two quick toggles,
+  //    or a toggle next to a note / rename save, never overwrite each other;
+  //  - one refresh after the last save of that window.
+  async function setProfileTag(id, tagName, on, failMsg) {
+    const p = state.profiles.find((x) => x.id === id);
+    if (!p) return;
+    const ov = state.tagOverlay[id] || (state.tagOverlay[id] = new Map());
+    ov.set(tagName, on);
+    applyTagOverlay(p);
+    if ($("#pop-tag").classList.contains("open") && state.popTagId === id) renderQuickTagPopover(p);
+    state.tagPending[id] = (state.tagPending[id] || 0) + 1;
+    try {
+      await A.patchProfileQuick(id, (full) => {
+        const set = new Set(tagsOfProfile(full));
+        if (on) set.add(tagName); else set.delete(tagName);
+        return { tags: Array.from(set) };
+      });
+    } catch (e) {
+      // This toggle did not land: stop showing it (the refresh below shows the engine's set).
+      if (state.tagOverlay[id]?.get(tagName) === on) state.tagOverlay[id].delete(tagName);
+      toast(`${failMsg}: ${e.message}`, "err");
+    } finally {
+      state.tagPending[id] = Math.max(0, (state.tagPending[id] || 1) - 1);
+      if (!state.tagPending[id]) {
+        delete state.tagPending[id];
+        delete state.tagOverlay[id];
+        await refreshAll(true);
+        const up = state.profiles.find((x) => x.id === id);
+        if (up && $("#pop-tag").classList.contains("open") && state.popTagId === id && !state.tagPending[id]) renderQuickTagPopover(up);
+      }
+    }
   }
 
   async function toggleTagOnProfile(id, tagName) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
-    const set = new Set(safeTagsList(p));
-    if (set.has(tagName)) set.delete(tagName); else set.add(tagName);
-    try {
-      await A.patchProfileQuick(id, { tags: Array.from(set) });
-      await refreshAll(true);
-      const up = state.profiles.find((x) => x.id === id);
-      if (up && $("#pop-tag").classList.contains("open")) renderQuickTagPopover(up);
-    } catch (e) {
-      toast("更新标签失败: " + e.message, "err");
-    }
+    await setProfileTag(id, tagName, !safeTagsList(p).includes(tagName), "更新标签失败");
   }
 
   async function addTagToProfile(id, tagName) {
     const p = state.profiles.find((x) => x.id === id);
     if (!p) return;
-    const set = new Set(safeTagsList(p));
-    if (set.has(tagName)) {
+    if (safeTagsList(p).includes(tagName)) {
       renderWindowsTable();
       if ($("#pop-tag").classList.contains("open")) renderQuickTagPopover(p);
       return toast(`标签「${tagName}」已存在，已保留并同步颜色`);
     }
-    set.add(tagName);
-    try {
-      await A.patchProfileQuick(id, { tags: Array.from(set) });
-      await refreshAll(true);
-      const up = state.profiles.find((x) => x.id === id);
-      if (up && $("#pop-tag").classList.contains("open")) renderQuickTagPopover(up);
-    } catch (e) {
-      toast("添加标签失败: " + e.message, "err");
-    }
+    await setProfileTag(id, tagName, true, "添加标签失败");
   }
 
   function renderColumnConfigPopover() {
@@ -1726,10 +4128,10 @@
     applyDensity(ex.density || "normal");
     $("#col-cfg-list").innerHTML = ex.columns.map((c, idx) => `
       <div class="col-cfg-row">
-        <label><input type="checkbox" class="cb" data-col-vis="${esc(c.key)}" ${c.visible ? "checked" : ""} ${c.key === "name" || c.key === "action" ? "disabled" : ""} /><span>${esc(c.label)}</span></label>
+        <label><input type="checkbox" class="cb" data-col-vis="${esc(c.key)}" ${c.visible ? "checked" : ""} ${c.key === "name" || c.key === "action" ? "disabled" : ""} /><span>${esc(c.label)}</span>${c.key === "updated" ? `<span class="col-cfg-fit-hint${tableFit.hideUpdated ? "" : " hidden"}" title="窗口宽度不足，已自动隐藏此列；缩窄或隐藏其他列即可显示">空间不足已隐藏</span>` : ""}</label>
         <div style="display:inline-flex;gap:2px">
-          <button class="micro-btn" data-col-move="${idx}:-1" ${idx === 0 ? "disabled" : ""}>↑</button>
-          <button class="micro-btn" data-col-move="${idx}:1" ${idx === ex.columns.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="micro-btn" data-col-move="${idx}:-1" aria-label="上移" ${idx === 0 ? "disabled" : ""}>${ARROW_UP_SVG}</button>
+          <button class="micro-btn" data-col-move="${idx}:1" aria-label="下移" ${idx === ex.columns.length - 1 ? "disabled" : ""}>${ARROW_DOWN_SVG}</button>
         </div>
       </div>
     `).join("");
@@ -1780,6 +4182,38 @@
     updateFirefoxProxyWarning();
   }
 
+  // Every form value of #drawer-editor in one string: compared with the copy taken when the editor
+  // opened to decide whether a backdrop click would throw edits away.
+  function editorFormSignature() {
+    return $$("#drawer-editor input, #drawer-editor select, #drawer-editor textarea")
+      .filter((el) => el.type !== "file")
+      .map((el) => (el.type === "checkbox" || el.type === "radio" ? (el.checked ? "1" : "0") : el.value))
+      .join("\u0001");
+  }
+
+  // 设备内存: Chromium's navigator.deviceMemory buckets. A stored value outside them (an old
+  // profile) is shown as its own option, never changed silently.
+  const MEM_BUCKETS = Object.freeze(["0.25", "0.5", "1", "2", "4", "8", "16", "32"]);
+  function setEditorMem(v) {
+    const sel = $("#f-mem");
+    if (!sel) return;
+    $$("option[data-custom]", sel).forEach((o) => o.remove());
+    const n = Number(v);
+    if (v === null || v === undefined || v === "" || !Number.isFinite(n) || n <= 0) {
+      sel.value = "";
+      return;
+    }
+    const key = String(n);
+    if (!MEM_BUCKETS.includes(key)) {
+      const o = document.createElement("option");
+      o.value = key;
+      o.dataset.custom = "1";
+      o.textContent = `${key} GB（非标准档位）`;
+      sel.appendChild(o);
+    }
+    sel.value = key;
+  }
+
   function snapshotEditorInitial() {
     state.editingInitial = {
       scrW: Number($("#f-scr-w").value) || 0,
@@ -1792,6 +4226,52 @@
     };
   }
 
+  // WebRTC 公网 IP is only meaningful (and only saved) in Manual mode. In any other mode the field is
+  // disabled and emptied, so an IP pinned for an old proxy exit cannot linger and leak.
+  function syncWebrtcIpField() {
+    const manual = $("#f-webrtc-mode").value === "manual";
+    const ip = $("#f-webrtc-ip");
+    if (!ip) return;
+    if (!manual) ip.value = "";
+    ip.disabled = !manual;
+    ip.placeholder = manual ? "例如 203.0.113.8" : "自动模式按代理出口检测";
+  }
+
+  // The UA the editor wrote itself (generated or loaded). Only a value that differs from it is a manual
+  // edit: focusing or retyping the same UA must not pin it across an OS / browser switch.
+  function setEditorUa(ua) {
+    const v = asStr(ua);
+    $("#f-ua").value = v;
+    state.edUaBase = v.trim();
+    state.editingUaDirty = false;
+  }
+
+  function uaOsFamily(ua) {
+    if (/Android/i.test(ua)) return "android";
+    if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
+    if (/Windows/i.test(ua)) return "windows";
+    if (/Macintosh|Mac OS X/i.test(ua)) return "macos";
+    if (/X11|Linux/i.test(ua)) return "linux";
+    return "";
+  }
+  function uaBrowserProduct(ua) {
+    if (/Firefox\/|FxiOS\//.test(ua)) return "firefox";
+    if (/Edg(e|A|iOS)?\//.test(ua)) return "edge";
+    if (/Chrome\/|CriOS\//.test(ua)) return "chrome";
+    if (/Version\/[\d.]+.*Safari\//.test(ua)) return "safari";
+    return "";
+  }
+  // Mismatches between the UA string and the selected OS / browser, as user-facing notes.
+  function uaConsistencyWarnings(ua, os, bp) {
+    const s = asStr(ua).trim();
+    if (!s) return [];
+    const out = [];
+    const uaOs = uaOsFamily(s), uaBp = uaBrowserProduct(s);
+    if (uaOs !== os) out.push(`UA 系统（${uaOs ? osName(uaOs) : "未识别"}）与所选 ${osName(os)} 不一致`);
+    if (uaBp !== bp) out.push(`UA 浏览器（${uaBp ? browserName(uaBp) : "未识别"}）与所选 ${browserName(bp)} 不一致`);
+    return out;
+  }
+
   function renderFingerprintOverview() {
     const fp = state.editingFp || {};
     const bp = $("#f-browser-product").value, os = $("#f-os").value;
@@ -1801,13 +4281,17 @@
       ? "Direct 直连"
       : pxCheck.ok
         ? `${sc.toUpperCase()} ${pxCheck.host}:${pxCheck.port}`
-        : `⚠ ${sc.toUpperCase()} 配置不完整`;
+        : `${sc.toUpperCase()} 配置不完整`;
     const rows = [
-      ["浏览器内核", `${bp.toUpperCase()} ${asStr(fp.browser?.major)} (${bp === "firefox" ? "Junglefox" : "Chroma"})`],
-      ["操作系统", `${os} · ${$("#f-platform").value || asStr(fp.os?.platform, "-")}`],
+      ["浏览器内核", `${browserName(bp)} ${asStr(fp.browser?.major)} (${bp === "firefox" ? "Junglefox" : "Chroma"})`],
+      ["操作系统", `${osName(os)} · ${$("#f-platform").value || asStr(fp.os?.platform, "-")}`],
       ["代理通道", pxOverviewTxt],
       ["屏幕分辨率", `${$("#f-scr-w").value} × ${$("#f-scr-h").value}`],
-      ["CPU / 内存", `${$("#f-hw").value} 核 / ${$("#f-mem").value || "隐藏"} GB`],
+      // 跟随指纹 ("") saves the fingerprint's own value; none at all = the API is not exposed.
+      ["CPU / 内存", `${$("#f-hw").value} 核 / ${(() => {
+        const m = $("#f-mem").value || asStr(fp.deviceMemory);
+        return m ? `${m} GB` : "内存隐藏";
+      })()}`],
       ["WebRTC", $("#f-webrtc-mode").value.toUpperCase()],
       ["Canvas / WebGL", `${$("#f-canvas").value} / ${$("#f-webgl").value}`],
       ["GPU 渲染器", $("#f-gpu-renderer").value.trim() || asStr(fp.webglMeta?.renderer, "-")],
@@ -1815,18 +4299,15 @@
     $("#fp-overview-list").innerHTML = rows.map(([k, v]) => `<div class="fp-ov-row"><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`).join("");
 
     const box = $("#fp-consistency-box");
-    const warns = [];
+    const warns = uaConsistencyWarnings($("#f-ua").value, os, bp);
     if (bp === "firefox" && calcFirefoxProxyRoutesLocalSocks(bp, sc, $("#f-px-tunnel").checked, $("#f-px-user").value, $("#f-px-pass").value)) {
       warns.push("Junglefox 中继代理下已自动阻断 WebRTC 防漏");
     }
     if ($("#f-webgl").value === "noise") warns.push("WebGL 噪声模式部分检测站可能提示加噪");
-    if (warns.length) {
-      box.style.color = "var(--amber-text)";
-      box.textContent = "⚠ " + warns.join("；");
-    } else {
-      box.style.color = "var(--green)";
-      box.textContent = "✓ 参数与内核完全对齐";
-    }
+    // Status line: a 16px filled status icon (CSS ::before) + text; no glyph characters.
+    box.classList.toggle("ok", !warns.length);
+    box.classList.toggle("warn", warns.length > 0);
+    box.textContent = warns.length ? warns.join("；") : "参数与内核完全对齐";
   }
 
   async function regenerateEditingFp(silent = false, opts = {}) {
@@ -1849,7 +4330,7 @@
       state.editingFp = fp;
       state.editingFpRerolled = true;
       if (!preserveManualUa && !state.editingUaDirty) {
-        $("#f-ua").value = asStr(fp.userAgent?.full);
+        setEditorUa(fp.userAgent?.full);
       } else if (preserveManualUa && !$("#f-ua").value.trim()) {
         $("#f-ua").value = manualUaSnapshot;
       }
@@ -1857,11 +4338,11 @@
       $("#f-scr-w").value = fp.screen?.width || 1920;
       $("#f-scr-h").value = fp.screen?.height || 1080;
       $("#f-hw").value = fp.hardwareConcurrency || 8;
-      $("#f-mem").value = fp.deviceMemory ?? "";
+      setEditorMem(fp.deviceMemory);
       $("#f-touch").value = fp.maxTouchPoints ?? 0;
       snapshotEditorInitial();
       renderFingerprintOverview();
-      if (!silent) toast(`已同步生成 ${osFamily} · ${browserProduct} 真实硬件指纹`);
+      if (!silent) toast(`已同步生成 ${osName(osFamily)} · ${browserName(browserProduct)} 真实硬件指纹`);
       return fp;
     })();
     state.pendingFpKey = reqKey;
@@ -1884,15 +4365,31 @@
     saveBtn.title = isRunning ? "窗口运行中，请先关闭窗口再修改配置" : "";
   }
 
-  async function openEditor(id = null, presetFp = null, tab = "basic") {
+  // A pending open (its GET / fingerprint request still loading; the drawer only opens after it,
+  // T2) is abandoned by Escape with no layer open, or by going to another page: it must not pop up
+  // later over whatever the user turned to. The busy cue goes at once.
+  function cancelPendingEditorOpen() {
+    if (!state.editorLoading || $("#drawer-editor")?.classList.contains("open")) return false;
+    state.editorOpenSeq++;
+    document.documentElement.classList.remove("is-busy");
+    state.editorTriggers.forEach((t) => t?.classList?.remove("is-loading"));
+    state.editorTriggers.clear();
+    return true;
+  }
+
+  async function openEditor(id = null, presetFp = null, tab = "basic", trigger = null) {
     closeAllMenus();
     const openSeq = ++state.editorOpenSeq;
+    state.editorLoading++;
+    document.documentElement.classList.add("is-busy");
+    if (trigger instanceof Element) { trigger.classList.add("is-loading"); state.editorTriggers.add(trigger); }
     state.fpReqSeq++;
     state.edTestSeq++;
     state.pendingFpPromise = null;
     state.pendingFpKey = "";
     state.lastProxyGeo = null;
     state.lastProxyGeoKey = "";
+    state.edGeoSyncedKey = "";
     const ex = A.getExtras();
 
     try {
@@ -1940,14 +4437,14 @@
         setEditorSaveReadOnly(false);
         $("#f-id").value = "";
         $("#f-name").value = `Profile-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-        $("#f-folder").value = $("#flt-folder").value !== ALL_FOLDER ? $("#flt-folder").value : "Default";
+        $("#f-folder").value = $("#flt-folder").value !== ALL_FOLDER ? $("#flt-folder").value : defaultFolderName();
         $("#f-tags").value = "";
         $("#f-notes").value = "";
         $("#f-os").value = initOs;
         $("#f-browser-product").value = initBp;
         $("#f-kernel").value = "";
 
-        $("#f-ua").value = asStr(fp.userAgent?.full);
+        setEditorUa(fp.userAgent?.full);
         $("#f-platform").value = asStr(fp.os?.platform, "Win32");
         $("#f-canvas").value = "intelligent";
         $("#f-webgl").value = "off";
@@ -1966,7 +4463,7 @@
         $("#f-scr-w").value = fp.screen?.width || 1920;
         $("#f-scr-h").value = fp.screen?.height || 1080;
         $("#f-hw").value = fp.hardwareConcurrency || 8;
-        $("#f-mem").value = fp.deviceMemory ?? "";
+        setEditorMem(fp.deviceMemory);
         $("#f-touch").value = fp.maxTouchPoints ?? 0;
         $("#f-geo-mode").value = "automatic";
         $("#f-geo-lat").value = "";
@@ -1981,7 +4478,8 @@
         $("#f-px-host").value = ""; $("#f-px-port").value = "0";
         $("#f-px-user").value = ""; $("#f-px-pass").value = "";
         $("#f-px-pass").type = "password";
-        $("#f-px-refresh-url").value = "";
+        $("#btn-f-px-toggle-pass")?.setAttribute("aria-pressed", "false");
+        fillRefreshField($("#f-px-refresh-url"), $("#btn-f-px-toggle-refresh"), "", false, "静态代理留空");
         $("#f-px-tunnel").checked = true; $("#f-px-udp").checked = true; $("#f-px-quic-udp").checked = true;
         $("#f-start-page").value = "about:blank";
         $("#f-pwd-mgr").value = "enabled";
@@ -2001,7 +4499,9 @@
         const safeName = asStr(p.name, "Profile");
         $("#ed-title").textContent = isRunning ? `编辑窗口 · ${safeName}（运行中·只读）` : `编辑窗口 · ${safeName}`;
         setEditorSaveReadOnly(isRunning);
-        if (isRunning) toast("该窗口正在运行中（当前为只读预览，请先关闭窗口再保存修改）", "warn");
+        // Read-only while it runs (the engine takes only name / note / tags / project then, and those
+        // are edited in place in the list: double-click the name, the 备注 / 标签 cells, 移到项目).
+        if (isRunning) toast("该窗口正在运行中（只读预览）：名称、备注、标签、项目可直接在列表中修改，其他配置请先关闭窗口", "warn");
 
         $("#f-id").value = asStr(p.id);
         $("#f-name").value = safeName;
@@ -2011,7 +4511,7 @@
         $("#f-os").value = asLow(fp.os?.family, "windows") || "windows";
         $("#f-browser-product").value = asLow(fp.browser?.product, "chrome") || "chrome";
         $("#f-kernel").value = asStr(bs.kernelId);
-        $("#f-ua").value = asStr(fp.userAgent?.full);
+        setEditorUa(fp.userAgent?.full);
         $("#f-platform").value = asStr(fp.os?.platform, "Win32");
 
         $("#f-canvas").value = asStr(sp.canvas, "intelligent") || "intelligent";
@@ -2033,7 +4533,7 @@
         $("#f-scr-w").value = sp.screen?.width || fp.screen?.width || 1920;
         $("#f-scr-h").value = sp.screen?.height || fp.screen?.height || 1080;
         $("#f-hw").value = sp.hardwareConcurrency?.value || fp.hardwareConcurrency || 8;
-        $("#f-mem").value = sp.deviceMemory?.value ?? fp.deviceMemory ?? "";
+        setEditorMem(sp.deviceMemory?.value ?? fp.deviceMemory);
         $("#f-touch").value = sp.maxTouchPoints?.value ?? fp.maxTouchPoints ?? 0;
         $("#f-geo-mode").value = asStr(sp.geolocation?.mode, "automatic") || "automatic";
         $("#f-geo-lat").value = sp.geolocation?.mode === "manual" ? (sp.geolocation.latitude ?? "") : "";
@@ -2052,7 +4552,8 @@
         $("#f-px-user").value = asStr(px.username);
         $("#f-px-pass").value = asStr(px.password);
         $("#f-px-pass").type = "password";
-        $("#f-px-refresh-url").value = asStr(safeGet(ex.proxyMeta, id, {})?.refreshUrl);
+        $("#btn-f-px-toggle-pass")?.setAttribute("aria-pressed", "false");
+        fillRefreshField($("#f-px-refresh-url"), $("#btn-f-px-toggle-refresh"), asStr(safeGet(ex.proxyMeta, id, {})?.refreshUrl), A.secretPending("pmeta", id, "refreshUrl"), "静态代理留空");
         $("#f-px-tunnel").checked = px.useLocalTunnel !== false;
         $("#f-px-udp").checked = px.webrtcSocks5Udp !== false;
         $("#f-px-quic-udp").checked = px.quicSocks5Udp !== false;
@@ -2063,16 +4564,24 @@
         const bound = (ex.accounts || []).find((a) => a.profileId === id);
         $("#f-account-id").value = bound?.id || "";
       }
+      syncWebrtcIpField();
       snapshotEditorInitial();
       syncKernelSelectionForBrowser();
       syncEditorSegRadios();
       renderFingerprintOverview();
       $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
       $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === tab));
+      state.editorFormSig = editorFormSignature();
       openMask("#drawer-editor");
     } catch (e) {
       if (openSeq !== state.editorOpenSeq) return;
       toast("加载配置失败: " + e.message, "err");
+    } finally {
+      // Non-blocking busy cue (T2: nothing modal opens before the awaits above settle).
+      state.editorLoading = Math.max(0, state.editorLoading - 1);
+      if (!state.editorLoading) document.documentElement.classList.remove("is-busy");
+      trigger?.classList?.remove("is-loading");
+      if (trigger) state.editorTriggers.delete(trigger);
     }
   }
 
@@ -2083,12 +4592,27 @@
       return toast("窗口运行中，请先关闭窗口再保存配置修改", "warn");
     }
 
+    // 窗口名称 is required (the * on its label): say so under the field instead of saving "Profile".
+    const nameEl = $("#f-name");
+    if (nameEl && !nameEl.value.trim()) {
+      const tab = nameEl.closest(".fpane")?.dataset.fpane;
+      if (tab) {
+        $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
+        $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === tab));
+      }
+      setFieldError(nameEl, "请填写窗口名称");
+      toast("请填写窗口名称", "warn");
+      nameEl.focus();
+      return;
+    }
+
     // Fail-Closed proxy validation BEFORE any API call or fingerprint wait!
     const pxVal = validateProxyFields($("#f-px-scheme").value, $("#f-px-host").value, $("#f-px-port").value);
     if (!pxVal.ok) {
       toast(pxVal.error, "err");
       $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === "proxy"));
       $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === "proxy"));
+      markProxyFieldError(pxVal, { scheme: "f-px-scheme", host: "f-px-host", port: "f-px-port" });
       if (pxVal.field === "host") $("#f-px-host")?.focus();
       else if (pxVal.field === "port") $("#f-px-port")?.focus();
       return;
@@ -2098,6 +4622,8 @@
     state.savingEditor = true;
     const saveBtn = $("#btn-save-profile");
     if (saveBtn) saveBtn.disabled = true;
+    // Read now: a drawer closed while the save is in flight empties its refresh-URL field.
+    const refUrlTyped = $("#f-px-refresh-url").value.trim();
 
     try {
       const selOs = $("#f-os").value || "windows";
@@ -2120,7 +4646,7 @@
         asLow(state.editingFp.browser?.product) !== selBrowser.toLowerCase()
       ) {
         try { await regenerateEditingFp(true); }
-        catch (e) { return toast("生成匹配指纹失败: " + e.message, "err"); }
+        catch (e) { return editorFailToast("生成匹配指纹失败", e); }
       }
       if (openSeq !== state.editorOpenSeq || !$("#drawer-editor").classList.contains("open")) return;
 
@@ -2226,7 +4752,7 @@
 
     const payload = {
       name: $("#f-name").value.trim() || "Profile",
-      folder: $("#f-folder").value.trim() || "Default",
+      folder: $("#f-folder").value.trim() || defaultFolderName(),
       tags: $("#f-tags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
       notes: $("#f-notes").value,
       fingerprint: fp,
@@ -2236,7 +4762,9 @@
         audio: $("#f-audio").value,
         webglMeta: { mode: $("#f-webgl-meta-mode").value, vendor: $("#f-gpu-vendor").value.trim() || null, renderer: $("#f-gpu-renderer").value.trim() || null },
         webgpu: { mode: $("#f-wgpu-block").checked ? "block" : "automatic", block: $("#f-wgpu-block").checked },
-        webrtc: { mode: $("#f-webrtc-mode").value, publicIp: $("#f-webrtc-ip").value.trim() },
+        // Only Manual IP pins a public IP: in Automatic (防漏) a stored IP would win over the
+        // detected exit, so it is never sent there (U2).
+        webrtc: { mode: $("#f-webrtc-mode").value, publicIp: $("#f-webrtc-mode").value === "manual" ? $("#f-webrtc-ip").value.trim() : "" },
         fonts: $("#f-fonts").value,
         timezone: { mode: $("#f-tz-mode").value, value: $("#f-timezone").value.trim() || "America/New_York" },
         language: langVal,
@@ -2267,6 +4795,13 @@
     const prevPxSig = proxySig(prevProf?.proxy);
     const nextPxSig = proxySig(payload.proxy);
     const proxyChanged = prevPxSig !== nextPxSig;
+    // A new exit, unless 同步出口 Geo was applied for it in this editor: the old exit's derived
+    // WebRTC IP / timezone / geolocation / language are reset to be re-detected (U2).
+    let staleGeoReset = false;
+    if (prevProf && proxyExitSig(prevProf.proxy) !== proxyExitSig(payload.proxy) && state.edGeoSyncedKey !== nextPxSig) {
+      const sp = resetProxyDerivedSpoofing(payload.spoofing, getProfileGeo(state.profiles.find((x) => x.id === id) || prevProf));
+      if (sp) { payload.spoofing = sp; staleGeoReset = true; }
+    }
 
     const saved = id ? await A.updateProfile(id, payload) : await A.createProfile(payload);
       const ex = A.getExtras();
@@ -2277,8 +4812,9 @@
         A.cacheProxyGeo(saved.id, null);
       } else {
         const ipVer = pxVal.host.includes(":") ? "ipv6" : "ipv4";
-        const refUrl = $("#f-px-refresh-url").value.trim();
-        if (refUrl || ipVer === "ipv6") {
+        const refUrl = refUrlTyped;
+        // Left empty while the saved one is not loaded yet: it is kept (filled in from the vault).
+        if (refUrl || ipVer === "ipv6" || (id && A.secretPending("pmeta", saved.id, "refreshUrl"))) {
           safeSet(ex.proxyMeta, saved.id, { ipVersion: ipVer, refreshUrl: refUrl });
         } else {
           safeDel(ex.proxyMeta, saved.id);
@@ -2298,15 +4834,111 @@
       A.saveExtras();
       flashProfile(saved.id);
       if (openSeq === state.editorOpenSeq) closeMask("#drawer-editor");
-      toast(id ? "已保存配置修改" : `新窗口创建成功：${asStr(saved.name)}`);
+      toast(id ? (staleGeoReset ? `已保存配置修改；${STALE_GEO_NOTE}` : "已保存配置修改") : `新窗口创建成功：${asStr(saved.name)}`);
       await refreshAll(true);
     } catch (e) {
-      toast("保存失败: " + e.message, "err");
+      editorFailToast("保存失败", e);
     } finally {
       state.savingEditor = false;
       const isStillRunning = Boolean($("#f-id").value && state.editingProfile?.status?.state === "Running");
       if (saveBtn) saveBtn.disabled = isStillRunning;
     }
+  }
+
+  // Account secrets (password, 2FA seed) never go into the DOM: elements carry the account id and
+  // the value is looked up when it is needed (copy click, the 1s TOTP tick). An account without an
+  // id (an old import) is found through the window it is bound to (the inspector's window).
+  function inspAccount(acctId, profileId = state.inspId) {
+    const accts = A.getExtras().accounts || [];
+    return (acctId ? accts.find((a) => a && a.id === acctId) : null)
+      || (profileId ? accts.find((a) => a && a.profileId === profileId) : null)
+      || null;
+  }
+
+  // An account secret held in the vault but not loaded here (the vault is loading or unavailable) is
+  // "not loaded", never "empty": a use waits for the vault once, then says so instead of acting as if
+  // there were none.
+  // A vault that is gone for good (an engine without one, or a page it refuses) is never "try again
+  // later": the advice says what does help.
+  const vaultDownWord = () => {
+    const v = A.getVaultState();
+    if (v.state === "loading") return "加密存储载入中";
+    if (v.state === "unavailable" && v.permanent) return v.noVault ? "当前引擎不支持加密存储" : "无权读取引擎加密存储";
+    return "加密存储暂不可用";
+  };
+  const vaultRetryAdvice = (refill) => {
+    const v = A.getVaultState();
+    if (v.state === "unavailable" && v.permanent) {
+      return v.noVault ? `已保存的值无法读取，请${refill}` : "请刷新页面后重试（令牌无效或不是同一 Windows 用户）";
+    }
+    return "请稍后重试";
+  };
+  async function accountSecretReady(acctId, field, label) {
+    if (!acctId || !A.secretPending("acct", acctId, field)) return true;
+    await A.ensureVault();
+    if (!A.secretPending("acct", acctId, field)) return true;
+    toast(`${vaultDownWord()}，${label}未载入，未复制；${vaultRetryAdvice("在账号设置中重新填写")}`, "warn");
+    return false;
+  }
+  // A proxy-pool entry whose password is in the vault but not loaded is never copied, tested or
+  // applied without it (a window would be saved with a proxy that cannot log in). Applying it also
+  // waits for its refresh URL (else the window would lose the one it is given).
+  async function poolSecretReady(poolId, verb, withRefresh = false) {
+    const pending = () => A.secretPending("pool", poolId, "password") || (withRefresh && A.secretPending("pool", poolId, "refreshUrl"));
+    if (!poolId || !pending()) return true;
+    await A.ensureVault();
+    if (!pending()) return true;
+    const what = A.secretPending("pool", poolId, "password") ? "密码" : "刷新 URL";
+    toast(`${vaultDownWord()}，该代理的${what}未载入，已中止${verb}；${vaultRetryAdvice(`在代理管理中重新填写该代理的${what}`)}`, "warn");
+    return false;
+  }
+
+  // Proxy refresh (IP rotation) URLs are vault secrets (provider links often carry an API key): never
+  // in an attribute, tooltip or toast; a field shows one masked (revealed by its eye button) and only
+  // while its drawer / dialog is open; copying is an explicit click.
+  // A window has one (loaded, or saved but not loaded yet).
+  const hasRefreshUrl = (id) => Boolean(safeGet(A.getExtras().proxyMeta, id, {})?.refreshUrl) || A.secretPending("pmeta", id, "refreshUrl");
+  // A use of a window's refresh URL waits for the vault once, then says so instead of acting as if
+  // there were none.
+  async function refreshSecretReady(kind, id, verb) {
+    if (!id || !A.secretPending(kind, id, "refreshUrl")) return true;
+    await A.ensureVault();
+    if (!A.secretPending(kind, id, "refreshUrl")) return true;
+    toast(`${vaultDownWord()}，刷新 URL 未载入，已中止${verb}；${vaultRetryAdvice("在「编辑代理 IP」中重新填写刷新 URL")}`, "warn");
+    return false;
+  }
+  // Fills a (masked) refresh-URL field: the saved value, or an empty field whose placeholder says a
+  // saved one is not loaded yet (left empty, it is kept).
+  const REFRESH_PENDING_PH = "已保存，暂未载入（留空则沿用）";
+  function fillRefreshField(inp, toggle, value, pending, ph) {
+    if (!inp) return;
+    inp.type = "password";
+    inp.value = value;
+    inp.dataset.ph = ph;
+    inp.placeholder = !value && pending ? REFRESH_PENDING_PH : ph;
+    toggle?.setAttribute("aria-pressed", "false");
+  }
+  // The vault was read (or went away) while a drawer / dialog with a "not loaded" refresh-URL field
+  // is open: that field gets the loaded value (or keeps saying it is not loaded).
+  function refillRefreshFields() {
+    const one = (layer, sel, pending, value) => {
+      const inp = $(sel);
+      if (!inp || !$(layer)?.classList.contains("open") || inp.value || inp.placeholder !== REFRESH_PENDING_PH) return;
+      const v = asStr(value()).trim();
+      if (v) inp.value = v;
+      inp.placeholder = !v && pending() ? REFRESH_PENDING_PH : (inp.dataset.ph || "");
+    };
+    const epId = $("#ep-profile-id")?.value;
+    one("#drawer-edit-proxy", "#ep-refresh-url", () => A.secretPending("pmeta", epId, "refreshUrl"), () => safeGet(A.getExtras().proxyMeta, epId, {})?.refreshUrl);
+    const fId = $("#f-id")?.value;
+    one("#drawer-editor", "#f-px-refresh-url", () => Boolean(fId) && A.secretPending("pmeta", fId, "refreshUrl"), () => (fId ? safeGet(A.getExtras().proxyMeta, fId, {})?.refreshUrl : ""));
+    const qpSame = () => asStr($("#qp-proxy")?.value).trim() === asStr(A.getExtras().quickPrefs?.proxy).trim();
+    one("#modal-quick-prefs", "#qp-proxy-refresh", () => qpSame() && A.quickRefreshPending(), () => (qpSame() ? A.getExtras().quickPrefs?.proxyRefreshUrl : ""));
+  }
+  async function copyAccountPassword(findAcct, label = "密码") {
+    const ac = findAcct();
+    if (ac?.id && !(await accountSecretReady(ac.id, "password", label))) return false;
+    return copyText(findAcct()?.password, label);
   }
 
   async function openInspector(id) {
@@ -2330,6 +4962,8 @@
     if (acct) {
       const t = await A.computeTotp(acct.secret2fa);
       if (seq !== state.inspReqSeq || state.inspId !== id) return;
+      const pwPending = A.secretPending("acct", acct.id, "password");
+      const tfaPending = !t.valid && A.secretPending("acct", acct.id, "secret2fa");
       const circ = 2 * Math.PI * 13;
       const period = t.period || 30;
       const codeDisp = t.valid ? `${t.code.slice(0, Math.ceil(t.code.length / 2))} ${t.code.slice(Math.ceil(t.code.length / 2))}` : t.code;
@@ -2337,31 +4971,41 @@
         <div class="sec-card">
           <div class="sec-title"><span>平台账号 · ${esc(asStr(acct.platform))}</span></div>
           <div class="kv-list">
-            <div class="kv-row"><span>账号</span><strong style="cursor:pointer" data-insp-copy="${esc(asStr(acct.username))}" data-insp-label="登录账号">${esc(asStr(acct.username))} 📋</strong></div>
-            <div class="kv-row"><span>密码</span><strong style="cursor:pointer" data-insp-copy="${esc(asStr(acct.password))}" data-insp-label="密码">•••••••• 📋</strong></div>
+            <div class="kv-row"><span>账号</span><strong style="cursor:pointer" data-insp-copy="${esc(asStr(acct.username))}" data-insp-label="登录账号"><span class="truncate">${esc(asStr(acct.username))}</span>${COPY_SVG}</strong></div>
+            <div class="kv-row"><span>密码</span><strong style="cursor:pointer" data-insp-copy-pw="${esc(asStr(acct.id))}" data-insp-label="密码">${pwPending ? `<span class="kv-pending">未载入（${esc(vaultDownWord())}）</span>` : `<span>••••••••</span>${COPY_SVG}`}</strong></div>
           </div>
-          ${acct.secret2fa ? `
-            <div class="totp-card" data-totp-secret="${esc(asStr(acct.secret2fa))}">
-              <div><div style="font-size:11px;color:var(--text-3)">动态 2FA 验证码（点击复制）</div><div class="totp-code" style="cursor:pointer" data-insp-copy-totp="1">${esc(codeDisp)}</div></div>
-              <div style="display:flex;align-items:center;gap:6px"><span class="mono totp-rem" style="font-size:12px;color:var(--text-3)">${t.remaining}s</span><svg class="totp-ring" viewBox="0 0 32 32"><circle class="totp-ring-bg" cx="16" cy="16" r="13"/><circle class="totp-ring-fg" cx="16" cy="16" r="13" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${(circ * (1 - t.remaining / period)).toFixed(1)}"/></svg></div>
-            </div>` : ""}
+          ${!t.valid ? (asStr(acct.secret2fa).trim() || tfaPending ? totpOffCard(acct.secret2fa, tfaPending) : "") : `
+            <div class="totp-card" data-totp-acct="${esc(asStr(acct.id))}">
+              <div><div class="totp-lbl">动态 2FA 验证码（点击复制）</div><div class="totp-code" style="cursor:pointer" data-insp-copy-totp="1">${esc(codeDisp)}</div></div>
+              <div style="display:flex;align-items:center;gap:6px"><span class="totp-rem">${t.remaining}s</span><svg class="totp-ring" viewBox="0 0 32 32"><circle class="totp-ring-bg" cx="16" cy="16" r="13"/><circle class="totp-ring-fg" cx="16" cy="16" r="13" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${(circ * (1 - t.remaining / period)).toFixed(1)}"/></svg></div>
+            </div>`}
         </div>`;
     }
 
     if (seq !== state.inspReqSeq || state.inspId !== id) return;
 
-    $("#insp-title").innerHTML = esc(asStr(p.name, "Profile"));
-    $("#btn-insp-launch").textContent = running ? "⏹ 关闭窗口" : "▶ 打开窗口";
+    $("#insp-title").textContent = asStr(p.name, "Profile");
+    $("#insp-title").title = asStr(p.name, "Profile"); // the heading truncates a long name
+    $("#btn-insp-launch").innerHTML = running ? `${STOP_SVG}<span>关闭窗口</span>` : `${PLAY_SVG}<span>打开窗口</span>`;
     $("#btn-insp-launch").className = running ? "btn danger sm" : "btn primary sm";
 
     // Proxy status: never report "Direct 直连" when a proxy is configured!
+    // A test result of this session is always reported (never "未检测" once a test ran): a failure
+    // with its reason; a pass without a location (GeoIP unreachable) as 已连通 · 地区未知.
+    const pxFail = hasPx && !badPx ? proxyFailReason(p.id) : "";
+    const pxOkLat = hasPx && !badPx && !pxFail ? proxyOkLatency(p.id) : "";
     const pxTitle = badPx
-      ? `⚠ ${esc(pxScheme.toUpperCase())} 代理配置不完整`
+      ? `${esc(pxScheme.toUpperCase())} 代理配置不完整`
       : !hasPx
         ? "Direct 直连"
         : geo
-          ? `${esc(asStr(geo.countryCode))}/${esc(asStr(geo.city))}`
-          : `${esc(pxScheme.toUpperCase())} 代理（未检测）`;
+          ? esc(geoLabel(geo))
+          : `${esc(pxScheme.toUpperCase())} 代理（${pxFail ? "检测失败" : pxOkLat ? "已连通 · 地区未知" : "未检测"}）`;
+    const pxNoteHtml = pxFail
+      ? `<div class="insp-px-err">检测失败：${esc(pxFail)}（点击「编辑代理」重新检测）</div>`
+      : pxOkLat && !geo
+        ? `<div class="insp-px-note">已连通 · 延迟 ${esc(pxOkLat)} · 未获取到出口地区（GeoIP 不可达）</div>`
+        : "";
     const pxSub = badPx
       ? "缺少有效主机或端口（已启用 Fail-Closed 保护）"
       : hasPx
@@ -2402,37 +5046,65 @@
     const effLang = spLang.toLowerCase() === "automatic"
       ? (asStr(geo?.language) || asStr(fp.language) || "Automatic")
       : (spLang || asStr(fp.language, "-"));
+    // This run's start warnings (GeoIP fallback, WebRTC blocked, kernel replaced ...), readable here
+    // for as long as the window runs (the toast is gone after a few seconds).
+    const runWarns = runWarningsOf(p);
+    const warnHtml = runWarns.length ? `
+      <div class="sec-card insp-warn" id="insp-run-warnings">
+        <div class="sec-title"><span>本次启动提示（${runWarns.length} 条）</span></div>
+        <ul class="insp-warn-list">${runWarns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
+      </div>` : "";
 
+    const prevFocus = document.activeElement;
+    const focusId = $("#insp-body")?.contains(prevFocus) ? (prevFocus.id || "insp-body") : "";
     $("#insp-body").innerHTML = `
       <div class="insp-hero">
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <div style="display:flex;align-items:center;gap:10px">${flagSvg(inferRegion(p), 34)}<div><strong${badPx ? ' style="color:var(--red)"' : ""}>${pxTitle}</strong><div class="mono" style="font-size:11.5px;color:var(--text-3)">${pxSub}</div></div></div>
+          <div style="display:flex;align-items:center;gap:10px"><span class="insp-flag">${flagNodeHtml(proxyFlagState(p), 34)}</span><div><strong${badPx ? ' style="color:var(--red)"' : ""}>${pxTitle}</strong><div class="mono" style="font-size:12px;color:var(--text-3)">${pxSub}</div>${pxNoteHtml}</div></div>
           <button class="btn xs" id="btn-insp-edit-px">编辑代理</button>
         </div>
         <div class="insp-ip">${esc(pxIpMain)}</div>
       </div>
+      ${warnHtml}
       ${acctHtml}
       <div class="sec-card">
         <div class="sec-title"><span>硬件与反检测指纹（生效配置）</span></div>
         <div class="kv-list">
-          <div class="kv-row"><span>浏览器 / 内核</span><strong>${esc(asStr(fp.browser?.product, "chrome"))} ${esc(asStr(fp.browser?.major))}</strong></div>
-          <div class="kv-row"><span>操作系统</span><strong>${esc(asStr(fp.os?.family, "windows"))} · ${esc(asStr(fp.os?.platform))}</strong></div>
+          <div class="kv-row"><span>浏览器 / 内核</span><strong>${esc(browserName(fp.browser?.product, "chrome"))} ${esc(asStr(fp.browser?.major))}</strong></div>
+          <div class="kv-row"><span>操作系统</span><strong>${esc(osName(fp.os?.family, "windows"))} · ${esc(asStr(fp.os?.platform))}</strong></div>
           <div class="kv-row"><span>分辨率 / CPU</span><strong>${esc(effScr)} · ${esc(effHw)}</strong></div>
           <div class="kv-row"><span>时区 / 语言</span><strong>${esc(effTz)} · ${esc(effLang)}</strong></div>
           <div class="kv-row"><span>GPU</span><strong style="max-width:260px">${esc(effGpu)}</strong></div>
           <div class="kv-row"><span>Canvas / WebGL / Audio</span><strong>${esc(asStr(sp.canvas, "-"))} / ${esc(asStr(sp.webgl, "-"))} / ${esc(asStr(sp.audio, "-"))}</strong></div>
         </div>
       </div>`;
-    openMask("#drawer-inspector");
+    // Re-drawing an inspector that is open already (vault loaded, another row inspected) keeps its
+    // place in the overlay stack and leaves menus / a confirm above it alone.
+    const drawer = $("#drawer-inspector");
+    if (!drawer?.classList.contains("open")) openMask(drawer);
+    else if (focusId && !drawer.contains(document.activeElement)) {
+      // The re-draw replaced the focused control: focus its new copy (or the drawer) again.
+      const back = (focusId !== "insp-body" && document.getElementById(focusId)) || drawer.querySelector("button:not([disabled])");
+      if (back) back.focus({ preventScroll: true });
+    }
   }
 
   // --------------------------------------------------------------------------
   // Secondary Sub-Views & Action Modals (Filter-Isolated & XSS-Hardened)
   // --------------------------------------------------------------------------
-  function openActionModal(title, html, onConfirm) {
+  // opts (reset on every open): okText, danger (red solid confirm button), enterSubmits (false: Enter
+  // in a field does not confirm, for irreversible actions).
+  function openActionModal(title, html, onConfirm, opts = {}) {
     $("#ma-title").textContent = title;
     $("#ma-body").innerHTML = html;
+    decorateSelects($("#ma-body"));
     $("#ma-body").onclick = null;
+    $("#ma-body").oninput = null;
+    const okBtn = $("#btn-ma-confirm");
+    okBtn.textContent = asStr(opts.okText, "确认") || "确认";
+    okBtn.className = `btn ${opts.danger ? "danger solid" : "primary"}`;
+    okBtn.disabled = false;
+    state.actionModalEnter = opts.enterSubmits !== false;
     state.actionModalSubmit = onConfirm;
     openMask("#modal-action");
   }
@@ -2458,17 +5130,78 @@
     });
     $("#projects-grid").innerHTML = Object.keys(counts).map((name) => `
       <div class="s-card">
-        <div style="display:flex;justify-content:space-between;align-items:center"><strong>📚 ${esc(name)}</strong><span class="nav-tag">${counts[name]} 个窗口</span></div>
-        <div style="font-size:12px;color:var(--text-3)">独立浏览器数据目录隔离，支持按项目快速筛选</div>
-        <div style="display:flex;gap:6px;margin-top:4px">
+        <div class="card-head"><strong class="card-title">${FOLDER_SVG}<span class="truncate">${esc(name)}</span></strong><span class="chip">${counts[name]} 个窗口</span></div>
+        <div class="card-desc">独立浏览器数据目录隔离，支持按项目快速筛选</div>
+        <div class="card-actions">
           <button class="btn sm soft" style="flex:1" data-act="filter-proj" data-val="${esc(name)}">查看该项目窗口</button>
-          ${name !== "Default" && counts[name] === 0 ? `<button class="btn sm danger" data-del-proj="${esc(name)}">删除</button>` : ""}
+          ${!DEFAULT_FOLDER_NAMES.includes(name) && counts[name] === 0 ? `<button class="btn sm danger" data-del-proj="${esc(name)}">删除</button>` : ""}
         </div>
-      </div>`).join("") || `<div class="empty-state">暂无项目分组</div>`;
+      </div>`).join("") || `<div class="empty-state page-empty">暂无项目分组</div>`;
+  }
+
+  // Proxies page cells: host:port stays mono (an address), the username is a sans 12px text-3
+  // suffix; bound windows are pills that shrink with an ellipsis (every name stays in the DOM, so
+  // innerText still lists them all); 项目 lists the projects of the bound windows.
+  function pxHostCell(hostDisp, u, notes) {
+    const tip = [u ? `${u}@${hostDisp}` : hostDisp, notes ? `备注：${notes}` : ""].filter(Boolean).join("\n");
+    return `<td class="px-host-cell" title="${esc(tip)}"><span class="px-host mono">${esc(hostDisp)}</span>${u ? `<span class="px-user">(${esc(u)})</span>` : ""}</td>`;
+  }
+  function pxBoundCell(profs) {
+    if (!profs.length) return `<td><span class="px-muted">未绑定</span></td>`;
+    return `<td><div class="px-bound">${profs.map((b) => `<span class="rx-tag" title="${esc(asStr(b.name, "Profile"))}"><span class="rx-tag-label">${esc(asStr(b.name, "Profile"))}</span></span>`).join("")}</div></td>`;
+  }
+  function pxProjectCell(profs) {
+    const folders = [...new Set(profs.map((b) => asStr(b.folder, "Default") || "Default"))];
+    if (!folders.length) return `<td><span class="px-muted">-</span></td>`;
+    const txt = folders.join("、");
+    return `<td><span class="px-proj" title="${esc(txt)}">${esc(txt)}</span></td>`;
+  }
+  const PX_PENDING = `<span class="px-muted">待测</span>`;
+  const PX_TESTING = `<span class="px-testing">${SPIN_RING_SVG}检测中…</span>`;
+  // 测活 button of a proxies-page row: disabled + aria-busy while that row's test is in flight.
+  function pxTestBtn(attr, id, busy) {
+    return `<button class="btn xs" ${attr}="${esc(id)}"${busy ? ` disabled aria-busy="true"` : ""}>测活</button>`;
+  }
+
+  // One proxy-pool entry: the row shows 检测中… with a busy 测活 while it runs, and a second click
+  // on the same entry does not start a duplicate test (same as profile-bound rows, testOneProxy).
+  async function testPoolProxy(px, silent = false) {
+    if (!px || state.testingPoolIds.has(px.id)) return;
+    // Its password not loaded (vault): a test without it would only report a false login failure.
+    if (A.secretPending("pool", px.id, "password") && (silent || !(await poolSecretReady(px.id, "检测")))) return;
+    if (state.testingPoolIds.has(px.id)) return;
+    state.testingPoolIds.add(px.id);
+    renderProxiesView();
+    const t0 = performance.now();
+    try {
+      const res = await A.testProxy({ ...px, checkGeoip: true });
+      px.checked = true;
+      px.ok = Boolean(res.ok);
+      px.latency = res.ok ? (res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0))) : 0;
+      if (res.ok) {
+        // Only what the GeoIP probe returned: a pass without a location clears the old one (D5).
+        const cc = asStr(res.geo?.countryCode).trim().toUpperCase();
+        const city = asStr(res.geo?.city).trim();
+        px.region = /^[A-Z]{2}$/.test(cc) ? (city ? `${cc}/${city}` : cc) : "";
+        px.ip = asStr(res.geo?.ip).trim();
+      }
+      if (!silent) {
+        const ft = res.ok ? "" : proxyFailText(proxyTestErrText(res));
+        toast(res.ok ? "代理连通正常" : (ft.startsWith("代理") ? ft : `代理${ft}`), res.ok ? "ok" : "err");
+      }
+    } catch (err) {
+      px.checked = true; px.ok = false; px.latency = 0;
+      if (!silent) toast(`测活失败：${proxyErrReason(err?.message) || "请求异常"}`, "err");
+    } finally {
+      state.testingPoolIds.delete(px.id);
+      A.saveExtras();
+      renderProxiesView();
+    }
   }
 
   function renderProxiesView() {
     const pool = A.getExtras().proxyPool || [];
+    renderVaultNotes();
     const seen = new Set();
     const rows = [];
 
@@ -2487,22 +5220,25 @@
         asStr(p.proxy?.username) === u
       );
       const hasChecked = Boolean(px.checked) || px.ok === false || (Number(px.latency) > 0);
-      const statusCell = hasChecked
-        ? (px.ok !== false
-          ? `<span class="lat-ok">${px.latency ? esc(px.latency) + "ms" : "连通"}</span>`
-          : `<span class="lat-err">失败</span>`)
-        : `<span style="color:var(--text-4)">待测</span>`;
+      const poolBusy = state.testingPoolIds.has(px.id);
+      const statusCell = poolBusy
+        ? PX_TESTING
+        : hasChecked
+          ? (px.ok !== false
+            ? `<span class="lat-ok">${px.latency ? esc(px.latency) + "ms" : "连通"}</span>`
+            : `<span class="lat-err">失败</span>`)
+          : PX_PENDING;
       const hostDisp = cleanH.includes(":") ? `[${cleanH}]:${pt}` : `${cleanH}:${pt}`;
       rows.push(`
         <tr>
-          <td><span class="nav-tag">${esc(sc.toUpperCase())}</span></td>
-          <td class="mono" style="font-size:12px" title="${esc(u ? `${u}@${hostDisp}` : hostDisp)}">${esc(hostDisp)}${u ? ` <span style="color:var(--text-3);font-size:11px">(${esc(u)})</span>` : ""}</td>
-          <td>${esc(asStr(px.region) || "-")} <span class="mono" style="color:var(--text-3);font-size:11px">${esc(asStr(px.ip))}</span></td>
+          <td><span class="px-scheme">${esc(sc.toUpperCase())}</span></td>
+          ${pxHostCell(hostDisp, u, asStr(px.notes))}
+          <td class="px-geo">${esc(asStr(px.region) || "-")}${asStr(px.ip) ? ` <span class="px-ip mono">${esc(asStr(px.ip))}</span>` : ""}</td>
           <td>${statusCell}</td>
-          <td>${bound.length ? bound.map((b) => `<span class="rx-tag">${esc(asStr(b.name, "Profile"))}</span>`).join(" ") : `<span style="color:var(--text-4)">未绑定</span>`}</td>
-          <td style="color:var(--text-3)">${esc(asStr(px.notes) || "-")}</td>
-          <td class="col-sticky-right" style="text-align:right">
-            <button class="btn xs" data-px-test="${esc(px.id)}">测活</button>
+          ${pxBoundCell(bound)}
+          ${pxProjectCell(bound)}
+          <td class="col-sticky-right">
+            ${pxTestBtn("data-px-test", px.id, poolBusy)}
             <button class="btn xs ghost" data-px-copy="${esc(px.id)}">复制</button>
             <button class="btn xs danger" data-px-del="${esc(px.id)}">删除</button>
           </td>
@@ -2529,58 +5265,88 @@
       const lat = safeGet(state.proxyLatency, p.id, null);
       const geo = getProfileGeo(p);
       const badRow = hasIncompleteProxy(p);
+      const profBusy = state.testingProxyIds.has(p.id);
       const hostDisp = cleanH.includes(":") ? `[${cleanH}]:${pt}` : `${cleanH}:${pt}`;
       const statusHtml = badRow
         ? `<span class="lat-err">配置异常</span>`
+        : boundProfs.some((bp) => state.testingProxyIds.has(bp.id))
+          ? PX_TESTING
         : lat
-          ? `<span class="${lat.ok ? "lat-ok" : "lat-err"}">${esc(lat.label)}</span>`
-          : `<span style="color:var(--text-4)">待测</span>`;
+          ? `<span class="${lat.ok ? "lat-ok" : "lat-err"}"${!lat.ok && lat.err ? ` data-tip="${esc(`检测失败：${lat.err}`)}" data-tip-delay="0"` : ""}>${esc(lat.label)}</span>`
+          : PX_PENDING;
       rows.push(`
         <tr>
-          <td><span class="nav-tag">${esc(sc.toUpperCase())}</span></td>
-          <td class="mono" style="font-size:12px" title="${esc(u ? `${u}@${hostDisp}` : hostDisp)}">${esc(hostDisp)}${u ? ` <span style="color:var(--text-3);font-size:11px">(${esc(u)})</span>` : ""}</td>
-          <td>${geo ? `${esc(asStr(geo.countryCode))}/${esc(asStr(geo.city))}` : "-"} <span class="mono" style="color:var(--text-3);font-size:11px">${esc(asStr(geo?.ip))}</span></td>
+          <td><span class="px-scheme">${esc(sc.toUpperCase())}</span></td>
+          ${pxHostCell(hostDisp, u, "")}
+          <td class="px-geo">${geo ? esc(geoLabel(geo)) : "-"}${asStr(geo?.ip) ? ` <span class="px-ip mono">${esc(asStr(geo?.ip))}</span>` : ""}</td>
           <td>${statusHtml}</td>
-          <td>${boundProfs.map((b) => `<span class="rx-tag">${esc(asStr(b.name, "Profile"))}</span>`).join(" ")}</td>
-          <td style="color:var(--text-3)">${esc(asStr(p.folder, "Default"))}</td>
-          <td class="col-sticky-right" style="text-align:right">
-            <button class="btn xs" data-px-prof-test="${esc(asStr(p.id))}">测活</button>
+          ${pxBoundCell(boundProfs)}
+          ${pxProjectCell(boundProfs)}
+          <td class="col-sticky-right">
+            ${pxTestBtn("data-px-prof-test", asStr(p.id), profBusy)}
             <button class="btn xs ghost" data-px-prof-edit="${esc(asStr(p.id))}">编辑</button>
           </td>
         </tr>`);
     }
 
-    $("#proxies-tbody").innerHTML = rows.join("") || `<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:40px">暂无已配置代理 IP，点击右上角「批量添加代理 IP」或在窗口国旗菜单中配置。</td></tr>`;
+    $("#proxies-tbody").innerHTML = rows.join("") || `<tr class="px-empty-row"><td colspan="7">暂无已配置代理 IP，点击右上角「批量添加代理 IP」或在窗口国旗菜单中配置。</td></tr>`;
+  }
+
+  // An account without a usable 2FA secret shows a plain note, not a ticking countdown for a code
+  // that does not exist.
+  // (pending: the seed is in the vault but not loaded, which is not the same as none.)
+  function totpOffCard(secret, pending = false) {
+    const has = Boolean(asStr(secret).trim());
+    const text = pending ? `${vaultDownWord()}，2FA 密钥未载入` : has ? "2FA 密钥无效，请重新录入" : "未配置 2FA 密钥";
+    return `<div class="totp-card is-off${pending ? " is-pending" : ""}"><div><div class="totp-lbl">实时 2FA 验证码</div><div class="totp-off">${esc(text)}</div></div></div>`;
+  }
+
+  // While the vault cannot be read, the 平台账号 / 代理 IP pages say so in their header (saved secrets
+  // are not loaded; new ones stay in memory only), not just in one passing toast.
+  function renderVaultNotes() {
+    const vs = A.getVaultState();
+    const down = vs.state === "unavailable";
+    const text = !down ? "" : vs.permanent
+      ? "当前引擎不支持或拒绝读取加密存储：已保存的密码 / 2FA 密钥无法载入，新填写的只保存在本页内存中，刷新后需重新填写。"
+      : "加密存储暂不可用：已保存的密码 / 2FA 密钥暂未载入，新填写的暂存在本页内存中，恢复连接后自动载入并保存。";
+    $$(".vault-note").forEach((n) => {
+      n.classList.toggle("hidden", !down);
+      const t = n.querySelector(".wb-txt");
+      if (t) t.textContent = text;
+    });
   }
 
   async function renderAccountsView() {
     const seq = ++state.acctRenderSeq;
     const accts = A.getExtras().accounts || [];
+    renderVaultNotes();
     const cards = await Promise.all(accts.map(async (ac) => {
       const t = await A.computeTotp(ac.secret2fa);
+      const tfaPending = !t.valid && A.secretPending("acct", ac.id, "secret2fa");
       const prof = state.profiles.find((p) => p.id === ac.profileId);
       const circ = 2 * Math.PI * 13;
       const period = t.period || 30;
       const codeDisp = t.valid ? `${t.code.slice(0, Math.ceil(t.code.length / 2))} ${t.code.slice(Math.ceil(t.code.length / 2))}` : t.code;
       return `
         <div class="s-card">
-          <div style="display:flex;justify-content:space-between;align-items:center"><strong>🔑 ${esc(asStr(ac.platform))}</strong>${prof ? `<span class="proj-pill">${esc(asStr(prof.name))}</span>` : `<span style="font-size:11.5px;color:var(--text-4)">未绑定</span>`}</div>
-          <div style="font-size:12px;color:var(--text-2)" class="truncate">${esc(asStr(ac.username))}</div>
-          <div class="totp-card" data-totp-secret="${esc(asStr(ac.secret2fa))}">
-            <div><div style="font-size:10.5px;color:var(--text-3)">实时 2FA 验证码</div><div class="totp-code" style="font-size:19px">${esc(codeDisp)}</div></div>
-            <div style="display:flex;align-items:center;gap:6px"><span class="mono totp-rem" style="font-size:11.5px;color:var(--text-3)">${t.remaining}s</span><svg class="totp-ring" viewBox="0 0 32 32"><circle class="totp-ring-bg" cx="16" cy="16" r="13"/><circle class="totp-ring-fg" cx="16" cy="16" r="13" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${(circ * (1 - t.remaining / period)).toFixed(1)}"/></svg></div>
-          </div>
-          <div style="display:flex;gap:6px"><button class="btn xs" data-ac-u="${esc(ac.id)}">复制账号</button><button class="btn xs" data-ac-p="${esc(ac.id)}">复制密码</button><button class="btn xs soft" data-ac-2="${esc(ac.id)}">复制 2FA</button><button class="btn xs danger" style="margin-left:auto" data-ac-d="${esc(ac.id)}">删除</button></div>
+          <div class="card-head"><strong class="card-title">${KEY_SVG}<span class="truncate">${esc(asStr(ac.platform))}</span></strong>${prof ? `<span class="chip" title="${esc(asStr(prof.name))}"><span class="truncate">${esc(asStr(prof.name))}</span></span>` : `<span class="chip muted">未绑定</span>`}</div>
+          <div class="card-desc truncate">${esc(asStr(ac.username))}</div>
+          ${t.valid ? `
+          <div class="totp-card" data-totp-acct="${esc(asStr(ac.id))}">
+            <div><div class="totp-lbl">实时 2FA 验证码</div><div class="totp-code">${esc(codeDisp)}</div></div>
+            <div style="display:flex;align-items:center;gap:6px"><span class="totp-rem">${t.remaining}s</span><svg class="totp-ring" viewBox="0 0 32 32"><circle class="totp-ring-bg" cx="16" cy="16" r="13"/><circle class="totp-ring-fg" cx="16" cy="16" r="13" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${(circ * (1 - t.remaining / period)).toFixed(1)}"/></svg></div>
+          </div>` : totpOffCard(ac.secret2fa, tfaPending)}
+          <div class="card-actions"><button class="btn xs" data-ac-u="${esc(ac.id)}">复制账号</button><button class="btn xs" data-ac-p="${esc(ac.id)}">复制密码</button><button class="btn xs soft" data-ac-2="${esc(ac.id)}"${t.valid || tfaPending ? "" : " disabled"}>复制 2FA</button><button class="btn xs danger" style="margin-left:auto" data-ac-d="${esc(ac.id)}">删除</button></div>
         </div>`;
     }));
     if (seq !== state.acctRenderSeq) return;
-    $("#accounts-grid").innerHTML = cards.join("") || `<div class="empty-state">暂无平台账号，点击右上角「添加平台账号」管理登录凭证与实时 2FA。</div>`;
+    $("#accounts-grid").innerHTML = cards.join("") || `<div class="empty-state page-empty"><span class="empty-ill" aria-hidden="true">${EMPTY_ILL.accounts}</span><div class="empty-title">暂无平台账号</div><div class="empty-desc">添加登录凭证与实时 2FA 验证码；密码和 2FA 密钥保存在引擎加密存储中</div><div class="empty-actions"><button type="button" class="btn primary" data-ac-add="1">添加平台账号</button></div></div>`;
   }
 
   function renderExtensionsView() {
     const ex = A.getExtras();
-    $("#bm-tree").innerHTML = (ex.bookmarks || []).map((b) => `<div class="bm-item"><span>🔖</span><strong class="truncate" style="max-width:160px">${esc(asStr(b.title))}</strong><span class="bm-url">${esc(asStr(b.url))}</span><button class="micro-btn" data-del-bm="${esc(b.id)}">✕</button></div>`).join("");
-    $("#ext-list").innerHTML = (ex.extensions || []).map((e) => `<div class="bm-item"><input type="checkbox" class="cb" data-toggle-ext="${esc(e.id)}" ${e.enabled ? "checked" : ""} /><div style="flex:1"><strong>${esc(asStr(e.name))}</strong><div class="mono" style="font-size:11px;color:var(--text-3)">${esc(asStr(e.desc))}</div></div><button class="micro-btn" data-del-ext="${esc(e.id)}">✕</button></div>`).join("") || `<div style="font-size:12px;color:var(--text-4);padding:12px">暂无本地扩展路径预设</div>`;
+    $("#bm-tree").innerHTML = (ex.bookmarks || []).map((b) => `<div class="bm-item"><span class="bm-ic">${BOOKMARK_SVG}</span><strong class="truncate" style="max-width:160px">${esc(asStr(b.title))}</strong><span class="bm-url">${esc(asStr(b.url))}</span><button type="button" class="micro-btn del-btn" data-del-bm="${esc(b.id)}" aria-label="删除书签" data-tip="删除书签">${X_SM_SVG}</button></div>`).join("");
+    $("#ext-list").innerHTML = (ex.extensions || []).map((e) => `<div class="bm-item"><input type="checkbox" class="cb" data-toggle-ext="${esc(e.id)}" ${e.enabled ? "checked" : ""} /><div style="flex:1;min-width:0"><strong>${esc(asStr(e.name))}</strong><div class="card-mono">${esc(asStr(e.desc))}</div></div><button type="button" class="micro-btn del-btn" data-del-ext="${esc(e.id)}" aria-label="删除扩展路径" data-tip="删除扩展路径">${X_SM_SVG}</button></div>`).join("") || `<div class="page-empty-sm">暂无本地扩展路径预设</div>`;
   }
 
   function renderSyncView() {
@@ -2591,15 +5357,23 @@
     $("#sync-checked-cnt").textContent = String(sel.size);
     const runSel = state.profiles.filter((p) => sel.has(p.id) && p.status?.state === "Running").length;
     $("#sync-status-pill").textContent = `${runSel} / ${sel.size} 运行中`;
-    $("#sync-status-pill").className = runSel > 0 ? "nav-tag live" : "nav-tag";
+    $("#sync-status-pill").className = runSel > 0 ? "status-chip run" : "status-chip"; // grey / green dot + 12px --text-2
+    // Selection-dependent actions are disabled (not just toast-guarded) while nothing is selected;
+    // 关闭 and 复制 WS also need at least one selected window that is running.
+    const noSel = sel.size === 0;
+    const noRun = runSel === 0;
+    $("#btn-sync-batch-start").disabled = noSel;
+    $("#btn-sync-batch-stop").disabled = noRun;
+    $("#btn-sync-copy-ws").disabled = noRun;
+    $$('#pv-sync [data-sync-act]').forEach((b) => { b.disabled = b.dataset.syncAct === "stopAll" ? noRun : noSel; });
     $("#sync-win-list").innerHTML = state.profiles.map((p) => `
-      <div class="sync-win-row">
-        <input type="checkbox" class="cb" data-sync-cb="${esc(p.id)}" ${sel.has(p.id) ? "checked" : ""} />
+      <div class="sync-win-row${sel.has(p.id) ? " is-selected" : ""}" data-sync-row="${esc(p.id)}">
+        <input type="checkbox" class="cb" data-sync-cb="${esc(p.id)}" ${sel.has(p.id) ? "checked" : ""} aria-label="${esc(asStr(p.name, "Profile"))}" />
         <div style="flex:1;min-width:0">
-          <div class="truncate" style="font-weight:600;font-size:12.5px">${esc(asStr(p.name, "Profile"))}</div>
-          <div style="font-size:11px;color:${p.status?.state === "Running" ? "var(--green)" : "var(--text-4)"}">${p.status?.state === "Running" ? "● 运行中" : "○ 未打开"}</div>
+          <div class="truncate sync-win-name">${esc(asStr(p.name, "Profile"))}</div>
+          <span class="status-chip${p.status?.state === "Running" ? " run" : ""}">${p.status?.state === "Running" ? "运行中" : "未打开"}</span>
         </div>
-      </div>`).join("") || `<div style="padding:18px;text-align:center;color:var(--text-3);font-size:12px">暂无窗口</div>`;
+      </div>`).join("") || `<div class="page-empty-sm">暂无窗口</div>`;
   }
 
   function renderCdpSnippet() {
@@ -2641,10 +5415,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     renderCdpSnippet();
     const run = state.profiles.filter((p) => p.status?.state === "Running");
     $("#cdp-live-list").innerHTML = run.length ? run.map((p) => `
-      <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:8px;border:1px solid var(--border-brand-soft);background:var(--brand-soft)">
-        <div><strong>${esc(asStr(p.name))}</strong> <span class="nav-tag">${esc(asStr(p.status?.automationProtocol, "cdp"))}</span><div class="mono" style="font-size:11.5px;color:var(--text-brand);margin-top:2px">${esc(asStr(p.status?.proxyWsEndpoint))}</div></div>
+      <div class="cdp-live-row">
+        <div style="min-width:0"><strong>${esc(asStr(p.name))}</strong> <span class="chip">${esc(asStr(p.status?.automationProtocol, "cdp"))}</span><div class="card-mono" style="margin-top:2px">${esc(asStr(p.status?.proxyWsEndpoint))}</div></div>
         <div style="display:flex;gap:6px"><button class="btn xs" data-copy-val="${esc(asStr(p.status?.proxyWsEndpoint))}">复制 WS</button><button class="btn xs primary" data-show-auto="${esc(p.id)}">详情 / 代码</button></div>
-      </div>`).join("") : `<div style="color:var(--text-3);font-size:12.5px">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>`;
+      </div>`).join("") : `<div class="card-desc">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>`;
   }
 
   let lastFps = [];
@@ -2654,11 +5428,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       lastFps = res.fingerprints || [];
       $("#fp-grid").innerHTML = lastFps.map((fp, i) => `
         <div class="s-card">
-          <div style="display:flex;justify-content:space-between;align-items:center"><strong style="display:inline-flex;align-items:center;gap:6px">${safeGet(OS_SVG, asLow(fp.os?.family), "")} ${esc(asStr(fp.os?.family))} · ${esc(asStr(fp.browser?.product))} ${esc(asStr(fp.browser?.major))}</strong><span class="nav-tag">${esc(asStr(fp.screen?.width))}×${esc(asStr(fp.screen?.height))}</span></div>
-          <div class="mono" style="font-size:11px;color:var(--text-2);min-height:28px">${esc(asStr(fp.webglMeta?.renderer, "-"))}</div>
-          <div style="font-size:12px;color:var(--text-3)">${esc(asStr(fp.hardwareConcurrency))} 核 · ${fp.deviceMemory ? `${esc(asStr(fp.deviceMemory))}GB · ` : ""}${esc(String(fp.fonts?.length || 0))} 字体</div>
+          <div class="card-head"><strong class="card-title">${safeGet(OS_SVG, asLow(fp.os?.family), "")}<span class="truncate">${esc(osName(fp.os?.family))} · ${esc(browserName(fp.browser?.product))} ${esc(asStr(fp.browser?.major))}</span></strong><span class="chip">${esc(asStr(fp.screen?.width))}×${esc(asStr(fp.screen?.height))}</span></div>
+          <div class="card-mono" style="min-height:36px">${esc(asStr(fp.webglMeta?.renderer, "-"))}</div>
+          <div class="card-desc">${esc(asStr(fp.hardwareConcurrency))} 核 · ${fp.deviceMemory ? `${esc(asStr(fp.deviceMemory))}GB · ` : ""}${esc(String(fp.fonts?.length || 0))} 字体</div>
           <button class="btn sm soft" data-use-fp="${i}" data-fp-idx="${i}">用此指纹创建窗口</button>
-        </div>`).join("") || `<div class="empty-state">未找到匹配的指纹模板</div>`;
+        </div>`).join("") || `<div class="empty-state page-empty">未找到匹配的指纹模板</div>`;
     } catch (e) {
       toast("指纹检索失败: " + e.message, "err");
     }
@@ -2670,14 +5444,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const label = jf ? "Junglefox" : "Chroma";
       return `
         <div class="s-card">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong style="display:inline-flex;align-items:center;gap:6px">${browserSvg(jf ? "firefox" : "chrome")} ${label} ${esc(asStr(k.majorVersion))} (${esc(asStr(k.id))})</strong>
-            <span class="nav-tag live">${label} · ${esc(asStr(k.sizeMb, "0"))} MB</span>
+          <div class="card-head">
+            <strong class="card-title">${browserSvg(jf ? "firefox" : "chrome")}<span class="truncate">${label} ${esc(asStr(k.majorVersion))}</span></strong>
+            <span class="chip ok">${esc(asStr(k.sizeMb, "0"))} MB</span>
           </div>
-          <div style="font-size:12px;color:var(--text-2)">完整版本：${esc(asStr(k.fullVersion, "-"))} · 引擎：${jf ? "Firefox (Juggler)" : "Chromium (CDP)"}</div>
-          <div class="mono" style="font-size:11px;color:var(--text-3);word-break:break-all">${esc(asStr(k.exePath))}</div>
+          <div class="card-desc">完整版本：${esc(asStr(k.fullVersion, "-"))} · 引擎：${jf ? "Firefox (Juggler)" : "Chromium (CDP)"}</div>
+          <div class="card-mono kern-path">${esc(asStr(k.exePath)).replace(/([\\/])/g, "$1<wbr>")}</div>
         </div>`;
-    }).join("") || `<div class="empty-state">未扫描到 Chroma / Junglefox 内核，请确认程序同级 kernels/ 目录完整或导入 .7z 安装包。</div>`;
+    }).join("") || `<div class="empty-state page-empty">未扫描到 Chroma / Junglefox 内核，请确认程序同级 kernels/ 目录完整或导入 .7z 安装包。</div>`;
   }
 
   async function loadCookiesPageFor(id) {
@@ -2783,22 +5557,26 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#set-confirm-del").checked = Boolean(ex.skipRecycleConfirm);
     $("#set-show-notes").checked = Boolean(ex.showNotes);
     const h = state.health || {};
+    // [label, value, status, mono]: status "ok" / "bad" colours only real health states (c.db,
+    // QUIC, installed kernels); plain facts stay --text-1. mono = address / path (plan §4).
+    const chromaCnt = Number(h.chromaKernelCount ?? h.kernelCount ?? 0) || 0;
+    const jfCnt = Number(h.junglefoxKernelCount || 0) || 0;
     const rows = [
-      ["引擎名称", `${h.name || "Kameleo Rust"} v${h.version || "2.1.1"}`, true],
-      ["本地服务监听", `${h.host || "127.0.0.1"}:${h.port || 5055}`, true],
-      ["本地 API 防护", "零 CORS + Origin/Host 严格校验 + 256-bit 会话 Token", true],
-      ["SQLite 持久化", h.sqliteWal ? "WAL 高并发模式 (内联静态)" : "标准模式", true],
-      ["c.db 画布与硬件库", h.hasCdb ? "已就绪 (777 硬件 / AES-256-CBC)" : "未检测到 c.db", Boolean(h.hasCdb)],
-      ["代理与隧道引擎", h.pureRustSsh ? "100% Pure Rust (SOCKS5 TCP+UDP / QUIC / HTTP+TLS / russh)" : "兼容模式", true],
-      ["HTTP/3 QUIC over SOCKS5 UDP", h.quicSocks5Udp ? "已支持 (Chroma 158+ 自动协商)" : "未启用", Boolean(h.quicSocks5Udp)],
-      ["内核解压引擎", h.pureRust7z ? "100% Pure Rust (sevenz-rust)" : "7z.exe", true],
-      ["内核运行模式", h.embeddedBundle ? "单文件内嵌自释放 (Zstd Overlay)" : "本地独立目录", true],
-      ["当前内核目录", asStr(h.kernelsDir, "-"), true],
-      ["已安装 Chroma 内核", `${h.chromaKernelCount ?? h.kernelCount ?? 0} 个${h.activeChromaVersion ? ` (v${h.activeChromaVersion})` : ""}`, (h.chromaKernelCount ?? h.kernelCount ?? 0) > 0],
-      ["已安装 Junglefox 内核", `${h.junglefoxKernelCount || 0} 个${h.activeJunglefoxVersion ? ` (v${h.activeJunglefoxVersion})` : ""}`, (h.junglefoxKernelCount || 0) > 0],
-      ["运行中窗口实例", `${h.runningCount || 0} / ∞`, true],
+      ["引擎名称", `${h.name || "Kameleo Rust"}${h.version ? ` v${h.version}` : ""}`, "", false],
+      ["本地服务监听", h.host && h.port ? `${h.host}:${h.port}` : (location.host || "—"), "", true],
+      ["本地 API 防护", "零 CORS + Origin/Host 严格校验 + 256-bit 会话 Token", "", false],
+      ["SQLite 持久化", h.sqliteWal ? "WAL 高并发模式 (内联静态)" : "标准模式", "", false],
+      ["c.db 画布与硬件库", h.hasCdb ? "已就绪 (777 硬件 / AES-256-CBC)" : "未检测到 c.db", h.hasCdb ? "ok" : "bad", false],
+      ["代理与隧道引擎", h.pureRustSsh ? "100% Pure Rust (SOCKS5 TCP+UDP / QUIC / HTTP+TLS / russh)" : "兼容模式", "", false],
+      ["HTTP/3 QUIC over SOCKS5 UDP", h.quicSocks5Udp ? "已支持 (Chroma 158+ 自动协商)" : "未启用", h.quicSocks5Udp ? "ok" : "", false],
+      ["内核解压引擎", h.pureRust7z ? "100% Pure Rust (sevenz-rust)" : "7z.exe", "", false],
+      ["内核运行模式", h.embeddedBundle ? "单文件内嵌自释放 (Zstd Overlay)" : "本地独立目录", "", false],
+      ["当前内核目录", asStr(h.kernelsDir, "-"), "", Boolean(h.kernelsDir)],
+      ["已安装 Chroma 内核", `${chromaCnt} 个${h.activeChromaVersion ? ` (v${h.activeChromaVersion})` : ""}`, chromaCnt > 0 ? "ok" : "bad", false],
+      ["已安装 Junglefox 内核", `${jfCnt} 个${h.activeJunglefoxVersion ? ` (v${h.activeJunglefoxVersion})` : ""}`, jfCnt > 0 ? "ok" : "", false],
+      ["运行中窗口实例", `${h.runningCount || 0} / ∞`, "", false],
     ];
-    $("#health-kv-list").innerHTML = rows.map(([k, v, ok]) => `<div class="kv-row"><span>${esc(k)}</span><strong class="${ok ? "ok" : ""}">${esc(v)}</strong></div>`).join("");
+    $("#health-kv-list").innerHTML = rows.map(([k, v, st, mono]) => `<div class="kv-row"><span>${esc(k)}</span><strong${st ? ` class="${st}"` : ""}>${mono ? `<span class="mono">${esc(v)}</span>` : esc(v)}</strong></div>`).join("");
     $$("#settings-tabs .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tab));
     $$("#modal-health .fpane").forEach((p) => p.classList.toggle("active", p.dataset.spane === tab));
     openMask("#modal-health");
@@ -2812,33 +5590,96 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     setTimeout(() => $("#cmd-input").focus(), 20);
   }
 
+  // Command palette icons (16px, the 1.85-stroke set; static strings).
+  const CMD_IC = Object.freeze({
+    quick: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+    create: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 9v6M9 12h6"/></svg>`,
+    proxy: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M.64 6.43A11 11 0 0 1 9.15 3.66M13.5 5.07A11 11 0 0 1 15.36 6.43M3.58 9.7A6.6 6.6 0 0 1 6.86 8.1M11.81 9.21A6.6 6.6 0 0 1 13.06 10.36M7 13.2l4.4-9.06"/></svg>`,
+    health: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>`,
+    theme: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>`,
+  });
+
+  // Escaped text with the first case-insensitive occurrence of lq wrapped in <mark> (built from
+  // escaped parts; plain escaped text when there is no match or lower-casing changes the length).
+  function hlText(text, lq) {
+    const s = asStr(text);
+    if (!lq) return esc(s);
+    const low = s.toLowerCase();
+    const i = low.length === s.length ? low.indexOf(lq) : -1;
+    if (i < 0) return esc(s);
+    return `${esc(s.slice(0, i))}<mark>${esc(s.slice(i, i + lq.length))}</mark>${esc(s.slice(i + lq.length))}`;
+  }
+
+  // A short window of text around the match (for notes / long values shown as the "hit" line).
+  function hlSnippet(text, lq, room = 24) {
+    const s = asStr(text).replace(/\s+/g, " ");
+    const i = s.toLowerCase().indexOf(lq);
+    // The window always contains the whole match (a query longer than `room` widens it), so the
+    // highlight never drops out of the cut.
+    const span = Math.max(room, lq.length + 8);
+    if (i < 0 || s.length <= span) return hlText(s, lq);
+    const from = Math.max(0, Math.min(i - Math.floor((span - lq.length) / 2), s.length - span));
+    const cut = s.slice(from, from + span);
+    return `${from > 0 ? "…" : ""}${hlText(cut, lq)}${from + span < s.length ? "…" : ""}`;
+  }
+
   function renderCommandResults(q) {
     const lq = q.trim().toLowerCase();
     const cmds = [
-      { group: "快捷命令", label: "⚡ 快速创建窗口", meta: "Ctrl+Shift+N", run: () => quickCreateWindow() },
-      { group: "快捷命令", label: "✨ 标准创建浏览器窗口", meta: "Ctrl+N", run: () => openEditor(null) },
-      { group: "快捷命令", label: "📡 测试全部代理 IP", meta: "测活", run: () => testAllProxies() },
-      { group: "快捷命令", label: "🔧 引擎状态体检", meta: "Diagnostics", run: () => openSettingsModal("engine") },
-      { group: "快捷命令", label: "☀ 浅色 Light / ◐ 护眼 Dim / ☾ 深色 Dark", meta: "切换主题", run: () => $("#btn-theme-toggle").click() },
-    ];
-    const wins = state.profiles.map((p) => ({
-      group: "窗口（回车打开 / 关闭）",
-      label: `${p.status?.state === "Running" ? "🟢" : "⚪"} ${asStr(p.name, "Profile")}`,
-      meta: asStr(p.folder, "Default"),
-      run: () => (p.status?.state === "Running" ? stopProf(p.id) : startProf(p.id)),
-    }));
-    const all = [...cmds, ...wins].filter((x) => !lq || (x.label + " " + x.meta).toLowerCase().includes(lq)).slice(0, 12);
+      { icon: "quick", label: "快速创建窗口", kbd: "Ctrl+Shift+N", keys: "quick create", run: () => quickCreateWindow() },
+      { icon: "create", label: "创建浏览器窗口", kbd: "Ctrl+N", keys: "new create 标准创建", run: () => openEditor(null) },
+      { icon: "proxy", label: "测试全部代理 IP", kbd: "", keys: "测活 proxy test", run: () => testAllProxies() },
+      { icon: "health", label: "引擎状态体检", kbd: "", keys: "diagnostics health 设置", run: () => openSettingsModal("engine") },
+      { icon: "theme", label: "切换主题（浅色 / 护眼 / 深色）", kbd: "", keys: "theme light dim dark", run: () => $("#btn-theme-toggle").click() },
+    ].filter((c) => !lq || `${c.label} ${c.kbd} ${c.keys}`.toLowerCase().includes(lq))
+      .map((c) => ({ group: "快捷命令", run: c.run, html: `<span class="cmd-ic">${CMD_IC[c.icon]}</span><span class="cmd-label"><span class="cmd-name">${hlText(c.label, lq)}</span></span>${c.kbd ? `<span class="kbd">${esc(c.kbd)}</span>` : ""}` }));
+
+    // Windows: found by name, 编号 (KM-x), project, id, tags, note or proxy host. The name / code /
+    // project show the match in place; a hit elsewhere adds one "标签 / 备注 / 代理 / ID" line.
+    const codes = buildStableProfileCodeMap(state.profiles);
+    const wins = [];
+    for (const p of state.profiles) {
+      const name = asStr(p.name, "Profile");
+      const code = `KM-${codes.get(p.id) || "?"}`;
+      const folder = asStr(p.folder, "Default");
+      let hit = "";
+      if (lq && ![name, code, folder].some((s) => s.toLowerCase().includes(lq))) {
+        const tag = safeTagsList(p).find((t) => t.toLowerCase().includes(lq));
+        const host = asStr(p.proxy?.host);
+        if (tag) hit = `标签：${hlText(tag, lq)}`;
+        else if (asStr(p.notes).toLowerCase().includes(lq)) hit = `备注：${hlSnippet(p.notes, lq)}`;
+        else if (host.toLowerCase().includes(lq)) hit = `代理：${hlText(host, lq)}`;
+        // A 1-2 character query matches almost every hex id: ids need 3+ characters.
+        else if (lq.length >= 3 && asStr(p.id).toLowerCase().includes(lq)) hit = `ID：${hlSnippet(p.id, lq, 20)}`;
+        else continue;
+      }
+      const running = p.status?.state === "Running";
+      // Enter (or a click) goes to the window's row; opening / closing it is the explicit second
+      // action (Ctrl+Enter / Ctrl+click), and closing a running window asks first.
+      wins.push({
+        group: "窗口（回车定位 · Ctrl+回车 打开 / 关闭）",
+        run: () => locateWindow(p.id),
+        alt: () => (running ? stopProfConfirmed(p.id) : startProf(p.id)),
+        html: `<span class="cmd-ic"><span class="cmd-dot${running ? " run" : ""}" role="img" aria-label="${running ? "运行中" : "未打开"}"></span></span>`
+          + `<span class="cmd-label"><span class="cmd-name">${hlText(name, lq)}</span>${hit ? `<span class="cmd-hit">${hit}</span>` : ""}</span>`
+          + `<span class="cmd-meta"><span class="cmd-code">${hlText(code, lq)}</span> · ${hlText(folder, lq)}</span>`
+          + `<span class="kbd cmd-alt" aria-hidden="true">Ctrl+↵ ${running ? "关闭" : "打开"}</span>`,
+      });
+    }
+    const all = [...cmds, ...wins].slice(0, 12);
     state.cmdItems = all;
     if (state.cmdIndex >= all.length) state.cmdIndex = 0;
     let lg = "";
     $("#cmd-results").innerHTML = all.map((it, idx) => {
       const hdr = it.group !== lg ? `<div class="cmd-group-lbl">${esc(it.group)}</div>` : "";
       lg = it.group;
-      return `${hdr}<button type="button" class="cmd-item ${idx === state.cmdIndex ? "selected" : ""}" data-cmd-idx="${idx}"><span>${esc(it.label)}</span><span class="cmd-meta">${esc(it.meta)}</span></button>`;
-    }).join("") || `<div style="padding:20px;text-align:center;color:var(--text-3)">无匹配结果</div>`;
+      return `${hdr}<button type="button" class="cmd-item ${idx === state.cmdIndex ? "selected" : ""}" data-cmd-idx="${idx}">${it.html}</button>`;
+    }).join("") || `<div class="cmd-empty">无匹配结果</div>`;
+    $("#cmd-results .cmd-item.selected")?.scrollIntoView?.({ block: "nearest" });
   }
 
   function switchNav(nav) {
+    if (nav !== state.activeNav) cancelPendingEditorOpen(); // the editor must not pop up over the new page
     state.activeNav = nav;
     $$(".nav-item[data-nav]").forEach((b) => b.classList.toggle("active", b.dataset.nav === nav));
     $$(".page-view").forEach((v) => v.classList.toggle("active", v.id === "pv-" + nav));
@@ -2857,13 +5698,40 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     }
   }
 
+  // 原版迁移: confirm first (source + whether it was detected; the engine reports no count before an
+  // import), then one run at a time with a busy spinner on both triggers. The result toast stays.
+  function setLegacyBusy(on) {
+    $$(".legacy-btn").forEach((b) => {
+      if (on) b.setAttribute("aria-busy", "true"); else b.removeAttribute("aria-busy");
+    });
+  }
   async function importLegacyWorkspace() {
+    if (state.legacyBusy) return;
+    const detected = Boolean(state.health?.hasLegacyWorkspace);
+    const r = await confirmDialog({
+      title: "从原版 Kameleo 导入",
+      message: (detected
+        ? "来源：原版 Kameleo Workspace（profile.bin，已检测到）。\n将把其中的环境导入为本地窗口，导入后可在窗口列表中查看。"
+        : "来源：原版 Kameleo Workspace（profile.bin）。\n当前未检测到原版工作区，导入可能没有可用的环境。仍要继续吗？")
+        + "\n导入时会移除启动参数、扩展和自定义偏好。",
+      okText: "开始导入",
+      danger: false,
+    });
+    if (!r.ok || state.legacyBusy) return;
+    state.legacyBusy = true;
+    setLegacyBusy(true);
     try {
       const res = await A.importLegacy();
-      toast(`已从原版 Workspace 导入 ${res.count || 0} 个环境`);
+      state.legacyImported = true; // the header hint dot goes away once the migration ran
+      const n = Number(res?.count) || 0;
+      toast(n ? `已从原版 Workspace 导入 ${n} 个环境（已移除启动参数、扩展和自定义偏好）` : "原版 Workspace 中没有可导入的环境");
+      renderShellStatus();
       await refreshAll(true);
     } catch (e) {
       toast("导入失败: " + e.message, "err");
+    } finally {
+      state.legacyBusy = false;
+      setLegacyBusy(false);
     }
   }
 
@@ -2873,12 +5741,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     const acctVisible = state.activeNav === "accounts";
     if (!inspOpen && !acctVisible) return;
     const cards = [];
-    if (acctVisible) cards.push(...$$("#pv-accounts [data-totp-secret]"));
-    if (inspOpen) cards.push(...$$("#drawer-inspector [data-totp-secret]"));
+    if (acctVisible) cards.push(...$$("#pv-accounts [data-totp-acct]"));
+    if (inspOpen) cards.push(...$$("#drawer-inspector [data-totp-acct]"));
     if (!cards.length) return;
     const circ = 2 * Math.PI * 13;
+    // The cards carry the account id only: the 2FA secret never sits in the DOM (looked up here).
     for (const card of cards) {
-      const secret = card.dataset.totpSecret;
+      const secret = asStr(inspAccount(card.dataset.totpAcct, card.closest("#drawer-inspector") ? state.inspId : null)?.secret2fa);
       if (!secret || !card.isConnected) continue;
       const t = await A.computeTotp(secret);
       if (!card.isConnected) continue;
@@ -2891,15 +5760,516 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     }
   }, 1000);
 
+  // Batch actions (floating batch bar, and the context menu on a multi-selection). Reports the real
+  // success / failure counts.
+  // Batch open / close: windows already in the target state, or opening / closing right now, are
+  // skipped (not counted as failures); the toast counts only what this run did.
+  async function runLaunchBatch(ids, starting, label) {
+    let ok = 0, fail = 0, skipped = 0;
+    // The windows' start warnings: one toast once the batch is through (collectStartWarnings).
+    await collectStartWarnings(ids, async () => {
+      for (const id of ids) {
+        const p = state.profiles.find((x) => x.id === id);
+        const running = p?.status?.state === "Running";
+        if (!p || state.busyIds.has(id) || running === starting) { skipped++; continue; }
+        if (await (starting ? startProf(id) : stopProf(id))) ok++; else fail++;
+      }
+    });
+    if (ids.length > 1) {
+      const skipTxt = skipped ? `，跳过 ${skipped} 个（${starting ? "已打开或正在打开" : "未打开或正在关闭"}）` : "";
+      if (fail) toast(`${label}完成：成功 ${ok} 个，失败 ${fail} 个${skipTxt}`, "warn");
+      else if (ok) toast(`已${label} ${ok} 个窗口${skipTxt}`);
+      else toast(`没有需要${starting ? "打开" : "关闭"}的窗口${skipTxt}`, "warn");
+    }
+    return { ok, fail, skipped };
+  }
+
+  async function runBatchAction(act, ids) {
+    if (act === "start") {
+      await runLaunchBatch(ids, true, "批量打开");
+    } else if (act === "stop") {
+      await runLaunchBatch(ids, false, "批量关闭");
+    } else if (act === "proxy") openPickPoolProxyModal(ids);
+    else if (act === "tag" || act === "folder" || act === "note") {
+      // Organisational edits reach running windows too: each window gets only the changed field
+      // ({tags} / {folder} / {notes}, A.patchProfileQuick), which the engine accepts while it runs.
+      if (act === "tag") {
+        openActionModal(`批量打标签 (${ids.length} 个窗口)`, `<div class="field"><label>输入标签（逗号分隔）</label><input id="ma-btags" class="input" placeholder="美区主力, 重点" /></div>`, async () => {
+          const add = $("#ma-btags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          if (!add.length) return toast("请输入至少一个标签", "warn");
+          // added to the window's current tags on the engine (never a stale list from the table)
+          const r = await runBatchPatch(ids, () => (full) => ({ tags: Array.from(new Set([...tagsOfProfile(full), ...add])) }), { meta: true });
+          closeMask("#modal-action");
+          batchEditToast(r.ok, r.fail, r.locked, r.firstErr, `已为 ${r.ok} 个窗口打标签`, "批量打标签失败");
+          await refreshAll(true);
+        });
+      } else if (act === "folder") {
+        openActionModal(`批量移到项目 (${ids.length} 个窗口)`, `<div class="field"><label>目标项目</label><input id="ma-bfolder" class="input" list="folder-datalist" value="${esc(commonFolderOf(ids))}" /></div>`, async () => {
+          const f = $("#ma-bfolder").value.trim() || defaultFolderName();
+          const r = await runBatchPatch(ids, () => ({ folder: f }), { meta: true });
+          closeMask("#modal-action");
+          batchEditToast(r.ok, r.fail, r.locked, r.firstErr, `已移动 ${r.ok} 个窗口至「${f}」`, "批量移动失败");
+          await refreshAll(true);
+        });
+      } else {
+        openActionModal(`批量设置备注 (${ids.length} 个窗口)`, `<div class="field"><label>备注内容</label><textarea id="ma-bnote" class="input" rows="3"></textarea></div>`, async () => {
+          const n = $("#ma-bnote").value;
+          const r = await runBatchPatch(ids, () => ({ notes: n }), { meta: true });
+          closeMask("#modal-action");
+          batchEditToast(r.ok, r.fail, r.locked, r.firstErr, `已为 ${r.ok} 个窗口设置备注`, "批量备注失败");
+          await refreshAll(true);
+        });
+      }
+    } else if (act === "sync") {
+      const ex = A.getExtras();
+      ex.sync = ex.sync || { selectedIds: [] };
+      ex.sync.selectedIds = Array.from(new Set([...ex.sync.selectedIds, ...ids]));
+      A.saveExtras(); switchNav("sync"); toast(`已将 ${ids.length} 窗加入多窗编排`);
+    } else if (act === "delete") await deleteProfiles(ids);
+    else if (act === "restore") await restoreRecycleItems(ids);
+    else if (act === "purge") await purgeRecycleItems(ids);
+  }
+
+  // Restore from the recycle bin: one id through restoreFromRecycle, several through the engine's
+  // batch call. Each item that failed stays in the bin; the toast says how many and why.
+  // Rows the engine is working on show it (their 恢复窗口 button turns into 恢复中… / 删除中…) and
+  // ignore further clicks until the result is in.
+  function markRecycleBusy(ids, kind) {
+    ids.forEach((id) => { if (kind) state.recycleBusyIds.set(id, kind); else state.recycleBusyIds.delete(id); });
+    if (state.activeTab === "recycle") renderWindowsTable();
+  }
+
+  async function restoreRecycleItems(idsIn, opts = {}) {
+    const ids = idsIn.filter((id) => !state.recycleBusyIds.has(id));
+    if (!ids.length) return;
+    markRecycleBusy(ids, "restore");
+    try {
+      await restoreRecycleItemsNow(ids, opts);
+    } finally {
+      markRecycleBusy(ids, null);
+    }
+  }
+
+  async function restoreRecycleItemsNow(ids, opts) {
+    let results;
+    if (ids.length === 1) {
+      try {
+        await A.restoreFromRecycle(ids[0]);
+        results = [{ id: ids[0], ok: true }];
+      } catch (e) {
+        results = [{ id: ids[0], ok: false, status: e.status || 0, error: e.message || String(e) }];
+      }
+    } else {
+      try {
+        results = (await A.restoreManyFromRecycle(ids)).results || [];
+      } catch (e) {
+        results = ids.map((id) => ({ id, ok: false, status: e.status || 0, error: e.message || String(e) }));
+      }
+    }
+    const okIds = new Set(results.filter((r) => r.ok).map((r) => asLow(r.id)));
+    ids.forEach((id) => { if (okIds.has(asLow(id))) state.selected.delete(id); });
+    const sum = recycleSummary("restore", results);
+    toast(sum.text, sum.level);
+    if (opts.refresh !== false) await refreshAll(true);
+  }
+
+  // Permanent delete from the bin, after a danger confirm that Enter never accepts.
+  async function purgeRecycleItems(idsIn) {
+    const ids = idsIn.filter((id) => !state.recycleBusyIds.has(id));
+    if (!ids.length) return;
+    const rows = ids.map((x) => state.recycleBin.find((r) => r.id === x)).filter(Boolean);
+    const r = await confirmDialog({
+      title: "彻底删除",
+      message: `确认彻底删除${confirmNameList(rows.map((x) => x.name), ids.length)}？\n窗口的配置、Cookie、缓存和扩展数据将被永久删除，无法恢复。`,
+      okText: "彻底删除",
+      danger: true,
+      enterConfirms: false,
+    });
+    if (!r.ok) return;
+    const todo = ids.filter((id) => !state.recycleBusyIds.has(id));
+    if (!todo.length) return;
+    markRecycleBusy(todo, "purge");
+    const results = [];
+    try {
+      for (const id of todo) {
+        try {
+          const res = await A.purgeFromRecycle(id);
+          results.push({ id, ok: true, cleanupPending: Boolean(res?.cleanupPending) });
+          state.selected.delete(id);
+        } catch (e) {
+          results.push({ id, ok: false, status: e.status || 0, error: e.message || String(e) });
+        }
+      }
+    } finally {
+      markRecycleBusy(todo, null);
+    }
+    forgetPurgedWindows(results.filter((x) => x.ok).map((x) => x.id));
+    const sum = recycleSummary("purge", results);
+    toast(sum.text, sum.level);
+    await refreshAll(true);
+  }
+
+  // A window purged for good (彻底删除 / 清空回收站): nothing the UI kept for it outlives it. Its
+  // proxy meta goes (the rotation URL, which may carry a provider API key: saveExtras then drops
+  // that vault entry), with its favourite, colour mark, cached exit geo and multi-window membership.
+  // `save` false: the caller saves (the load-time prune of windows removed outside this UI).
+  function forgetPurgedWindows(idsIn, save = true) {
+    const ids = new Set((idsIn || []).map((x) => asLow(x)).filter(Boolean));
+    if (!ids.size) return;
+    const ex = A.getExtras();
+    ids.forEach((id) => {
+      safeDel(ex.proxyMeta, id);
+      safeDel(ex.windowColors, id);
+      safeDel(ex.proxyGeoCache, id);
+      safeDel(state.proxyLatency, id);
+    });
+    if (Array.isArray(ex.favorites)) ex.favorites = ex.favorites.filter((x) => !ids.has(asLow(x)));
+    if (ex.sync && typeof ex.sync === "object") {
+      if (Array.isArray(ex.sync.selectedIds)) ex.sync.selectedIds = ex.sync.selectedIds.filter((x) => !ids.has(asLow(x)));
+      if (ids.has(asLow(ex.sync.masterId))) ex.sync.masterId = "";
+    }
+    if (save) A.saveExtras();
+  }
+
+  // Up to 3 names, each in its own 「」 and shortened, then 等 N 个窗口 outside them.
+  function confirmNameList(namesIn, total) {
+    const short = (s) => { const t = asStr(s, "Profile") || "Profile"; return t.length > 18 ? `${t.slice(0, 17)}…` : t; };
+    const names = namesIn.slice(0, 3).map((n) => `「${short(n)}」`).join("、");
+    if (!names) return `${total} 个窗口`;
+    return total > 3 ? `${names} 等 ${total} 个窗口` : names;
+  }
+
   // --------------------------------------------------------------------------
   // Event Bindings (100% Delegated)
   // --------------------------------------------------------------------------
   function bindEvents() {
+    // Input modality, tracked here rather than read from :focus-visible (Chrome keeps a keyboard
+    // ring on script focus after an earlier key, even when the latest action was a mouse press):
+    // pointerHeld is true between a pointer press and its release; lastInputWasKey is the kind of
+    // the latest press (a modifier key alone does not count).
+    // html.kbd-modality mirrors lastInputWasKey for CSS (select.input shows the brand border only
+    // for keyboard focus: Chrome matches :focus-visible on a mouse-clicked <select> too).
+    const setKeyModality = (v) => {
+      if (lastInputWasKey === v) return;
+      lastInputWasKey = v;
+      document.documentElement.classList.toggle("kbd-modality", v);
+    };
+    document.addEventListener("pointerdown", () => { pointerHeld = true; setKeyModality(false); }, true);
+    // A touch tap moves focus on its compatibility mousedown, which comes after pointerup: that
+    // press counts as held too, until its mouseup.
+    document.addEventListener("mousedown", () => { pointerHeld = true; }, true);
+    const releasePointer = () => { pointerHeld = false; };
+    document.addEventListener("pointerup", releasePointer, true);
+    document.addEventListener("mouseup", releasePointer, true);
+    document.addEventListener("pointercancel", releasePointer, true);
+    window.addEventListener("blur", releasePointer);
+    document.addEventListener("keydown", (e) => {
+      if (!["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) setKeyModality(true);
+    }, true);
+    // One double-click = one action. A click on an item that closes its layer (menu, popover,
+    // command palette, dialog) or re-renders itself away (a launch button, a pager number ...) leaves
+    // the 2nd press of a double-click to whatever is underneath now (a closed layer stops taking the
+    // pointer at once, T16): a row's 打开窗口, a toolbar button. Like Roxy / PrimeVue the rest of that
+    // gesture is swallowed: presses with detail >= 2 at the same spot shortly after such a click
+    // (mousedown too, so focus does not jump to the row underneath). Single clicks (detail 1, or 0
+    // from the keyboard) are never touched.
+    // The 1st click is remembered here; whether it closed its layer / removed its target is judged
+    // when the 2nd press arrives, i.e. after every (synchronous) handler of the 1st click has run.
+    const CLICK_GUARD_MS = 600;
+    let firstClick = null; // { at, x, y, t, layer }
+    const isGuarded = (e) => {
+      const f = firstClick;
+      if (!f || !(e.detail >= 2) || performance.now() - f.at > CLICK_GUARD_MS) return false;
+      if (Math.abs(e.clientX - f.x) > 8 || Math.abs(e.clientY - f.y) > 8) return false;
+      return Boolean((f.layer && !f.layer.classList.contains("open")) || (f.t instanceof Node && !f.t.isConnected));
+    };
+    const swallowGuarded = (e) => { if (isGuarded(e)) { e.preventDefault(); e.stopPropagation(); } };
+    document.addEventListener("mousedown", swallowGuarded, true);
+    document.addEventListener("dblclick", swallowGuarded, true);
     document.addEventListener("click", (e) => {
-      if (!e.target.closest(".rx-menu, .popover, #btn-ws-switcher, #btn-col-settings, #btn-tabs-settings, [data-act='ctx'], [data-act='proxy-menu'], [data-act='acct-menu'], [data-act='quick-note'], [data-act='quick-tag']")) {
-        closeAllMenus();
+      if (isGuarded(e)) { e.preventDefault(); e.stopPropagation(); return; }
+      if (e.detail !== 1) return; // keyboard / programmatic activation (0), or a later press of a gesture
+      const t = e.target;
+      firstClick = {
+        at: performance.now(), x: e.clientX, y: e.clientY, t,
+        layer: t?.closest?.(".rx-menu.open, .popover.open, .drawer-mask.open") || null,
+      };
+    }, true);
+    // The command palette ran a command on Enter: a 2nd Enter right after it (a double press, key
+    // repeat) must not act on whatever got the focus back (e.g. reopen the palette from its button).
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && performance.now() - state.cmdRanAt < 500) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+    // Popovers (#pop-ws, #pop-columns, #pop-note, #pop-tag, #pop-launch-err) close on an outside
+    // click that still reaches its target (T6); an edited quick note is saved on the way out.
+    // A gesture that started inside a menu / popover (e.g. selecting text in the quick note and
+    // releasing over the table: Chrome sends that click to the common ancestor) is never an outside
+    // click (PrimeVue checks the press target too).
+    let pressInOverlay = false;
+    document.addEventListener("pointerdown", (e) => { pressInOverlay = Boolean(e.target?.closest?.(".rx-menu, .popover")); }, true);
+    // Where a click lands is judged before its own handlers run: one that re-renders its popover
+    // (a quick-tag toggle by Space / Enter) detaches its target, which would then look outside.
+    const overlayClicks = new WeakSet();
+    document.addEventListener("click", (e) => { if (e.target?.closest?.(".rx-menu, .popover")) overlayClicks.add(e); }, true);
+    document.addEventListener("click", (e) => {
+      const fromInside = pressInOverlay;
+      pressInOverlay = false;
+      if (fromInside && e.detail >= 1) return;
+      if (overlayClicks.has(e)) return;
+      if (!e.target.closest(".rx-menu, .popover, #btn-ws-switcher, #btn-col-settings, #btn-tabs-settings, [data-act='ctx'], [data-act='proxy-menu'], [data-act='acct-menu'], [data-act='quick-note'], [data-act='quick-tag'], [data-act='launch-err']")) {
+        dismissMenusOutside();
       }
     });
+    // Popover keyboard: ↑/↓ move between its controls (not inside a text field), Tab past the last
+    // (Shift+Tab before the first) closes it and hands focus back to its trigger, and focus moving
+    // to anything outside (but its own trigger, whose click toggles it) dismisses it like an outside
+    // click. A null relatedTarget (a re-rendered list, a click on blank space, the window losing
+    // focus) is not a dismissal: the outside-click handler above covers real clicks.
+    $$(".popover").forEach((pop) => {
+      pop.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !pop.classList.contains("open")) return;
+        const items = focusablesIn(pop);
+        if (e.key === "Tab") {
+          const atEdge = e.shiftKey ? (e.target === pop || e.target === items[0]) : (!items.length || e.target === items[items.length - 1]);
+          if (atEdge) { e.preventDefault(); e.stopPropagation(); closeAllMenus(); }
+          return;
+        }
+        if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length
+          && !e.target.closest("textarea, select, input:not([type=checkbox]):not([type=radio])")) {
+          e.preventDefault();
+          const i = items.indexOf(e.target);
+          const dir = e.key === "ArrowDown" ? 1 : -1;
+          const next = i < 0 ? items[dir > 0 ? 0 : items.length - 1] : items[(i + dir + items.length) % items.length];
+          next.focus({ preventScroll: true });
+          next.scrollIntoView?.({ block: "nearest" });
+        }
+      });
+      // After a pointer press moved focus out: once the press's click has run (whatever its handler
+      // did, stopPropagation included), close the popover if it is still open and focus is neither
+      // in it nor on its trigger / opener (a click that re-opened it for another row leaves focus on
+      // that new trigger or inside it).
+      let pendingPressCheck = false;
+      const closeIfFocusLeft = () => {
+        pendingPressCheck = false;
+        if (!pop.classList.contains("open")) return;
+        const act = document.activeElement;
+        if (act && act !== document.body && pop.contains(act)) return;
+        if (act && [state.popTrigger, state.menuReturnFocus].some((t) => t && t.contains?.(act))) return;
+        closeAllMenus();
+      };
+      pop.addEventListener("focusout", (e) => {
+        const to = e.relatedTarget;
+        if (!to || !pop.classList.contains("open") || pop.contains(to)) return;
+        // Its trigger (or the control that opened it, e.g. #btn-tabs-settings) toggles it on click.
+        if ([state.popTrigger, state.menuReturnFocus].some((t) => t && t.contains?.(to))) return;
+        // A pointer press moves focus on its mousedown (for touch, the compatibility mousedown after
+        // pointerup), before its click: closing (and saving a dirty quick note, whose refresh
+        // re-renders the list) here would detach the pressed row button before it gets its click.
+        // So the dismissal is deferred until after that click instead: a one-shot capture listener
+        // on window (it runs even when the target's own handler stops propagation, e.g. the 备注
+        // header eye) queues the check behind the click's handlers.
+        if (pointerHeld) {
+          if (pendingPressCheck) return;
+          pendingPressCheck = true;
+          window.addEventListener("click", () => { setTimeout(closeIfFocusLeft, 0); }, { capture: true, once: true });
+          return;
+        }
+        closeAllMenus();
+      });
+    });
+    // Menus (.rx-menu) raise a transparent shield: an outside press or right-click only closes the
+    // menu (it never reaches the row or button underneath), the wheel closes it too.
+    const shield = $("#menu-shield");
+    shield.addEventListener("pointerdown", (e) => { e.preventDefault(); closeAllMenus(); });
+    shield.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); closeAllMenus(); });
+    shield.addEventListener("wheel", () => closeAllMenus(), { passive: true });
+    window.addEventListener("resize", () => { if ($(".rx-menu.open, .popover.open")) closeAllMenus(); });
+    // Scrolling the list closes menus / popovers, but not a layout clamp: when the content gets
+    // shorter while the list is scrolled to its end (the batch bar's 72px bottom room going away
+    // because opening a menu on an unselected row cleared the selection, a poll removing a row ...)
+    // the browser pulls scrollTop back to the new maximum and fires a scroll nobody made. Such a
+    // scroll only ever moves up and lands exactly on the new end; a user scroll up leaves the end.
+    const listScroll = $("#pv-windows .table-scroll");
+    let listScrollTop = listScroll ? listScroll.scrollTop : 0;
+    listScroll?.addEventListener("scroll", () => {
+      const top = listScroll.scrollTop;
+      const prev = listScrollTop;
+      listScrollTop = top;
+      const atEnd = top >= listScroll.scrollHeight - listScroll.clientHeight - 1;
+      if (top < prev && atEnd) return; // layout clamp, not a user scroll
+      if ($(".rx-menu.open, .popover.open")) dismissMenusOutside();
+    }, { passive: true });
+    document.addEventListener("keydown", handleMenuKeydown, true);
+    // Hover inside a menu: the hovered item becomes the keyboard cursor (no double highlight). With
+    // no submenu open, a .ctx-row opens its submenu at once (P0-7a). While one is open, hovering
+    // another parent-level item switches (or closes) it only once the pointer settles there
+    // (menu-aim, see SWITCH_REST_MS), so a path into the submenu across the rows below keeps it.
+    const MENU_ITEM_SEL = ".ctx-top-btn, .ctx-item, .ctx-color-dot";
+    $$(".rx-menu").forEach((menu) => {
+      let intentItem = null; // the parent-level item a pending switch would open (or close for)
+      let intentAt = 0; // when that switch started waiting
+      let pressItem = null; // the item the current mouse press began on
+      let pressBlocked = false; // that press came too soon after a hover switch it did not wait for
+      // Where (and since when) the pointer has stayed within SWITCH_JITTER_PX.
+      let restRef = null;
+      let lastPos = null; // the latest pointer position
+      // The open row: whether the pointer settled on it (a rest / click switched to it, or it rested
+      // there SWITCH_SETTLE_MS) rather than merely passing over it (opened at once on the way to
+      // another row), and where the pointer left it. Only a row the pointer settled on is protected
+      // by the aim: passing over a row on the way to another one never holds that one back.
+      let openRef = null;
+      let openSettled = false;
+      let overOpen = false;
+      let lastOver = null;
+      let aimFrom = null; // where the pointer left the open row it had settled on (the aim's apex)
+      // The last hover switch between submenus: { sub, t, x, y, unseen }. unseen: the pointer moved
+      // on within SWITCH_REACT_MS of it (see SUB_CONFIRM_REST_MS). Cleared once it no longer matters.
+      let switched = null;
+      const noteOpened = (chosen) => {
+        openRef = $(".ctx-row.sub-open", menu);
+        openSettled = chosen;
+        overOpen = Boolean(openRef);
+        lastOver = lastPos;
+        aimFrom = null;
+        if (restRef && openRef) restRef.row = openRef; // a rest that began just before it opened counts
+      };
+      // The pointer rested SUB_CONFIRM_REST_MS inside the submenu of an unseen switch: it has been
+      // seen, its clicks count again.
+      const confirmSwitched = (now) => {
+        if (switched?.unseen && restRef && restRef.inSub === switched.sub && now - restRef.t >= SUB_CONFIRM_REST_MS) switched = null;
+      };
+      const track = (e) => {
+        const now = performance.now();
+        const openRow = $(".ctx-row.sub-open", menu);
+        if (openRow !== openRef) {
+          openRef = openRow; openSettled = false; overOpen = false; lastOver = null; aimFrom = null;
+        }
+        if (switched && !(openRow && switched.sub.parentElement === openRow)) switched = null;
+        confirmSwitched(now);
+        // The pointer rested on the open row (or its submenu) until this move: it settled there.
+        if (openRow && restRef && restRef.row === openRow && now - restRef.t >= SWITCH_SETTLE_MS) openSettled = true;
+        lastPos = { x: e.clientX, y: e.clientY };
+        if (switched && !switched.unseen && Math.hypot(e.clientX - switched.x, e.clientY - switched.y) > SWITCH_JITTER_PX) {
+          // Moving on right after the switch: a move planned before the new submenu appeared.
+          if (now - switched.t < SWITCH_REACT_MS) switched.unseen = true;
+          else switched = null;
+        }
+        if (!restRef || Math.hypot(e.clientX - restRef.x, e.clientY - restRef.y) > SWITCH_JITTER_PX) {
+          const el = e.target instanceof Element ? e.target : null;
+          restRef = { x: e.clientX, y: e.clientY, t: now, row: el ? el.closest(".ctx-row") : null, inSub: el ? el.closest(".ctx-submenu") : null };
+        }
+        if (openRow && e.target instanceof Element && openRow.contains(e.target)) {
+          overOpen = true;
+          lastOver = lastPos;
+          aimFrom = null;
+        } else if (overOpen) {
+          overOpen = false;
+          aimFrom = openSettled ? lastOver : null;
+        }
+      };
+      const applyHover = (it) => {
+        const row = it.parentElement?.classList.contains("ctx-row") ? it.parentElement : null;
+        if (row) { if (!row.classList.contains("sub-open")) openSubmenu(row); }
+        else closeSubmenus(menu);
+      };
+      const dropIntent = () => {
+        cancelSubIntent();
+        intentItem = null;
+      };
+      // A pending switch, judged every SWITCH_CHECK_MS: it happens when the pointer (still on the
+      // item) rested SWITCH_REST_MS (the aim's grace while it is heading for the open submenu), or
+      // after SWITCH_MAX_MS.
+      const judgeIntent = () => {
+        subIntentTimer = 0;
+        const it = intentItem;
+        if (!it || !menu.classList.contains("open") || !it.isConnected || !it.matches(":hover")) return dropIntent();
+        const now = performance.now();
+        const prevRow = $(".ctx-row.sub-open", menu);
+        const aim = aimAtSubmenu(prevRow, aimFrom, lastPos);
+        const need = aim === "deep" ? SWITCH_DEEP_REST_MS : aim ? SWITCH_AIMED_REST_MS : SWITCH_REST_MS;
+        const rested = !restRef || now - restRef.t >= need;
+        if (rested || now - intentAt >= SWITCH_MAX_MS) {
+          dropIntent();
+          applyHover(it);
+          noteOpened(true);
+          // Only a switch away from a path toward the open submenu is watched: a deliberate move
+          // to a sibling (no aim) chose it.
+          const row = $(".ctx-row.sub-open", menu);
+          const sub = row && row !== prevRow ? $(":scope > .ctx-submenu", row) : null;
+          switched = sub && prevRow && lastPos && aim ? { sub, t: now, x: lastPos.x, y: lastPos.y, unseen: false } : null;
+          return;
+        }
+        subIntentTimer = setTimeout(judgeIntent, SWITCH_CHECK_MS);
+      };
+      menu.addEventListener("mouseover", (e) => {
+        const it = e.target.closest(MENU_ITEM_SEL);
+        if (!it || !menu.contains(it)) return;
+        // Boundary events come before the move's own mousemove: judge on this position.
+        track(e);
+        if (it !== state.menuKbdItem) {
+          $$(".is-focus", menu).forEach((x) => x.classList.remove("is-focus"));
+          state.menuKbdItem = it.disabled ? null : it;
+        }
+        // Between the item and its own icon / label: nothing new to judge.
+        if (e.relatedTarget && it.contains(e.relatedTarget)) return;
+        const openRow = $(".ctx-row.sub-open", menu);
+        const row = it.parentElement?.classList.contains("ctx-row") ? it.parentElement : null;
+        if (it.closest(".ctx-submenu") || !openRow || row === openRow) {
+          dropIntent();
+          if (!it.closest(".ctx-submenu") && !openRow) { applyHover(it); noteOpened(false); }
+          return;
+        }
+        // Another parent-level item while a submenu is open: wait for the pointer to settle there
+        // before switching.
+        if (intentItem !== it) {
+          intentItem = it;
+          intentAt = performance.now();
+        }
+        cancelSubIntent();
+        subIntentTimer = setTimeout(judgeIntent, SWITCH_CHECK_MS);
+      });
+      menu.addEventListener("mousemove", track);
+      menu.addEventListener("mouseleave", () => { dropIntent(); restRef = null; aimFrom = null; overOpen = false; });
+      // A press on an item never takes DOM focus off the menu (Chrome focuses a clicked <button>):
+      // a focused parent item would keep its submenu shown through :focus-within beside the hovered
+      // one. The click itself still fires.
+      menu.addEventListener("mousedown", (e) => {
+        pressItem = e.target.closest(MENU_ITEM_SEL);
+        pressBlocked = false;
+        if (pressItem) e.preventDefault();
+        // A press in the submenu of an unseen switch counts only after a rest there.
+        if (pressItem && switched?.unseen) {
+          confirmSwitched(performance.now());
+          if (switched?.unseen && switched.sub.contains(pressItem)) pressBlocked = true;
+        }
+      });
+      // A mouse click on a submenu item needs a press on that same item, in a submenu that has
+      // been open for SUB_CLICK_GUARD_MS and (after a hover switch the pointer did not wait for)
+      // been rested in (keyboard activation, detail 0, is not affected).
+      menu.addEventListener("click", (e) => {
+        const it = e.target.closest(MENU_ITEM_SEL);
+        const sub = it?.closest(".ctx-submenu");
+        const pressed = pressItem;
+        const blocked = pressBlocked;
+        pressItem = null;
+        pressBlocked = false;
+        // A click on another parent-level item is a decision: its submenu opens at once.
+        const prow = it && !sub && it.parentElement?.classList.contains("ctx-row") ? it.parentElement : null;
+        if (prow && e.detail && pressed === it && !it.disabled && !prow.classList.contains("sub-open")) {
+          dropIntent();
+          applyHover(it);
+          noteOpened(true);
+          return;
+        }
+        if (!sub || !e.detail) return;
+        const fresh = performance.now() - (subOpenedAt.get(sub) || 0) < SUB_CLICK_GUARD_MS;
+        if (pressed !== it || fresh || blocked) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    });
+    commitQuickNote = () => savePopNote();
     document.addEventListener("contextmenu", (e) => {
       if (!e.target.closest("input, textarea, pre, code, tr[data-row-id]")) e.preventDefault();
     });
@@ -2907,7 +6277,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     // Shell navigation
     $("#btn-brand-home").onclick = () => switchNav("windows");
     $("#btn-sidebar-toggle").onclick = () => applySidebarCollapsed(!$("#sidebar").classList.contains("collapsed"));
-    $("#btn-new-profile").onclick = () => openEditor(null);
+    $("#btn-new-profile").onclick = (e) => openEditor(null, null, "basic", e.currentTarget);
     $("#btn-banner-kernels").onclick = () => switchNav("kernels");
     $("#btn-health-check").onclick = () => openSettingsModal("engine");
     $("#btn-engine-diag").onclick = () => openSettingsModal("engine");
@@ -2916,8 +6286,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#btn-top-legacy").onclick = importLegacyWorkspace;
     $("#btn-nav-legacy").onclick = importLegacyWorkspace;
     $("#btn-cmd-palette").onclick = openCommandPalette;
-    $("#btn-top-refresh").onclick = () => refreshAll(false);
-    $("#btn-tb-refresh").onclick = () => refreshAll(false);
+    $("#btn-top-refresh").onclick = (e) => manualRefresh(e.currentTarget);
+    $("#btn-tb-refresh").onclick = (e) => manualRefresh(e.currentTarget);
     $("#btn-goto-cdp").onclick = () => switchNav("cdp");
     $("#btn-test-all-proxy").onclick = testAllProxies;
 
@@ -2938,6 +6308,25 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       state.lastStorageErrAt = now;
       toast("本地配置保存失败：" + asStr(ev.detail?.message, "存储空间不足"), "err");
     });
+    // Secrets vault (account passwords, 2FA secrets, proxy passwords in the engine's encrypted
+    // store): its notices as toasts; once it is read, views that show accounts / pool entries
+    // are drawn again with the secrets back in memory.
+    window.addEventListener("kameleo:vault", (ev) => {
+      const d = ev.detail || {};
+      const msg = asStr(d.message).trim();
+      if (d.level === "ready" || d.level === "changed" || d.level === "state") {
+        // Secrets came back (or another page changed some), or the vault went away: pages that show
+        // accounts / pool entries (and their "not loaded" notes) are drawn again; an open inspector too.
+        renderVaultNotes();
+        refillRefreshFields();
+        if (state.loaded) renderSecondaryDynamic();
+        const inspAcct = state.inspId && (A.getExtras().accounts || []).some((a) => a && a.profileId === state.inspId);
+        if (inspAcct && $("#drawer-inspector")?.classList.contains("open")) openInspector(state.inspId);
+        return;
+      }
+      if (!msg) return;
+      toast(msg, d.level === "err" ? "err" : d.level === "migrated" || d.level === "restored" ? "ok" : "warn");
+    });
 
     $("#btn-theme-toggle").onclick = () => {
       const seq = ["light", "dim", "dark"];
@@ -2954,10 +6343,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       closeAllMenus();
       const cur = $("#flt-folder").value || ALL_FOLDER;
       $("#pop-ws-list").innerHTML = [ALL_FOLDER, ...state.folders].map((f) => `
-        <button class="ctx-item" data-pick-ws="${esc(f)}" style="${cur === f ? "color:var(--brand);font-weight:600" : ""}">
-          <span>${f === ALL_FOLDER ? "全部项目" : esc(f)}</span>${cur === f ? `<span class="ctx-chev">✓</span>` : ""}
+        <button class="ctx-item" data-pick-ws="${esc(f)}" style="${cur === f ? "color:var(--brand);font-weight:600" : ""}"${cur === f ? ` aria-current="true"` : ""}>
+          <span>${f === ALL_FOLDER ? "全部项目" : esc(f)}</span>${cur === f ? `<span class="ctx-chev">${CHECK_SM_SVG}</span>` : ""}
         </button>`).join("");
-      placeFloating(pop, $("#btn-ws-switcher"), true);
+      openPopover(pop, $("#btn-ws-switcher"), { alignRight: true, focus: $("#pop-ws-list [aria-current]") });
     };
     $("#pop-ws-list").addEventListener("click", (e) => {
       const b = e.target.closest("[data-pick-ws]");
@@ -2987,6 +6376,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         ? (A.getExtras().savedViews || []).find((v) => v.id === state.activeTab.slice(5))?.filters || null
         : null;
       renderSavedViewTabs(); renderWindowsTable();
+      // The bin is read now and then while another tab is shown: opening it reads it again (quietly,
+      // like a poll), which also asks an engine that answered 404 once whether it has a bin now.
+      if (state.activeTab === "recycle") refreshAll(true, true);
     });
 
     $("#btn-tabs-settings").onclick = (e) => { e.stopPropagation(); $("#btn-col-settings").click(); };
@@ -2997,8 +6389,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       openActionModal("标签管理", `
         <div id="ma-tag-list" style="display:flex;flex-wrap:wrap;gap:7px">
           ${allTagNames.map((name) => {
-            const col = safeCssColor(tagColor(name), TAG_PALETTE[0]);
-            return `<span class="rx-tag"><span class="rx-tag-dot" style="background:${esc(col)}"></span>${esc(name)} <button type="button" class="tab-close-x" data-del-gtag="${esc(name)}" title="删除标签" style="border:none;background:transparent;cursor:pointer;padding:0">×</button></span>`;
+            const col = uiColor(tagColor(name), DEFAULT_TAG_COLOR);
+            return `<span class="rx-tag"><span class="rx-tag-dot${colorClasses(col)}" style="background-color:${esc(col)}"></span>${esc(name)} <button type="button" class="tab-close-x" data-del-gtag="${esc(name)}" aria-label="删除标签" data-tip="删除标签" style="border:none;background:transparent;cursor:pointer;padding:0">×</button></span>`;
           }).join("") || `<span style="font-size:12px;color:var(--text-4)">暂无标签</span>`}
         </div>
         <div class="field" style="margin-top:8px"><label>新增全局标签</label><input id="ma-new-gtag" class="input" placeholder="输入标签名..." /></div>
@@ -3019,24 +6411,27 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         if (!delBtn) return;
         const tagName = delBtn.dataset.delGtag;
         const affected = state.profiles.filter((p) => safeTagsList(p).includes(tagName));
-        if (affected.length && !confirm(`标签「${tagName}」已绑定到 ${affected.length} 个窗口，确认删除该全局标签并从停止态窗口移除？`)) {
+        if (affected.length && !confirm(`标签「${tagName}」已绑定到 ${affected.length} 个窗口，确认删除该全局标签并从这些窗口中移除？`)) {
           return;
         }
         safeDel(ex.tagColors, tagName);
         A.saveExtras();
         let okCnt = 0;
         let failCnt = 0;
+        let firstErr = "";
+        // Running windows included: only {tags} is sent, which the engine accepts while they run.
         for (const p of affected) {
           try {
-            await A.patchProfileQuick(p.id, { tags: safeTagsList(p).filter((t) => t !== tagName) });
+            await A.patchProfileQuick(p.id, (full) => ({ tags: tagsOfProfile(full).filter((t) => t !== tagName) }));
             okCnt++;
-          } catch {
+          } catch (err) {
             failCnt++;
+            if (!firstErr) firstErr = asStr(err?.message, "未知错误");
           }
         }
         if (affected.length) await refreshAll(true);
         else renderWindowsTable();
-        toast(failCnt ? `已移除标签「${tagName}」（${okCnt} 个窗口已更新，${failCnt} 个运行中跳过）` : `已删除标签「${tagName}」`, failCnt ? "warn" : "ok");
+        toast(failCnt ? `已移除标签「${tagName}」：成功 ${okCnt} 个，失败 ${failCnt} 个（${firstErr}）` : `已删除标签「${tagName}」`, failCnt ? "warn" : "ok");
         if ($("#modal-action").classList.contains("open")) openTagManagerModal();
       };
     };
@@ -3065,11 +6460,80 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#qp-browser").onchange = () => syncQuickPrefsCompat("browser");
 
     $("#btn-quick-create").onclick = quickCreateWindow;
+    // The default proxy's password is a vault secret: the dialog shows the rest of the string and an
+    // always-empty password field. Blank keeps the saved password of the same endpoint, and of an
+    // endpoint that only differs in port (same protocol, host and account); any other change of an
+    // endpoint with an account that had a password asks for it again (a second 保存 saves without
+    // one); an endpoint without an account needs none.
+    // Its refresh URL is a vault secret too: a masked field holding the saved one (or, not loaded yet,
+    // empty: left so, it is kept); a [refresh URL] typed into the string goes there.
+    const QP_HINT_OK = "密码和刷新 URL 单独保存在引擎加密存储中，浏览器本地只保存协议、账号、主机和端口。";
+    const qpCarryOk = (fromEp, toEp) => {
+      const a = A.parseProxyStringDetailed(asStr(fromEp));
+      const b = A.parseProxyStringDetailed(asStr(toEp));
+      return a.ok && b.ok && a.value.scheme === b.value.scheme && asLow(a.value.host) === asLow(b.value.host)
+        && asStr(a.value.username) === asStr(b.value.username);
+    };
+    const renderQuickPrefsPwHint = () => {
+      const qp = A.getExtras().quickPrefs || {};
+      const endpoint = asStr(qp.proxy).trim();
+      const typedRaw = asStr($("#qp-proxy").value).trim();
+      const typed = typedRaw ? A.splitProxyPassword(typedRaw) : { text: "", password: "" };
+      const pending = A.quickProxyPending();
+      const lost = A.quickProxyLost();
+      const saved = Boolean(endpoint) && Boolean(asStr(qp.proxyPassword));
+      let ph = "无密码可留空";
+      let msg = QP_HINT_OK;
+      let warn = false;
+      if (!typed.text) {
+        if (pending && !endpoint) {
+          msg = "加密存储暂不可用，旧版保存的默认代理未载入：在能读取之前，快速创建会中止（不会创建直连窗口）。";
+          warn = true;
+        }
+      } else if (typed.password) {
+        ph = "代理字符串中已含密码";
+      } else if (typed.text === endpoint) {
+        if (saved) ph = "已保存（留空则沿用）";
+        else if (pending) {
+          ph = "已保存，暂未载入（留空则沿用）";
+          msg = "加密存储暂不可用，已保存的代理密码未载入：在能读取之前，快速创建会中止（不会创建直连窗口）；也可在此重新填写密码。";
+          warn = true;
+        } else if (lost) {
+          ph = "已保存的密码已丢失，请重新填写";
+          msg = "引擎加密存储中已找不到此代理保存的密码（可能已被删除或存储被重置）：请重新填写，否则快速创建会中止。";
+          warn = true;
+        }
+      } else if (A.quickProxyHadPassword()) {
+        const typedDet = A.parseProxyStringDetailed(typed.text);
+        if (saved && qpCarryOk(endpoint, typed.text)) {
+          ph = "仅端口变更：留空则沿用原密码";
+        } else if (typedDet.ok && !typedDet.value.username) {
+          // No account: one 保存 saves it without a password (nothing to ask again).
+          ph = "新端点无账号，无需密码";
+          msg = "新端点无账号：保存后不再使用原密码。";
+        } else {
+          ph = "端点已更改：请重新填写密码";
+          msg = saved
+            ? "协议、主机或账号已更改，原密码不会带到新端点：请填写新端点的密码（新端点无需密码时留空，并再次点击保存）。"
+            : "原密码尚未载入，无法带到新端点：请填写新端点的密码（新端点无需密码时留空，并再次点击保存）。";
+          warn = true;
+        }
+      }
+      $("#qp-proxy-pw").placeholder = ph;
+      const hint = $("#qp-proxy-hint");
+      hint.textContent = msg;
+      hint.classList.toggle("is-warn", warn);
+    };
+    $("#qp-proxy").addEventListener("input", () => { state.qpPwAck = ""; renderQuickPrefsPwHint(); });
     $("#btn-quick-prefs").onclick = () => {
       const qp = A.getExtras().quickPrefs || {};
       $("#qp-os").value = qp.os || "windows"; $("#qp-browser").value = qp.browser || "chrome";
-      $("#qp-folder").value = qp.folder || "Default"; $("#qp-prefix").value = qp.prefix || "Quick";
+      $("#qp-folder").value = resolveFolderPref(qp.folder); $("#qp-prefix").value = qp.prefix || "Quick";
       $("#qp-proxy").value = qp.proxy || ""; $("#qp-auto-open").checked = Boolean(qp.autoOpen);
+      $("#qp-proxy-pw").value = "";
+      fillRefreshField($("#qp-proxy-refresh"), $("#btn-qp-toggle-refresh"), asStr(qp.proxyRefreshUrl), A.quickRefreshPending(), "动态代理专用，静态代理留空");
+      state.qpPwAck = "";
+      renderQuickPrefsPwHint();
       syncQuickPrefsCompat("os");
       openMask("#modal-quick-prefs");
     };
@@ -3083,19 +6547,57 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         return toast("Safari 仅支持 macOS 系统，请重新选择", "err");
       }
       const rawPx = $("#qp-proxy").value.trim();
+      const typedPw = $("#qp-proxy-pw").value;
+      const typedRef = $("#qp-proxy-refresh").value.trim();
+      const prev = A.getExtras().quickPrefs || {};
+      let proxy = "";
+      let proxyPassword = "";
+      let proxyRefreshUrl = "";
+      let carried = false;
       if (rawPx) {
         const det = A.parseProxyStringDetailed(rawPx);
         if (!det.ok) {
           $("#qp-proxy").focus();
           return toast("默认代理格式无效（拒绝静默降级直连）：" + det.error, "err");
         }
+        // A password typed into the string moves to the vault field. A blank field keeps the saved
+        // password when the endpoint is unchanged, or only its port differs; any other endpoint
+        // change of a proxy that had a password asks again (never a silent drop).
+        const sp = A.splitProxyPassword(rawPx);
+        const prevEp = asStr(prev.proxy).trim();
+        proxy = sp.text;
+        // A [refresh URL] in the string wins over the field. (An empty field while the saved one is
+        // not loaded keeps it for the same endpoint: the vault fills it in.)
+        proxyRefreshUrl = sp.refreshUrl || typedRef;
+        if (typedPw || sp.password) proxyPassword = typedPw || sp.password;
+        else if (proxy === prevEp) proxyPassword = asStr(prev.proxyPassword);
+        else if (A.quickProxyHadPassword()) {
+          const prevPw = asStr(prev.proxyPassword);
+          if (prevPw && qpCarryOk(prevEp, proxy)) {
+            proxyPassword = prevPw;
+            carried = true;
+          } else if (det.value.username && state.qpPwAck !== proxy) {
+            state.qpPwAck = proxy;
+            renderQuickPrefsPwHint();
+            $("#qp-proxy-pw").focus();
+            return toast(prevPw
+              ? "默认代理的协议、主机或账号已更改，原密码不会带到新端点：请填写新端点的密码；确认无需密码请再次点击保存"
+              : "原密码尚未载入，无法带到新的代理端点：请填写新端点的密码；确认无需密码请再次点击保存", "warn");
+          }
+        }
       }
       A.getExtras().quickPrefs = {
         os, browser,
-        folder: $("#qp-folder").value.trim() || "Default", prefix: $("#qp-prefix").value.trim() || "Quick",
-        proxy: rawPx, autoOpen: $("#qp-auto-open").checked,
+        folder: $("#qp-folder").value.trim() || defaultFolderName(), prefix: $("#qp-prefix").value.trim() || "Quick",
+        proxy, proxyPassword, proxyRefreshUrl, autoOpen: $("#qp-auto-open").checked,
+        pwSlot: prev.pwSlot, // this browser's vault slot (adapter makes one if missing)
       };
-      A.saveExtras(); closeMask("#modal-quick-prefs"); toast("已保存快速创建偏好");
+      $("#qp-proxy").value = proxy;
+      $("#qp-proxy-pw").value = "";
+      $("#qp-proxy-refresh").value = "";
+      state.qpPwAck = "";
+      A.saveExtras(); closeMask("#modal-quick-prefs");
+      toast(carried ? "已保存快速创建偏好（仅端口变更，已沿用原代理密码）" : "已保存快速创建偏好");
     };
 
     // Search & filter
@@ -3136,7 +6638,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       e.stopPropagation();
       const pop = $("#pop-columns");
       if (pop.classList.contains("open")) return closeAllMenus();
-      closeAllMenus(); renderColumnConfigPopover(); placeFloating(pop, $("#btn-col-settings"), true);
+      closeAllMenus(); renderColumnConfigPopover();
+      openPopover(pop, $("#btn-col-settings"), { alignRight: true, focus: $("#pop-columns [data-density].primary") });
     };
     $("#pop-columns").addEventListener("click", (e) => {
       const d = e.target.closest("[data-density]");
@@ -3145,7 +6648,16 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (mv) {
         const [i, delta] = mv.dataset.colMove.split(":").map(Number);
         const cols = A.getExtras().columns;
-        if (i + delta >= 0 && i + delta < cols.length) { [cols[i], cols[i + delta]] = [cols[i + delta], cols[i]]; A.saveExtras(); renderColumnConfigPopover(); renderWindowsTable(); }
+        if (i + delta >= 0 && i + delta < cols.length) {
+          const hadFocus = document.activeElement === mv;
+          [cols[i], cols[i + delta]] = [cols[i + delta], cols[i]]; A.saveExtras(); renderColumnConfigPopover(); renderWindowsTable();
+          // The list re-renders: keep the keyboard on the moved column's same arrow (or its other one).
+          if (hadFocus) {
+            const j = i + delta;
+            const next = [$(`#col-cfg-list [data-col-move="${j}:${delta}"]`), $(`#col-cfg-list [data-col-move="${j}:${-delta}"]`)].find((b) => b && !b.disabled);
+            next?.focus({ preventScroll: true });
+          }
+        }
       }
     });
     $("#pop-columns").addEventListener("change", (e) => {
@@ -3161,28 +6673,143 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
 
     // Recycle Banner
-    $("#btn-recycle-restore-all").onclick = async () => {
-      let ok = 0, fail = 0, firstErr = "";
-      for (const p of [...state.recycleBin]) {
-        try { await A.restoreFromRecycle(p.id); ok++; }
-        catch (err) { fail++; if (!firstErr) firstErr = err.message; }
+    // Both run once at a time (state.recycleBusy disables them, re-rendered by refreshAll).
+    const RECYCLE_BTNS = ["#btn-recycle-restore-all", "#btn-recycle-empty", "#btn-recycle-empty-older"];
+    // purge: the windows that left the bin without coming back to the list were purged by fn; what
+    // the UI kept for them goes too (forgetPurgedWindows). A failed re-read keeps the bin as it was,
+    // so nothing is dropped on a guess.
+    const recycleBulk = async (fn, { purge = false } = {}) => {
+      if (state.recycleBusy || !state.recycleBin.length) return;
+      state.recycleBusy = true;
+      RECYCLE_BTNS.forEach((s) => { $(s).disabled = true; });
+      const before = purge ? state.recycleBin.map((r) => asLow(r.id)) : [];
+      try { await fn(); } finally {
+        state.recycleBusy = false;
+        await refreshAll(true);
+        if (purge) {
+          const still = new Set([...state.recycleBin, ...state.profiles].map((r) => asLow(r.id)));
+          forgetPurgedWindows(before.filter((id) => !still.has(id)));
+        }
       }
-      if (ok && !fail) toast(`已恢复全部 ${ok} 个快照`);
-      else if (ok && fail) toast(`已恢复 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-      else if (fail) toast(`恢复失败 (${fail} 个)：${firstErr}`, "err");
-      await refreshAll(true);
     };
+    const emptyResultToast = (res, days = null) => {
+      const n = Number(res?.purged) || 0;
+      const later = res?.cleanupPending ? "，部分文件稍后清理" : ""; // one toast per action
+      if (days === null) toast((n ? `已清空回收站（彻底删除 ${n} 个窗口）` : "回收站已清空") + later, "warn");
+      else if (!days) toast((n ? `已清空回收站（彻底删除 ${n} 个窗口）` : "回收站已清空") + later, "warn");
+      else toast((n ? `已彻底删除 ${n} 个 ${days} 天前删除的窗口` : `没有 ${days} 天前删除的窗口`) + later, "warn");
+    };
+    $("#btn-recycle-restore-all").onclick = () => recycleBulk(async () => {
+      await restoreRecycleItems(state.recycleBin.map((p) => p.id), { refresh: false });
+    });
     $("#btn-recycle-empty").onclick = async () => {
-      if (!confirm("确认清空回收站快照？")) return;
-      await A.emptyRecycleBin(); toast("回收站已清空", "warn"); await refreshAll(true);
+      if (state.recycleBusy || !state.recycleBin.length) return;
+      const n = state.recycleBin.length;
+      if (!(await confirmDialog({ title: "清空回收站", message: `确认彻底删除回收站中的全部 ${n} 个窗口？\n它们的配置、Cookie、缓存和扩展数据将被永久删除，无法恢复。`, okText: "清空", danger: true, enterConfirms: false })).ok) return;
+      await recycleBulk(async () => {
+        try { emptyResultToast(await A.emptyRecycleBin()); }
+        catch (err) { toast(`清空失败：${shortErr(err.message)}`, "err"); }
+      }, { purge: true });
+    };
+    // 清空 N 天前: what was deleted N or more days ago (the engine's olderThanDays), with a live count.
+    $("#btn-recycle-empty-older").onclick = () => {
+      if (state.recycleBusy || !state.recycleBin.length) return;
+      const countOlder = (days) => {
+        const cutoff = Date.now() - days * 86400000;
+        return state.recycleBin.filter((r) => {
+          const t = Date.parse(asStr(r.deletedAt));
+          return Number.isFinite(t) && t <= cutoff;
+        }).length;
+      };
+      const readDays = () => {
+        const v = asStr($("#ma-days")?.value).trim();
+        return /^\d{1,5}$/.test(v) ? Number(v) : null;
+      };
+      const syncPreview = () => {
+        const days = readDays();
+        const pv = $("#ma-days-preview");
+        const okBtn = $("#btn-ma-confirm");
+        const inp = $("#ma-days");
+        if (days === null) {
+          pv.textContent = "请输入 0 或更大的整数天数";
+          pv.classList.add("is-err");
+          inp?.classList.add("is-invalid");
+          inp?.setAttribute("aria-invalid", "true");
+          okBtn.disabled = true;
+          return;
+        }
+        const n = countOlder(days);
+        pv.classList.remove("is-err");
+        inp?.classList.remove("is-invalid");
+        inp?.removeAttribute("aria-invalid");
+        // 0 days = everything in the bin, said as such (not "N 个删除的窗口").
+        pv.textContent = n
+          ? (days ? `将彻底删除 ${n} 个 ${days} 天前（含）删除的窗口，无法恢复。` : `将彻底删除回收站中的全部 ${n} 个窗口，无法恢复。`)
+          : `没有 ${days} 天前删除的窗口。`;
+        okBtn.disabled = n === 0;
+      };
+      openActionModal("清空较早删除的窗口", `
+        <div class="field">
+          <label for="ma-days">删除时间早于（天）</label>
+          <input id="ma-days" class="input mono" type="number" min="0" max="36500" step="1" inputmode="numeric" value="30" />
+        </div>
+        <p class="ma-hint" id="ma-days-preview" role="status"></p>`, async () => {
+        const days = readDays();
+        if (days === null) return;
+        closeMask("#modal-action");
+        await recycleBulk(async () => {
+          try { emptyResultToast(await A.emptyRecycleBin(days), days); }
+          catch (err) { toast(`清空失败：${shortErr(err.message)}`, "err"); }
+        }, { purge: true });
+      }, { okText: "彻底删除", danger: true, enterSubmits: false });
+      $("#ma-body").oninput = syncPreview;
+      syncPreview();
     };
 
-    // Table Hover Tooltips (Roxy Black Floating Cards)
-    $(".table-scroll")?.addEventListener("scroll", hideTooltip, { passive: true });
+    // Tooltips: the rich chain-node card (delegated on the tbody) and simple [data-tip] tips
+    // (delegated on the document). Both hide at once on scroll (any element, capture), wheel,
+    // pointer press, Escape and resize, so a tip never lingers over moved content (T4).
+    const hideAllTips = () => hideTooltip();
+    $(".table-scroll")?.addEventListener("scroll", hideAllTips, { passive: true });
+    window.addEventListener("scroll", hideAllTips, true);
+    window.addEventListener("resize", hideAllTips);
+    document.addEventListener("wheel", hideAllTips, { capture: true, passive: true });
+    document.addEventListener("pointerdown", hideAllTips, true);
+    document.addEventListener("pointerover", (e) => {
+      const a = e.target?.closest?.("[data-tip]");
+      if (!a || a === state.tipAnchor) return;
+      hideSmallTip();
+      if (a.closest("[data-hover-node]")) return; // the rich card owns chain nodes
+      // While a menu / popover is open, only its own items get tips (nothing pops over it from outside).
+      const openOverlays = $$(".rx-menu.open, .popover.open");
+      if (openOverlays.length && !openOverlays.some((o) => o.contains(a))) return;
+      state.tipAnchor = a;
+      const d = Number(a.dataset.tipDelay);
+      state.tipTimer = setTimeout(() => {
+        if (state.tipAnchor === a && a.isConnected) showSmallTip(a);
+      }, Number.isFinite(d) && d >= 0 ? d : SMALL_TIP_DELAY);
+    });
+    document.addEventListener("pointerout", (e) => {
+      const a = state.tipAnchor;
+      if (a && (e.target === a || a.contains(e.target)) && !(e.relatedTarget && a.contains(e.relatedTarget))) hideSmallTip();
+    });
+    // Collapsed rail: keyboard focus (Tab) shows the same right-hand label tip at once.
+    $("#sidebar")?.addEventListener("focusin", (e) => {
+      const a = e.target?.closest?.("[data-tip]");
+      if (!a || !$("#sidebar").classList.contains("collapsed") || !a.matches(":focus-visible")) return;
+      if ($(".rx-menu.open, .popover.open")) return;
+      clearTimeout(state.tipTimer);
+      state.tipAnchor = a;
+      showSmallTip(a);
+    });
+    $("#sidebar")?.addEventListener("focusout", (e) => {
+      if (state.tipAnchor && e.target === state.tipAnchor) hideSmallTip();
+    });
+
     const tbody = $("#profiles-tbody");
     tbody.addEventListener("mouseover", async (e) => {
       const node = e.target.closest("[data-hover-node]");
-      if (!node || !node.isConnected) return;
+      if (!node || !node.isConnected || node === state.ttAnchor) return;
       const hoverSeq = ++state.ttHoverSeq;
       const idx = node.dataset.hoverNode.indexOf(":");
       const kind = node.dataset.hoverNode.slice(0, idx);
@@ -3190,83 +6817,203 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const p = state.profiles.find((x) => x.id === id);
       if (!p) return;
       if (kind === "proxy") {
-        const px = (p.proxy && typeof p.proxy === "object") ? p.proxy : {};
-        const pxScheme = asLow(px.scheme, "none");
-        const pxHost = asStr(px.host).trim();
-        const pxPort = asStr(px.port);
+        // Honest proxy card: a location only from a real detection, never guessed (proxyFlagState).
+        const st = proxyFlagState(p);
         const geo = getProfileGeo(p);
-        if (hasIncompleteProxy(p)) {
-          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc" style="color:#fca5a5">⚠ 代理配置不完整</span></div><div class="rx-tt-sub">端口或主机缺失，已启用 Fail-Closed 拦截</div>`);
-        } else if (!hasValidProxy(p)) {
-          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">Direct 本机直连</span></div><div class="rx-tt-sub">点击可配置或选用代理 IP</div>`);
+        const tip = proxyStateTip(p, st);
+        if (st.kind === "bad") {
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc rx-tt-warn">${esc(tip.addr)}</span></div><div class="rx-tt-sub">端口或主机缺失，已启用 Fail-Closed 拦截</div>`);
+        } else if (st.kind === "direct") {
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(tip.addr)}</span></div><div class="rx-tt-sub">点击可配置或选用代理 IP</div>`);
+        } else if (st.kind === "unknown") {
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(tip.addr)}</span></div><div class="rx-tt-sub${tip.warn ? " rx-tt-warn" : ""}">${esc(tip.note)}</div>`);
         } else {
-          const region = inferRegion(p);
-          const loc = geo ? `${esc(asStr(geo.countryCode))}/${esc(asStr(geo.city))}` : `${esc(pxScheme.toUpperCase())} 代理`;
-          const ipTxt = geo?.ip ? `IP: ${esc(asStr(geo.ip))}` : `${esc(pxHost)}:${esc(pxPort)}`;
-          const rel = fmtRelTime(geo?.checkedAt);
-          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${flagSvg(region, 16)} ${loc}</span><span class="rx-tt-time">${esc(rel)}</span></div><div class="rx-tt-sub">${ipTxt}</div>`);
+          const loc = esc(geoLabel(geo));
+          const ipTxt = geo?.ip ? `IP: ${esc(asStr(geo.ip))}` : "";
+          // A cached location stays (it was real), but a later failed test is said out loud.
+          const failTxt = tip.warn ? `<div class="rx-tt-div"></div><div class="rx-tt-sub rx-tt-warn">${esc(tip.note)}</div>` : "";
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${flagNodeHtml(st, 16)} ${loc}</span><span class="rx-tt-time">${esc(fmtRelTime(geo?.checkedAt))}</span></div>${ipTxt ? `<div class="rx-tt-sub">${ipTxt}</div>` : ""}${failTxt}`);
         }
       } else if (kind === "os") {
         const effScr = p.spoofing?.screen?.mode === "manual" ? p.spoofing.screen : p.fingerprint?.screen;
         const effRenderer = (p.spoofing?.webglMeta?.mode === "manual" && p.spoofing?.webglMeta?.renderer)
           ? p.spoofing.webglMeta.renderer
           : p.fingerprint?.webglMeta?.renderer;
-        showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(asStr(p.fingerprint?.os?.family, "windows"))} · ${esc(asStr(p.fingerprint?.browser?.product, "chrome"))} ${esc(asStr(p.fingerprint?.browser?.major))}</span></div><div class="rx-tt-sub">${esc(asStr(effScr?.width, "-"))}×${esc(asStr(effScr?.height, "-"))} · ${esc(asStr(effRenderer).slice(0, 36))}</div>`);
+        // Display names (Windows · Chrome 158), the screen, then the whole GPU string on its own
+        // lines (wraps at spaces, clamped to 2 lines with an ellipsis; never cut mid-word).
+        const gpu = asStr(effRenderer).trim();
+        showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(osName(p.fingerprint?.os?.family, "windows"))} · ${esc(browserName(p.fingerprint?.browser?.product, "chrome"))} ${esc(asStr(p.fingerprint?.browser?.major))}</span></div><div class="rx-tt-sub">屏幕 ${esc(asStr(effScr?.width, "-"))}×${esc(asStr(effScr?.height, "-"))}</div>${gpu ? `<div class="rx-tt-div"></div><div class="rx-tt-sub rx-tt-gpu">${esc(gpu)}</div>` : ""}`);
       } else if (kind === "acct") {
         const ac = (A.getExtras().accounts || []).find((a) => a.profileId === id);
         if (!ac) showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">未绑定平台账号</span></div><div class="rx-tt-sub">点击快速绑定账号或管理 Cookie</div>`);
         else {
           const t = ac.secret2fa ? await A.computeTotp(ac.secret2fa) : null;
           if (hoverSeq !== state.ttHoverSeq || !node.isConnected) return;
-          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">🔑 ${esc(asStr(ac.platform))}</span><span class="rx-tt-time">${t ? `2FA: ${esc(t.code)}` : ""}</span></div><div class="rx-tt-sub">${esc(asStr(ac.username))}</div>`);
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${KEY_SVG}${esc(asStr(ac.platform))}</span><span class="rx-tt-time">${t ? `2FA: ${esc(t.code)}` : ""}</span></div><div class="rx-tt-sub">${esc(asStr(ac.username))}</div>`);
         }
       }
     });
     tbody.addEventListener("mouseout", (e) => {
-      if (e.target.closest("[data-hover-node]") && !e.relatedTarget?.closest?.("[data-hover-node]")) hideTooltip();
+      const node = e.target.closest("[data-hover-node]");
+      if (node && !(e.relatedTarget && node.contains(e.relatedTarget))) hideRichTooltip();
+    });
+
+    // Shift+click extends a range: keep the browser from also extending a text selection.
+    // preventDefault also keeps focus where it was (the anchor row), so move it to the clicked row, as
+    // a plain click does: keyboard steps then continue from the row the user clicked.
+    tbody.addEventListener("mousedown", (e) => {
+      if (!e.shiftKey) return;
+      const tr = e.target.closest("tr[data-row-id]");
+      if (!tr || e.target.closest("input, textarea")) return;
+      e.preventDefault();
+      if (!e.target.closest(ROW_SELECT_IGNORE)) tr.focus({ preventScroll: true });
+    });
+    // The focus ring is for keyboard use only (Roxy shows none): tbody.kbd-nav is set by table
+    // navigation keys and Tab, and cleared by any pointer press, so a held Shift or a click never
+    // lights a row up.
+    document.addEventListener("pointerdown", () => tbody.classList.remove("kbd-nav"), true);
+    document.addEventListener("keydown", (e) => { if (e.key === "Tab") tbody.classList.add("kbd-nav"); }, true);
+    // Roving tabindex follows focus (mouse or keyboard).
+    tbody.addEventListener("focusin", (e) => {
+      const tr = e.target.closest("tr[data-row-id]");
+      if (!tr || tr.dataset.rowId === state.focusRowId) return;
+      state.focusRowId = tr.dataset.rowId;
+      syncRowSelectedClasses();
     });
 
     // Table Clicks, Double-Click Rename, Right-Click Context Menu
     tbody.addEventListener("click", async (e) => {
       const cb = e.target.closest(".row-cb");
       if (cb) {
-        const idx = Number(cb.dataset.idx);
-        const rows = $$(".row-cb", tbody);
-        if (e.shiftKey && state.lastCheckedIdx >= 0 && state.lastCheckedIdx !== idx) {
-          for (let i = Math.min(state.lastCheckedIdx, idx); i <= Math.max(state.lastCheckedIdx, idx); i++) {
-            rows[i].checked = cb.checked;
-            if (cb.checked) state.selected.add(rows[i].dataset.id); else state.selected.delete(rows[i].dataset.id);
-          }
+        // Checkbox toggles its row (native); Shift+click applies the new state to the range from the
+        // anchor: checking extends the selection (Explorer), unchecking clears just the rows from the
+        // anchor to here and keeps everything else, and the anchor stays where it was (Gmail).
+        const id = cb.dataset.id;
+        const ranged = e.shiftKey && state.anchorId && state.anchorId !== id
+          && (cb.checked ? extendRange(id, true) : clearRange(id));
+        if (ranged) {
+          // anchor stays at the start of the range
         } else {
-          if (cb.checked) state.selected.add(cb.dataset.id); else state.selected.delete(cb.dataset.id);
+          if (cb.checked) state.selected.add(id); else state.selected.delete(id);
+          setAnchor(id);
         }
-        state.lastCheckedIdx = idx;
-        syncRowSelectedClasses(); renderBatchBar(); syncCbAll(rows.map((r) => ({ id: r.dataset.id })));
+        afterSelectionChange();
         return;
       }
 
       const actEl = e.target.closest("[data-act]");
-      if (!actEl) return;
+      if (!actEl) {
+        // A click on a plain part of a row toggles its selection (Roxy). Interactive children and
+        // double-clicks (rename) never do (T14).
+        const tr = e.target.closest("tr[data-row-id]");
+        if (!tr || e.detail > 1) return;
+        if (e.target.closest(ROW_SELECT_IGNORE)) return;
+        rowClickSelect(tr.dataset.rowId, e.shiftKey);
+        return;
+      }
       const act = actEl.dataset.act, id = actEl.dataset.id || "";
       if (state.activeTab === "recycle" && !["restore", "ctx", "copy-id"].includes(act)) return;
-      if (act === "proxy-menu") { e.stopPropagation(); openProxyQuickMenu(actEl, id); }
-      else if (act === "acct-menu") { e.stopPropagation(); openAccountQuickMenu(actEl, id); }
+      if (act === "proxy-menu") { e.stopPropagation(); openProxyQuickMenu(actEl, id, e.detail === 0); }
+      else if (act === "acct-menu") { e.stopPropagation(); openAccountQuickMenu(actEl, id, e.detail === 0); }
       else if (act === "start") await startProf(id);
       else if (act === "stop") await stopProf(id);
-      else if (act === "edit") await openEditor(id);
+      else if (act === "launch-err") { e.stopPropagation(); openLaunchErrPopover(actEl, id); }
+      else if (act === "edit") await openEditor(id, null, "basic", actEl);
       else if (act === "inspect") await openInspector(id);
       else if (act === "copy-id") copyText(id, "窗口 ID");
-      else if (act === "test-proxy") await testOneProxy(id);
+      else if (act === "test-proxy") await testOneProxy(id); // a direct row answers with the warn toast 该窗口未绑定代理 IP
       else if (act === "auto") showAutoModal(id);
-      else if (act === "ctx") openContextMenu(e, id);
+      else if (act === "ctx") openContextMenu(e, id, actEl);
       else if (act === "quick-note") { e.stopPropagation(); openQuickNote(id, actEl); }
       else if (act === "quick-tag") { e.stopPropagation(); openQuickTag(id, actEl); }
-      else if (act === "restore") { try { await A.restoreFromRecycle(id); toast("已按快照重建窗口"); await refreshAll(true); } catch (err) { toast("恢复失败: " + err.message, "err"); } }
+      else if (act === "restore") await restoreRecycleItems([id]);
       else if (act === "filter-proj") {
         $("#flt-folder").value = actEl.dataset.val;
         resetToAllWindowsTab();
         renderShellStatus();
         renderWindowsTable();
+      }
+    });
+
+    // Keyboard on a focused row: ↑/↓ (Shift extends), Home/End, Space toggles, Enter edits,
+    // Ctrl/⌘+A selects the page. Escape is left to the global handler (menus, masks, selection).
+    // Nothing here acts while a drawer, modal, menu or popover is open: focus can stay on the row
+    // behind it (opening one does not move focus yet), and the table must not change underneath.
+    tbody.addEventListener("keydown", (e) => {
+      if ($(".drawer-mask.open, .rx-menu.open, .popover.open")) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a" && !e.target.closest("input:not([type=checkbox]), textarea, select")) {
+        if (!state.pageIds.length) return;
+        e.preventDefault();
+        state.pageIds.forEach((x) => state.selected.add(x));
+        afterSelectionChange();
+        return;
+      }
+      // Arrow keys on a row checkbox move to the next / previous row's checkbox (Shift extends the
+      // selection, as on a row); Space stays the checkbox's own toggle.
+      const rcb = e.target.closest?.(".row-cb");
+      if (rcb && (e.key === "ArrowDown" || e.key === "ArrowUp" || ((e.key === "Home" || e.key === "End") && !mod))) {
+        const ctr = rcb.closest("tr[data-row-id]");
+        const crows = $$("tr[data-row-id]", tbody);
+        const ci = crows.indexOf(ctr);
+        if (ci < 0) return;
+        e.preventDefault();
+        const t = e.key === "Home" ? crows[0] : e.key === "End" ? crows[crows.length - 1] : crows[ci + (e.key === "ArrowDown" ? 1 : -1)];
+        if (!t) return;
+        if (e.shiftKey) {
+          if (!state.anchorId || !state.pageIds.includes(state.anchorId)) setAnchor(ctr.dataset.rowId);
+          extendRange(t.dataset.rowId, true);
+          afterSelectionChange();
+        }
+        state.focusRowId = t.dataset.rowId;
+        syncRowSelectedClasses();
+        const tcb = $(".row-cb", t);
+        (tcb || t).focus({ preventScroll: true });
+        t.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      const tr = e.target;
+      if (!(tr instanceof HTMLTableRowElement) || !tr.dataset.rowId || tr.parentElement !== tbody) return;
+      const rows = $$("tr[data-row-id]", tbody);
+      const i = rows.indexOf(tr);
+      const id = tr.dataset.rowId;
+      // Real keyboard use of the table: from here on the focused row shows its ring (until a pointer press).
+      if (ROW_NAV_KEYS.has(e.key)) tbody.classList.add("kbd-nav");
+      const focusRow = (t) => {
+        if (!t) return;
+        state.focusRowId = t.dataset.rowId;
+        syncRowSelectedClasses();
+        t.focus({ preventScroll: true });
+        t.scrollIntoView({ block: "nearest" });
+      };
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const t = rows[i + (e.key === "ArrowDown" ? 1 : -1)];
+        if (!t) return;
+        if (e.shiftKey) {
+          if (!state.anchorId || !state.pageIds.includes(state.anchorId)) setAnchor(id);
+          extendRange(t.dataset.rowId, true);
+          afterSelectionChange();
+        }
+        focusRow(t);
+      } else if ((e.key === "Home" || e.key === "End") && !mod) {
+        e.preventDefault();
+        const t = e.key === "Home" ? rows[0] : rows[rows.length - 1];
+        // Shift+Home / Shift+End extend the selection from the anchor to the first / last row.
+        if (t && e.shiftKey) {
+          if (!state.anchorId || !state.pageIds.includes(state.anchorId)) setAnchor(id);
+          extendRange(t.dataset.rowId, true);
+          afterSelectionChange();
+        }
+        focusRow(t);
+      } else if (e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
+        setAnchor(id);
+        afterSelectionChange();
+      } else if (e.key === "Enter" && !mod) {
+        e.preventDefault();
+        if (state.activeTab !== "recycle") openEditor(id);
       }
     });
 
@@ -3277,6 +7024,38 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     tbody.addEventListener("contextmenu", (e) => {
       const tr = e.target.closest("tr[data-row-id]");
       if (tr) openContextMenu(e, tr.dataset.rowId);
+    });
+
+    // Empty-state actions (清除筛选 / 创建窗口 / 快速创建 / 重试)
+    $("#profiles-empty").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-act]");
+      if (!b) return;
+      const act = b.dataset.act;
+      // 清除筛选 / 重试 replace the empty state they sit in: the focus they had goes to the list's
+      // first row (or the new 重试 when the load still fails), never to <body>.
+      const refocus = () => {
+        const ae = document.activeElement;
+        if (ae && ae !== document.body && ae.isConnected && isShown(ae)) return;
+        const next = $("#profiles-empty [data-act='reload-list']") || $("#profiles-tbody tr[data-row-id]");
+        if (next && isShown(next)) { try { next.focus({ preventScroll: true }); } catch {} }
+      };
+      if (act === "clear-filters") { clearListFilters(); refocus(); }
+      else if (act === "empty-create") openEditor(null);
+      else if (act === "empty-quick") quickCreateWindow();
+      else if (act === "reload-list") manualRefresh(b).finally(refocus);
+    });
+
+    // Launch-error popover actions
+    $("#pop-launch-err").addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-lea]");
+      if (!b) return;
+      const id = state.launchErrId;
+      const act = b.dataset.lea;
+      closeAllMenus();
+      if (!id) return;
+      if (act === "edit-proxy") openEditProxyDrawer(id);
+      else if (act === "test-proxy") await testOneProxy(id);
+      else if (act === "retry") await startProf(id);
     });
 
     // Proxy Quick Menu Actions
@@ -3291,17 +7070,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "refresh") await refreshDynamicProxyForProfile(id);
       else if (act === "edit") openEditProxyDrawer(id);
       else if (act === "pick") openPickPoolProxyModal([id]);
-      else if (act === "delete") {
-        try {
-          await A.patchProfileQuick(id, { proxy: { scheme: "none", host: "", port: 0, username: "", password: "", useLocalTunnel: true, webrtcSocks5Udp: true, quicSocks5Udp: true } });
-          A.cacheProxyGeo(id, null);
-          safeDel(state.proxyLatency, id);
-          safeDel(A.getExtras().proxyMeta, id);
-          A.saveExtras();
-          toast("已删除代理 IP，切换为直连");
-          await refreshAll(true);
-        } catch (err) { toast("删除代理失败: " + err.message, "err"); }
-      }
+      else if (act === "delete") await unbindProxies([id]);
     });
 
     // Account Quick Menu Actions
@@ -3317,22 +7086,36 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "add") openAddAccountModal(id);
       else if (act === "copy-user" && ac) copyText(ac.username, "登录账号");
       else if (act === "copy-2fa" && ac) {
+        if (!(await accountSecretReady(ac.id, "secret2fa", "2FA 密钥"))) return;
         const t = await A.computeTotp(ac.secret2fa);
         if (!t.valid) return toast("2FA 密钥无效：" + (t.error || "无法生成验证码"), "err");
         copyText(t.code, "2FA 验证码");
       }
       else if (act === "cookies") await openCookiesModal(id);
-      else if (act === "unbind" && ac) { ac.profileId = ""; A.saveExtras(); toast("已解绑平台账号"); renderWindowsTable(); }
+      else if (act === "unbind" && ac) {
+        // The same confirm as the row menu's 解绑平台账号 (a stray click never unbinds).
+        const p = state.profiles.find((x) => x.id === id);
+        const r = await confirmDialog({ title: "解绑平台账号", message: `确认解除窗口「${asStr(p?.name, "Profile")}」与平台账号「${`${asStr(ac.platform)} ${asStr(ac.username)}`.trim()}」的绑定？\n账号本身不会删除，可随时重新绑定。`, okText: "解绑", danger: false });
+        if (!r.ok) return;
+        ac.profileId = ""; A.saveExtras(); toast("已解绑平台账号"); renderWindowsTable();
+      }
     });
 
-    // Row Context Menu Actions + 8 Color Dots
+    // Row Context Menu Actions + colour labels. state.ctxIds = the right-clicked row, or every
+    // selected row when the menu was opened on a multi-selection (batch-capable items only).
+    const countToast = (ok, fail, firstErr, doneMsg, failMsg) => {
+      if (ok && !fail) toast(doneMsg);
+      else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
+      else if (fail) toast(`${failMsg} (${fail} 个)：${firstErr}`, "err");
+    };
     $("#ctx-menu").addEventListener("click", async (e) => {
       const colorBtn = e.target.closest("[data-set-wcolor]");
       if (colorBtn && state.ctxId) {
         const col = safeCssColor(colorBtn.dataset.setWcolor, "");
+        const ids = state.ctxIds.length ? state.ctxIds.slice() : [state.ctxId];
         const ex = A.getExtras();
         ex.windowColors = ex.windowColors || Object.create(null);
-        if (col) safeSet(ex.windowColors, state.ctxId, col); else safeDel(ex.windowColors, state.ctxId);
+        ids.forEach((x) => { if (col) safeSet(ex.windowColors, x, col); else safeDel(ex.windowColors, x); });
         A.saveExtras();
         closeAllMenus();
         renderWindowsTable();
@@ -3342,14 +7125,80 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const btn = e.target.closest("[data-ctx]");
       if (!btn || btn.disabled) return;
       const id = state.ctxId, act = btn.dataset.ctx;
+      const ids = state.ctxIds.length > 1 ? state.ctxIds.slice() : (id ? [id] : []);
+      const multi = ids.length > 1;
       closeAllMenus();
       if (!id) return;
       if (state.activeTab === "recycle" && !["restore", "purge", "copy-id"].includes(act)) return;
       const p = state.profiles.find((x) => x.id === id) || state.recycleBin.find((x) => x.id === id);
       if (!p) return;
+      const rowAnchor = (sel) => $(`#profiles-tbody tr[data-row-id="${CSS.escape(id)}"] ${sel}`) || $(`#profiles-tbody tr[data-row-id="${CSS.escape(id)}"]`) || { x: 400, y: 200 };
 
-      if (act === "quick-note") openQuickNote(id, $(`tr[data-row-id="${CSS.escape(id)}"]`) || { x: 400, y: 200 });
-      else if (act === "quick-tag") openQuickTag(id, $(`tr[data-row-id="${CSS.escape(id)}"]`) || { x: 400, y: 200 });
+      if (multi) {
+        // Batch path: the same actions (and confirmations) as the batch bar where one exists.
+        const targets = ids.map((x) => state.profiles.find((q) => q.id === x)).filter(Boolean);
+        if (act === "quick-note") return runBatchAction("note", ids);
+        if (act === "quick-tag") return runBatchAction("tag", ids);
+        if (act === "move-folder") return runBatchAction("folder", ids);
+        if (act === "add-sync") return runBatchAction("sync", ids);
+        if (act === "pick-proxy") return runBatchAction("proxy", ids);
+        if (act === "delete") return runBatchAction("delete", ids);
+        if (act === "restore" || act === "purge") return runBatchAction(act, ids);
+        if (act === "toggle-run") {
+          const stopped = targets.filter((t) => t.status?.state !== "Running").map((t) => t.id);
+          return runBatchAction(stopped.length ? "start" : "stop", stopped.length ? stopped : ids);
+        }
+        if (act === "fav") {
+          const ex = A.getExtras();
+          const favs = new Set(ex.favorites || []);
+          const allFav = ids.every((x) => favs.has(x));
+          ids.forEach((x) => { if (allFav) favs.delete(x); else favs.add(x); });
+          ex.favorites = Array.from(favs);
+          A.saveExtras(); renderWindowsTable();
+          return toast(allFav ? `已取消收藏 ${ids.length} 个窗口` : `已收藏 ${ids.length} 个窗口`);
+        }
+        if (act === "test-proxy") {
+          const withPx = targets.filter(hasValidProxy);
+          if (!withPx.length) return toast("所选窗口均未绑定代理 IP", "warn");
+          const results = await runBoundedPool(withPx, 4, (t) => testOneProxy(t.id, true));
+          const okCnt = results.filter((r) => r?.ok).length;
+          const failCnt = results.filter((r) => r && !r.ok && !r.skipped && !r.stale).length;
+          return toast(`代理检测完成：成功 ${okCnt} / 失败 ${failCnt}`, failCnt ? "warn" : "ok");
+        }
+        if (act === "unbind-proxy") return unbindProxies(ids);
+        if (act === "upgrade-kernel") {
+          if (targets.every((t) => isRunLocked(t.id))) return runLockedToast(ids, "切换内核");
+          const r = await runBatchPatch(targets.map((t) => t.id), (x) => {
+            const t = targets.find((q) => q.id === x);
+            return { browserSettings: { ...(t?.browserSettings || {}), kernelId: "" } };
+          });
+          batchEditToast(r.ok, r.fail, r.locked, r.firstErr, `已将 ${r.ok} 个窗口切换为自动跟随最新内核`, "切换内核失败");
+          return refreshAll(true);
+        }
+        if (act === "unbind-acct") {
+          const ex = A.getExtras();
+          const set = new Set(ids.map((x) => asLow(x)));
+          const bound = (ex.accounts || []).filter((a) => a.profileId && set.has(asLow(a.profileId)));
+          if (!bound.length) return toast("所选窗口没有绑定平台账号", "warn");
+          const r = await confirmDialog({ title: "解绑平台账号", message: `确认解除所选 ${ids.length} 个窗口与 ${bound.length} 个平台账号的绑定？\n账号本身不会删除，可随时重新绑定。`, okText: "解绑", danger: false });
+          if (!r.ok) return;
+          bound.forEach((a) => { a.profileId = ""; });
+          A.saveExtras(); toast("已解绑所选窗口的平台账号"); return renderWindowsTable();
+        }
+        if (act === "clear-cookies") {
+          const r = await confirmDialog({ title: "清空 Cookies", message: `确认清空所选 ${ids.length} 个窗口的全部 Cookies？此操作不可撤销。`, okText: "清空", enterConfirms: false });
+          if (!r.ok) return;
+          let ok = 0, fail = 0, firstErr = "";
+          for (const x of ids) {
+            try { await A.clearCookies(x); ok++; } catch (err) { fail++; if (!firstErr) firstErr = err.message; }
+          }
+          return countToast(ok, fail, firstErr, `已清空 ${ok} 个窗口的 Cookies`, "清空失败");
+        }
+        return; // single-window items are disabled in a multi-selection menu
+      }
+
+      if (act === "quick-note") openQuickNote(id, rowAnchor('[data-act="quick-note"]'));
+      else if (act === "quick-tag") openQuickTag(id, rowAnchor('[data-act="quick-tag"]'));
       else if (act === "fav") toggleFav(id);
       else if (act === "edit") await openEditor(id);
       else if (act === "test-proxy") await testOneProxy(id);
@@ -3360,21 +7209,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         const formatted = A.formatProxyString(p.proxy);
         if (!formatted) return toast(hasIncompleteProxy(p) ? "代理配置不完整，无法生成连接串" : "当前为直连模式", "warn");
         copyText(formatted, "代理连接串");
-      } else if (act === "unbind-proxy") {
-        try {
-          await A.patchProfileQuick(id, { proxy: { scheme: "none", host: "", port: 0, username: "", password: "", useLocalTunnel: true, webrtcSocks5Udp: true, quicSocks5Udp: true } });
-          A.cacheProxyGeo(id, null);
-          safeDel(state.proxyLatency, id);
-          safeDel(A.getExtras().proxyMeta, id);
-          A.saveExtras();
-          toast("已删除代理 IP"); await refreshAll(true);
-        } catch (err) { toast("操作失败: " + err.message, "err"); }
-      } else if (act === "toggle-run") { if (p.status?.state === "Running") await stopProf(id); else await startProf(id); }
+      } else if (act === "unbind-proxy") await unbindProxies([id]);
+      else if (act === "toggle-run") { if (p.status?.state === "Running") await stopProf(id); else await startProf(id); }
       else if (act === "inspect") await openInspector(id);
       else if (act === "clone") {
         try { const c = await A.duplicateProfile(id); flashProfile(c.id); toast(`已克隆：${asStr(c.name)}`); await refreshAll(true); }
         catch (err) { toast("克隆失败: " + err.message, "err"); }
       } else if (act === "upgrade-kernel") {
+        if (isRunLocked(id)) return runLockedToast([id], "切换内核");
         try {
           const bs = { ...(p.browserSettings || {}), kernelId: "" };
           await A.patchProfileQuick(id, { browserSettings: bs });
@@ -3386,7 +7228,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         if (!ex.sync.selectedIds.includes(id)) ex.sync.selectedIds.push(id);
         A.saveExtras(); switchNav("sync"); toast(`已将「${asStr(p.name)}」加入多窗编排`);
       } else if (act === "clear-cookies") {
-        if (!confirm(`确认清空窗口「${asStr(p.name)}」的全部 Cookies？`)) return;
+        const r = await confirmDialog({ title: "清空 Cookies", message: `确认清空窗口「${asStr(p.name)}」的全部 Cookies？此操作不可撤销。`, okText: "清空", enterConfirms: false });
+        if (!r.ok) return;
         try { await A.clearCookies(id); toast("已清空窗口 Cookies"); }
         catch (err) { toast("清空失败: " + err.message, "err"); }
       } else if (act === "export") {
@@ -3397,27 +7240,35 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "add-acct") openAddAccountModal(id);
       else if (act === "unbind-acct") {
         const ex = A.getExtras();
-        (ex.accounts || []).forEach((a) => { if (a.profileId === id) a.profileId = ""; });
+        const bound = (ex.accounts || []).filter((a) => asLow(a.profileId) === asLow(id));
+        if (!bound.length) return;
+        const label = bound.slice(0, 2).map((a) => `${asStr(a.platform)} ${asStr(a.username)}`.trim()).join("、") + (bound.length > 2 ? ` 等 ${bound.length} 个` : "");
+        const r = await confirmDialog({ title: "解绑平台账号", message: `确认解除窗口「${asStr(p.name, "Profile")}」与平台账号「${label}」的绑定？\n账号本身不会删除，可随时重新绑定。`, okText: "解绑", danger: false });
+        if (!r.ok) return;
+        bound.forEach((a) => { a.profileId = ""; });
         A.saveExtras(); toast("已解绑平台账号"); renderWindowsTable();
       } else if (act === "cookies") await openCookiesModal(id);
       else if (act === "cdp") showAutoModal(id);
       else if (act === "move-folder") {
-        openActionModal("移动窗口到项目", `<div class="field"><label>目标项目</label><input id="ma-mv-f" class="input" list="folder-datalist" value="${esc(asStr(p.folder, "Default"))}" /></div>`, async () => {
+        // Running windows too: only {folder} is sent, which the engine accepts while it runs.
+        openActionModal("移动窗口到项目", `<div class="field"><label>目标项目</label><input id="ma-mv-f" class="input" list="folder-datalist" value="${esc(asStr(p.folder).trim() || defaultFolderName())}" /></div>`, async () => {
+          const f = $("#ma-mv-f").value.trim() || defaultFolderName();
           try {
-            await A.patchProfileQuick(id, { folder: $("#ma-mv-f").value.trim() || "Default" });
-            closeMask("#modal-action"); toast("已移到目标项目"); await refreshAll(true);
+            await A.patchProfileQuick(id, { folder: f });
+            closeMask("#modal-action"); toast(`已移到项目「${f}」`); await refreshAll(true);
           } catch (err) { toast("移动失败: " + err.message, "err"); }
         });
       } else if (act === "delete") await deleteProfiles([id]);
-      else if (act === "restore") { try { await A.restoreFromRecycle(id); toast("已恢复窗口"); await refreshAll(true); } catch (err) { toast("恢复失败: " + err.message, "err"); } }
-      else if (act === "purge") { if (!confirm("确认彻底移除该快照？")) return; await A.purgeFromRecycle(id); toast("已彻底移除", "warn"); await refreshAll(true); }
+      else if (act === "restore") await restoreRecycleItems([id]);
+      else if (act === "purge") await purgeRecycleItems([id]);
     });
 
     // Dedicated Edit Proxy Drawer Interactions (debounced smart input + Fail-Closed save + race guards)
     let epSmartTimer = null;
     let epLastSmartSig = "";
     let epLastSmartErr = "";
-    const applySmartEditProxy = (showErrorToast = false) => {
+    // clearOnOk: as in the editor (applySmartEditorProxy), a parsed paste leaves no password in the box.
+    const applySmartEditProxy = (showErrorToast = false, clearOnOk = false) => {
       const raw = $("#ep-smart-input").value.trim();
       const hint = $("#ep-smart-hint");
       if (!raw) {
@@ -3439,30 +7290,34 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (hint) { hint.textContent = ""; hint.classList.add("hidden"); }
       const parsed = det.value;
       const sig = `${parsed.scheme}|${parsed.host}|${parsed.port}|${parsed.username}|${parsed.password}|${parsed.refreshUrl}`;
+      clearFieldError($("#ep-host"));
       $("#ep-scheme").value = parsed.scheme;
       $("#ep-host").value = parsed.host;
       $("#ep-port").value = parsed.port;
       $("#ep-user").value = parsed.username;
       $("#ep-pass").value = parsed.password;
       if (parsed.refreshUrl) $("#ep-refresh-url").value = parsed.refreshUrl;
+      if (clearOnOk) $("#ep-smart-input").value = "";
       state.epIpVer = parsed.ipVersion || "ipv4";
       syncEditProxyUi(state.profiles.find((x) => x.id === $("#ep-profile-id").value));
       if (sig !== epLastSmartSig) {
         epLastSmartSig = sig;
-        toast(`✓ 智能识别：${parsed.scheme.toUpperCase()} ${parsed.host}:${parsed.port}`);
+        toast(`智能识别：${parsed.scheme.toUpperCase()} ${parsed.host}:${parsed.port}`);
       }
     };
-    $("#ep-smart-input").addEventListener("input", () => {
+    // A paste fires paste, then input (insertFromPaste): the input keeps the paste handling.
+    $("#ep-smart-input").addEventListener("input", (e) => {
       clearTimeout(epSmartTimer);
-      epSmartTimer = setTimeout(() => applySmartEditProxy(false), 350);
+      const pasted = e.inputType === "insertFromPaste";
+      epSmartTimer = setTimeout(() => applySmartEditProxy(pasted, pasted), pasted ? 20 : 350);
     });
     $("#ep-smart-input").addEventListener("paste", () => {
       clearTimeout(epSmartTimer);
-      epSmartTimer = setTimeout(() => applySmartEditProxy(true), 20);
+      epSmartTimer = setTimeout(() => applySmartEditProxy(true, true), 20);
     });
     $("#ep-smart-input").addEventListener("change", () => {
       clearTimeout(epSmartTimer);
-      applySmartEditProxy(true);
+      applySmartEditProxy(true, true);
     });
     $("#ep-ipver-group").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-ipver]");
@@ -3497,18 +7352,40 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         syncEditProxyUi(state.profiles.find((x) => x.id === $("#ep-profile-id").value));
       });
     });
-    $("#btn-ep-toggle-pass").onclick = () => { const inp = $("#ep-pass"); inp.type = inp.type === "password" ? "text" : "password"; };
-    $("#btn-ep-do-refresh").onclick = async () => {
-      const url = $("#ep-refresh-url").value.trim();
-      if (!url) return toast("请先填写动态代理刷新 URL", "warn");
-      await copyText(url, "刷新 URL");
-      $("#btn-ep-test").click();
+    $("#btn-ep-toggle-pass").onclick = (e) => {
+      const inp = $("#ep-pass");
+      inp.type = inp.type === "password" ? "text" : "password";
+      e.currentTarget.setAttribute("aria-pressed", String(inp.type === "text"));
     };
-    $("#btn-ep-test").onclick = async () => {
+    $("#btn-ep-do-refresh").onclick = async () => {
+      let url = $("#ep-refresh-url").value.trim();
+      const pid = $("#ep-profile-id").value;
+      if (!url && A.secretPending("pmeta", pid, "refreshUrl")) {
+        if (!(await refreshSecretReady("pmeta", pid, "复制刷新链接"))) return;
+        url = asStr(safeGet(A.getExtras().proxyMeta, pid, {})?.refreshUrl).trim();
+        refillRefreshFields();
+      }
+      if (!url) return toast("请先填写动态代理刷新 URL", "warn");
+      if (await copyText(url, "刷新链接", { quiet: true })) toast("已复制刷新链接：在浏览器中打开以更换 IP，然后点「点击检测代理 IP」查看新出口");
+    };
+    // Eye buttons of the (masked) refresh-URL fields.
+    [["#btn-ep-toggle-refresh", "#ep-refresh-url"], ["#btn-f-px-toggle-refresh", "#f-px-refresh-url"], ["#btn-qp-toggle-refresh", "#qp-proxy-refresh"]].forEach(([b, f]) => {
+      const btn = $(b);
+      if (!btn) return;
+      btn.onclick = (e) => {
+        const inp = $(f);
+        if (!inp) return;
+        inp.type = inp.type === "password" ? "text" : "password";
+        e.currentTarget.setAttribute("aria-pressed", String(inp.type === "text"));
+      };
+    });
+    $("#btn-ep-test").onclick = (e) => withBusy(e.currentTarget, runEpTest);
+    const runEpTest = async () => {
       const targetId = $("#ep-profile-id").value;
       const v = validateProxyFields($("#ep-scheme").value, $("#ep-host").value, $("#ep-port").value);
       if (!v.ok) {
-        $("#ep-test-out").textContent = "✕ " + v.error;
+        $("#ep-test-out").innerHTML = testResultHtml(false, v.error);
+        markProxyFieldError(v, { scheme: "ep-scheme", host: "ep-host", port: "ep-port" });
         return toast(v.error, "err");
       }
       const seq = ++state.epTestSeq;
@@ -3529,13 +7406,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
           state.epLastGeo = res.geo;
           state.epLastGeoKey = testKey;
           $("#btn-ep-sync-geo").classList.remove("hidden");
-          $("#ep-test-out").innerHTML = `✓ 出口 IP: <strong>${esc(asStr(res.geo.ip))}</strong> | ${esc(asStr(res.geo.countryCode))}/${esc(asStr(res.geo.city))} | ${esc(asStr(res.geo.timezone))} | <span class="lat-ok">${esc(asStr(res.geo.latencyMs))}ms</span>`;
+          $("#ep-test-out").innerHTML = `<span class="test-ok">连接成功</span> · 出口 IP: <strong>${esc(asStr(res.geo.ip))}</strong> | ${esc(asStr(res.geo.countryCode))}/${esc(asStr(res.geo.city))} | ${esc(asStr(res.geo.timezone))} | <span class="lat-ok">${esc(asStr(res.geo.latencyMs))}ms</span>`;
         } else {
-          $("#ep-test-out").textContent = `${res.ok ? "✓ " : "✕ "}${(res.steps || []).slice(-1)[0]?.detail || "连接失败"}`;
+          $("#ep-test-out").innerHTML = res.ok
+            ? testResultHtml(true, "已连通 · 未获取到出口地区（GeoIP 不可达）")
+            : testResultHtml(false, proxyFailText(proxyTestErrText(res)));
         }
       } catch (e) {
         if (seq !== state.epTestSeq || $("#ep-profile-id").value !== targetId) return;
-        $("#ep-test-out").textContent = "✕ " + e.message;
+        $("#ep-test-out").innerHTML = testResultHtml(false, proxyFailText(proxyErrReason(e?.message)));
       }
     };
     $("#btn-ep-sync-geo").onclick = () => {
@@ -3555,6 +7434,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const v = validateProxyFields($("#ep-scheme").value, $("#ep-host").value, $("#ep-port").value);
       if (!v.ok) {
         toast(v.error, "err");
+        markProxyFieldError(v, { scheme: "ep-scheme", host: "ep-host", port: "ep-port" });
         if (v.field === "host") $("#ep-host")?.focus();
         else if (v.field === "port") $("#ep-port")?.focus();
         return;
@@ -3566,10 +7446,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const prevPxSig = proxySig(existingProf?.proxy);
       const nextPxSig = proxySig(proxy);
       const proxyChanged = prevPxSig !== nextPxSig;
+      // Read now: a drawer closed while the save is in flight empties its refresh-URL field.
+      const refUrlTyped = $("#ep-refresh-url").value.trim();
 
       state.savingEditProxy = true;
       const epBtn = $("#btn-ep-save");
-      if (epBtn) epBtn.disabled = true;
+      setBtnBusy(epBtn, true); // keeps its focus when a save fails (re-entry: state.savingEditProxy)
+      let staleReset = false;
       try {
         const patch = { proxy };
         if (state.epSyncGeoFlag && state.epLastGeo && state.epLastGeoKey === nextPxSig) {
@@ -3583,6 +7466,12 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
             language: g.language || "en-US",
             languages: g.languages || "",
           };
+        } else if (proxyExitSig(existingProf?.proxy) !== proxyExitSig(proxy)) {
+          // A new exit without 同步出口 Geo: drop what the old exit set (U2), compared before the
+          // old geo cache is cleared below.
+          const full = await A.getProfile(id);
+          const sp = resetProxyDerivedSpoofing(full?.spoofing, getProfileGeo(existingProf || full));
+          if (sp) { patch.spoofing = sp; staleReset = true; }
         }
         await A.patchProfileQuick(id, patch);
         const ex = A.getExtras();
@@ -3599,46 +7488,78 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
             safeDel(state.proxyLatency, id);
           }
           const ipVer = v.host.includes(":") ? "ipv6" : (state.epIpVer || "ipv4");
-          safeSet(ex.proxyMeta, id, { ipVersion: ipVer, refreshUrl: $("#ep-refresh-url").value.trim() });
+          // (Left empty while the saved one is not loaded yet, it is kept: filled in from the vault.)
+          safeSet(ex.proxyMeta, id, { ipVersion: ipVer, refreshUrl: refUrlTyped });
         }
         A.saveExtras();
         flashProfile(id);
         if ($("#ep-profile-id").value === id) closeMask("#drawer-edit-proxy");
-        toast("代理 IP 配置已保存");
+        toast(staleReset ? `代理 IP 配置已保存；${STALE_GEO_NOTE}` : "代理 IP 配置已保存");
         await refreshAll(true);
       } catch (e) {
         toast("保存失败: " + e.message, "err");
       } finally {
         state.savingEditProxy = false;
+        setBtnBusy(epBtn, false);
         const curProf = state.profiles.find((x) => x.id === $("#ep-profile-id").value);
         if (epBtn) epBtn.disabled = Boolean(curProf?.status?.state === "Running");
       }
     };
 
     // Quick Note & Quick Tag Popovers
+    // Saves in flight (a double-click on 保存, Ctrl+Enter twice): the same text is saved once; the
+    // button is busy meanwhile. Saves of one window run in order (A.patchProfileQuick).
+    let noteSaving = 0;
+    const noteSaveBtn = $("#btn-pop-note-save");
     const savePopNote = async () => {
-      if (!state.popNoteId) return;
+      const id = state.popNoteId;
+      if (!id) return;
+      const notes = $("#pop-note-input").value;
+      if (noteSaving && notes === state.popNoteOrig) return;
+      const prevOrig = state.popNoteOrig;
+      state.popNoteOrig = notes; // an outside click right after this does not save twice
+      noteSaving++;
+      setBtnBusy(noteSaveBtn, true);
       try {
-        await A.patchProfileQuick(state.popNoteId, { notes: $("#pop-note-input").value });
-        closeAllMenus(); toast("备注已保存"); await refreshAll(true);
-      } catch (e) { toast("保存失败: " + e.message, "err"); }
+        await A.patchProfileQuick(id, { notes });
+        safeDel(state.popNoteDrafts, id);
+        if (state.popNoteId === id && $("#pop-note").classList.contains("open")) closeAllMenus();
+        toast("备注已保存"); await refreshAll(true);
+      } catch (e) {
+        if (state.popNoteId === id && $("#pop-note").classList.contains("open")) {
+          // Still editing: the text is unsaved again, so the next dismissal retries the save.
+          if (state.popNoteOrig === notes) state.popNoteOrig = prevOrig;
+          toast("保存失败: " + e.message, "err");
+        } else {
+          // Dismissed (outside click, scroll …) while saving: never lose the typed text. Keep it as a
+          // draft that reopening this window's note restores.
+          safeSet(state.popNoteDrafts, id, notes);
+          toast(`备注保存失败: ${e.message}（已保留草稿，重新打开备注可继续编辑）`, "err");
+        }
+      } finally {
+        noteSaving--;
+        if (!noteSaving) setBtnBusy(noteSaveBtn, false);
+      }
     };
-    $("#btn-pop-note-save").onclick = savePopNote;
-    $("#btn-pop-note-cancel").onclick = closeAllMenus;
+    $("#btn-pop-note-save").onclick = () => { if (!isBtnBusy(noteSaveBtn)) savePopNote(); };
+    $("#btn-pop-note-cancel").onclick = () => closeAllMenus({ discardNote: true });
     $("#pop-note-input").addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") savePopNote(); });
 
     $("#pop-tag").addEventListener("click", async (e) => {
       const t = e.target.closest("[data-toggle-tag]");
       if (t && state.popTagId) return await toggleTagOnProfile(state.popTagId, t.dataset.toggleTag);
       const sw = e.target.closest("[data-pick-color]");
-      if (sw) { state.popTagColor = safeCssColor(sw.dataset.pickColor, TAG_PALETTE[0]); $$("#pop-tag-colors .swatch").forEach((x) => x.classList.toggle("active", x === sw)); }
+      if (sw) {
+        state.popTagColor = safeCssColor(sw.dataset.pickColor, DEFAULT_TAG_COLOR);
+        $$("#pop-tag-colors .swatch").forEach((x) => { x.classList.toggle("active", x === sw); x.setAttribute("aria-pressed", String(x === sw)); });
+      }
     });
     const addPopTag = async () => {
       const name = $("#pop-tag-input").value.trim();
       if (!name || !state.popTagId) return;
       const ex = A.getExtras();
       ex.tagColors = ex.tagColors || Object.create(null);
-      safeSet(ex.tagColors, name, safeCssColor(state.popTagColor, TAG_PALETTE[0]));
+      safeSet(ex.tagColors, name, safeCssColor(state.popTagColor, DEFAULT_TAG_COLOR));
       A.saveExtras();
       $("#pop-tag-input").value = "";
       await addTagToProfile(state.popTagId, name);
@@ -3648,87 +7569,43 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
     // Bottom Floating Batch Action Bar (report actual success/failure counts!)
     $("#btn-batch-clear").onclick = () => { state.selected.clear(); renderWindowsTable(); };
+    // One batch run at a time: a double-click (or a click on another batch button meanwhile) does not
+    // start a second run; the bar shows aria-busy on the running button until it settles.
     $("#batch-bar").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-batch]");
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       const ids = Array.from(state.selected);
       if (!ids.length) return;
-      const act = btn.dataset.batch;
-      if (act === "start") {
-        let ok = 0, fail = 0;
-        for (const id of ids) { if (await startProf(id)) ok++; else fail++; }
-        if (ids.length > 1) toast(fail ? `批量打开完成：成功 ${ok} 个，失败 ${fail} 个` : `已批量打开 ${ok} 个窗口`, fail ? "warn" : "ok");
-      } else if (act === "stop") {
-        let ok = 0, fail = 0;
-        for (const id of ids) { if (await stopProf(id)) ok++; else fail++; }
-        if (ids.length > 1) toast(fail ? `批量关闭完成：成功 ${ok} 个，失败 ${fail} 个` : `已批量关闭 ${ok} 个窗口`, fail ? "warn" : "ok");
-      } else if (act === "proxy") openPickPoolProxyModal(ids);
-      else if (act === "tag") {
-        openActionModal(`批量打标签 (${ids.length} 个窗口)`, `<div class="field"><label>输入标签（逗号分隔）</label><input id="ma-btags" class="input" placeholder="美区主力, 重点" /></div>`, async () => {
-          const add = $("#ma-btags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-          if (!add.length) return toast("请输入至少一个标签", "warn");
-          let ok = 0, fail = 0, firstErr = "";
-          for (const id of ids) {
-            const p = state.profiles.find((x) => x.id === id);
-            try { await A.patchProfileQuick(id, { tags: Array.from(new Set([...safeTagsList(p), ...add])) }); ok++; }
-            catch (err) { fail++; if (!firstErr) firstErr = err.message; }
-          }
-          closeMask("#modal-action");
-          if (ok && !fail) toast(`已为 ${ok} 个窗口打标签`);
-          else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-          else toast(`批量打标签失败 (${fail} 个)：${firstErr}`, "err");
-          await refreshAll(true);
-        });
-      } else if (act === "folder") {
-        openActionModal(`批量移到项目 (${ids.length} 个窗口)`, `<div class="field"><label>目标项目</label><input id="ma-bfolder" class="input" list="folder-datalist" value="Default" /></div>`, async () => {
-          const f = $("#ma-bfolder").value.trim() || "Default";
-          let ok = 0, fail = 0, firstErr = "";
-          for (const id of ids) {
-            try { await A.patchProfileQuick(id, { folder: f }); ok++; }
-            catch (err) { fail++; if (!firstErr) firstErr = err.message; }
-          }
-          closeMask("#modal-action");
-          if (ok && !fail) toast(`已移动 ${ok} 个窗口至「${f}」`);
-          else if (ok && fail) toast(`成功移动 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-          else toast(`批量移动失败 (${fail} 个)：${firstErr}`, "err");
-          await refreshAll(true);
-        });
-      } else if (act === "note") {
-        openActionModal(`批量设置备注 (${ids.length} 个窗口)`, `<div class="field"><label>备注内容</label><textarea id="ma-bnote" class="input" rows="3"></textarea></div>`, async () => {
-          const n = $("#ma-bnote").value;
-          let ok = 0, fail = 0, firstErr = "";
-          for (const id of ids) {
-            try { await A.patchProfileQuick(id, { notes: n }); ok++; }
-            catch (err) { fail++; if (!firstErr) firstErr = err.message; }
-          }
-          closeMask("#modal-action");
-          if (ok && !fail) toast(`已为 ${ok} 个窗口设置备注`);
-          else if (ok && fail) toast(`成功 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-          else toast(`批量备注失败 (${fail} 个)：${firstErr}`, "err");
-          await refreshAll(true);
-        });
-      } else if (act === "sync") {
-        const ex = A.getExtras();
-        ex.sync = ex.sync || { selectedIds: [] };
-        ex.sync.selectedIds = Array.from(new Set([...ex.sync.selectedIds, ...ids]));
-        A.saveExtras(); switchNav("sync"); toast(`已将 ${ids.length} 窗加入多窗编排`);
-      } else if (act === "delete") await deleteProfiles(ids);
-      else if (act === "restore") {
-        let ok = 0, fail = 0, firstErr = "";
-        for (const id of ids) {
-          try { await A.restoreFromRecycle(id); ok++; state.selected.delete(id); }
-          catch (err) { fail++; if (!firstErr) firstErr = err.message; }
-        }
-        if (ok && !fail) toast(`已批量恢复 ${ok} 个窗口`);
-        else if (ok && fail) toast(`已恢复 ${ok} 个，失败 ${fail} 个（${firstErr}）`, "warn");
-        else toast(`批量恢复失败 (${fail} 个)：${firstErr}`, "err");
-        await refreshAll(true);
-      } else if (act === "purge") {
-        if (!confirm("确认彻底移除选中快照？")) return;
-        for (const id of ids) await A.purgeFromRecycle(id);
-        state.selected.clear(); toast("已彻底移除", "warn"); await refreshAll(true);
+      if (state.batchBusy) return;
+      state.batchBusy = true;
+      btn.setAttribute("aria-busy", "true");
+      $("#batch-bar").classList.add("is-busy");
+      // Where the selection started on this page: the keyboard's place if the bar goes away.
+      const pageIdx = state.pageIds.findIndex((x) => state.selected.has(x));
+      try {
+        await runBatchAction(btn.dataset.batch, ids);
+      } finally {
+        state.batchBusy = false;
+        btn.removeAttribute("aria-busy");
+        $("#batch-bar").classList.remove("is-busy");
+        focusRowAfterBatchBar(pageIdx);
       }
     });
+    // The bar closed under the focus (e.g. 删除 emptied the selection): focus goes to the row now at
+    // the selection's place (the nearest remaining one), not to <body>. Nothing moves while a
+    // dialog / menu is up or the focus is already somewhere else.
+    function focusRowAfterBatchBar(pageIdx) {
+      const bar = $("#batch-bar");
+      const ae = document.activeElement;
+      const lost = !ae || ae === document.body || (bar.contains(ae) && !bar.classList.contains("open"));
+      if (!lost || topOpenMask() || $(".rx-menu.open, .popover.open")) return;
+      const rows = $$("#profiles-tbody tr[data-row-id]");
+      if (!rows.length) return;
+      const tr = rows[Math.max(0, Math.min(rows.length - 1, pageIdx))];
+      state.focusRowId = tr.dataset.rowId;
+      syncRowSelectedClasses();
+      try { tr.focus({ preventScroll: true }); } catch {}
+    }
 
     // Pagination + Direct Jump Input (supports both Enter and change!)
     const applyPageJump = () => {
@@ -3737,7 +7614,16 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       state.page = target;
       renderWindowsTable();
     };
-    $("#pg-size").onchange = (e) => { state.pageSize = Number(e.target.value) || 20; state.page = 1; renderWindowsTable(); };
+    // Rows per page (Roxy 5/10/20/50/100/500), persisted in extras.pageSize (adapter sanitises it).
+    $("#pg-size").onchange = (e) => {
+      const n = Number(e.target.value);
+      state.pageSize = PAGE_SIZE_OPTIONS.includes(n) ? n : 20;
+      const ex = A.getExtras();
+      ex.pageSize = state.pageSize;
+      A.saveExtras();
+      state.page = 1;
+      renderWindowsTable();
+    };
     $("#pg-prev").onclick = () => { if (state.page > 1) { state.page--; renderWindowsTable(); } };
     $("#pg-next").onclick = () => {
       const maxP = Math.max(1, Math.ceil(getFilteredRows().length / state.pageSize));
@@ -3762,20 +7648,26 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (bp === "firefox" && os === "android") $("#f-browser-product").value = "chrome";
       syncKernelSelectionForBrowser();
       syncEditorSegRadios();
-      regenerateEditingFp().catch((e) => toast("指纹同步失败: " + e.message, "err"));
+      regenerateEditingFp().catch(fpSyncFailed);
     };
+    const fpSyncFailed = (e) => editorFailToast("指纹同步失败", e);
     const handleBrowserChanged = () => {
       const bp = $("#f-browser-product").value;
       if (bp === "safari") $("#f-os").value = "macos";
       else if (bp === "firefox" && $("#f-os").value === "android") $("#f-os").value = "windows";
       syncKernelSelectionForBrowser();
       syncEditorSegRadios();
-      regenerateEditingFp().catch((e) => toast("指纹同步失败: " + e.message, "err"));
+      regenerateEditingFp().catch(fpSyncFailed);
     };
 
     $("#f-os").onchange = handleOsChanged;
+    $("#f-timezone").addEventListener("change", hintEditorTimezone);
+    $("#f-timezone").addEventListener("blur", hintEditorTimezone);
     $("#f-browser-product").onchange = handleBrowserChanged;
-    $("#f-ua").addEventListener("input", () => { state.editingUaDirty = true; });
+    // Dirty only while the UA really differs from the one the editor wrote (D2): an untouched or
+    // restored UA follows the OS / browser on the next regenerate; a real edit is kept (P0-4b).
+    $("#f-ua").addEventListener("input", () => { state.editingUaDirty = $("#f-ua").value.trim() !== state.edUaBase; });
+    $("#f-webrtc-mode").addEventListener("change", syncWebrtcIpField);
     $("#f-browser-radios").addEventListener("click", (e) => {
       const b = e.target.closest("[data-bp]"); if (!b) return;
       $("#f-browser-product").value = b.dataset.bp;
@@ -3787,7 +7679,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       handleOsChanged();
     });
 
-    $("#btn-reroll-fp").onclick = () => regenerateEditingFp(false, { forceOverwriteUa: true }).catch((e) => toast("抽样失败: " + e.message, "err"));
+    $("#btn-reroll-fp").onclick = () => regenerateEditingFp(false, { forceOverwriteUa: true }).catch((e) => editorFailToast("抽样失败", e));
     $("#btn-save-profile").onclick = saveEditorProfile;
     const invalidateStaleEdGeo = () => {
       if (!state.lastProxyGeoKey) return;
@@ -3814,7 +7706,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
     let edSmartTimer = null;
     let edLastSmartErr = "";
-    const applySmartEditorProxy = (showErrorToast = false) => {
+    // clearOnOk (a paste, or leaving the box): once the string is parsed into the fields below, the
+    // box is emptied, so the password it holds is not left there in plain text (the 密码 field is
+    // masked). While typing (debounced) the box is kept: the string may not be finished yet.
+    const applySmartEditorProxy = (showErrorToast = false, clearOnOk = false) => {
       const raw = $("#f-px-smart").value.trim();
       const hint = $("#f-px-smart-hint");
       if (!raw) {
@@ -3834,34 +7729,49 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       edLastSmartErr = "";
       if (hint) { hint.textContent = ""; hint.classList.add("hidden"); }
       const parsed = det.value;
+      clearFieldError($("#f-px-host"));
       $("#f-px-scheme").value = parsed.scheme; $("#f-px-host").value = parsed.host; $("#f-px-port").value = parsed.port;
       $("#f-px-user").value = parsed.username; $("#f-px-pass").value = parsed.password;
       if (parsed.refreshUrl) $("#f-px-refresh-url").value = parsed.refreshUrl;
+      if (clearOnOk) $("#f-px-smart").value = "";
       updateFirefoxProxyWarning(); renderFingerprintOverview();
     };
-    $("#f-px-smart").addEventListener("input", () => {
+    // A paste fires paste, then input (insertFromPaste): the input keeps the paste handling.
+    $("#f-px-smart").addEventListener("input", (e) => {
       clearTimeout(edSmartTimer);
-      edSmartTimer = setTimeout(() => applySmartEditorProxy(false), 350);
+      const pasted = e.inputType === "insertFromPaste";
+      edSmartTimer = setTimeout(() => applySmartEditorProxy(pasted, pasted), pasted ? 20 : 350);
     });
     $("#f-px-smart").addEventListener("paste", () => {
       clearTimeout(edSmartTimer);
-      edSmartTimer = setTimeout(() => applySmartEditorProxy(true), 20);
+      edSmartTimer = setTimeout(() => applySmartEditorProxy(true, true), 20);
     });
     $("#f-px-smart").addEventListener("change", () => {
       clearTimeout(edSmartTimer);
-      applySmartEditorProxy(true);
+      applySmartEditorProxy(true, true);
     });
-    $("#f-px-pool-pick").onchange = (e) => {
-      const px = (A.getExtras().proxyPool || []).find((x) => x.id === e.target.value);
+    $("#f-px-pool-pick").onchange = async (e) => {
+      const sel = e.target;
+      const pickId = sel.value;
+      const openSeq = state.editorOpenSeq;
+      if (!(await poolSecretReady(pickId, "选用", true))) {
+        if (sel.value === pickId) sel.value = "";
+        return;
+      }
+      if (openSeq !== state.editorOpenSeq || sel.value !== pickId) return;
+      const px = (A.getExtras().proxyPool || []).find((x) => x.id === pickId);
       if (!px) return;
+      clearFieldError($("#f-px-host"));
       $("#f-px-scheme").value = px.scheme; $("#f-px-host").value = px.host; $("#f-px-port").value = px.port;
       $("#f-px-user").value = px.username || ""; $("#f-px-pass").value = px.password || ""; $("#f-px-refresh-url").value = px.refreshUrl || "";
       updateFirefoxProxyWarning(); renderFingerprintOverview();
     };
-    $("#btn-test-proxy").onclick = async () => {
+    $("#btn-test-proxy").onclick = (e) => withBusy(e.currentTarget, runEditorProxyTest);
+    const runEditorProxyTest = async () => {
       const v = validateProxyFields($("#f-px-scheme").value, $("#f-px-host").value, $("#f-px-port").value);
       if (!v.ok) {
-        $("#proxy-test-res").textContent = "✕ " + v.error;
+        $("#proxy-test-res").innerHTML = testResultHtml(false, v.error);
+        markProxyFieldError(v, { scheme: "f-px-scheme", host: "f-px-host", port: "f-px-port" });
         return toast(v.error, "err");
       }
       const seq = ++state.edTestSeq;
@@ -3882,14 +7792,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
           state.lastProxyGeo = res.geo;
           state.lastProxyGeoKey = testKey;
           $("#btn-sync-geoip").classList.remove("hidden");
-          $("#proxy-test-res").textContent = `✓ 出口 IP: ${res.geo.ip} | ${res.geo.country} ${res.geo.city} | 时区: ${res.geo.timezone} | 延迟: ${res.geo.latencyMs}ms`;
+          $("#proxy-test-res").innerHTML = testResultHtml(true, `出口 IP: ${asStr(res.geo.ip)} | ${asStr(res.geo.country)} ${asStr(res.geo.city)} | 时区: ${asStr(res.geo.timezone)} | 延迟: ${asStr(res.geo.latencyMs)}ms`);
         } else {
-          const last = (res.steps || []).slice(-1)[0];
-          $("#proxy-test-res").textContent = (res.ok ? "✓ " : "✕ ") + (last ? last.detail : "连接失败");
+          $("#proxy-test-res").innerHTML = res.ok
+            ? testResultHtml(true, "已连通 · 未获取到出口地区（GeoIP 不可达）")
+            : testResultHtml(false, proxyFailText(proxyTestErrText(res)));
         }
       } catch (e) {
         if (seq !== state.edTestSeq || openSeq !== state.editorOpenSeq) return;
-        $("#proxy-test-res").textContent = "✕ " + e.message;
+        $("#proxy-test-res").innerHTML = testResultHtml(false, proxyFailText(proxyErrReason(e?.message)));
       }
     };
     $("#btn-sync-geoip").onclick = () => {
@@ -3898,6 +7809,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       $("#f-geo-mode").value = "manual"; $("#f-geo-lat").value = g.latitude; $("#f-geo-lng").value = g.longitude;
       $("#f-webrtc-mode").value = "manual"; $("#f-webrtc-ip").value = g.ip;
       $("#f-lang-mode").value = "manual"; $("#f-language").value = g.language; $("#f-languages").value = g.languages;
+      state.edGeoSyncedKey = state.lastProxyGeoKey; // these values belong to this exit: keep them on save
+      syncWebrtcIpField();
       renderFingerprintOverview();
       toast(`已按代理出口 (${g.ip} · ${g.timezone}) 同步时区/定位/WebRTC/语言`);
     };
@@ -3915,6 +7828,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
     $("#insp-body").addEventListener("click", (e) => {
       if (e.target.closest("#btn-insp-edit-px") && state.inspId) { const tid = state.inspId; closeMask("#drawer-inspector"); return openEditProxyDrawer(tid); }
+      // The password is looked up by account id at click time (never stored in the DOM).
+      const pw = e.target.closest("[data-insp-copy-pw]");
+      if (pw) return copyAccountPassword(() => inspAccount(pw.dataset.inspCopyPw), pw.dataset.inspLabel || "密码");
       const c = e.target.closest("[data-insp-copy]"); if (c) return copyText(c.dataset.inspCopy, c.dataset.inspLabel || "内容");
       const t = e.target.closest("[data-insp-copy-totp]");
       if (t) {
@@ -3925,12 +7841,28 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     });
 
     // Subviews bindings + Enter key support on #modal-action
-    $("#btn-ma-confirm").onclick = () => { if (state.actionModalSubmit) state.actionModalSubmit(); };
-    $("#modal-action").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && e.target.tagName === "INPUT" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        $("#btn-ma-confirm").click();
+    // One submit at a time (double-click, Enter + click): the button is busy (setBtnBusy, it keeps
+    // keyboard focus) until the submit settles.
+    $("#btn-ma-confirm").onclick = async (e) => {
+      const btn = e.currentTarget;
+      const submit = state.actionModalSubmit;
+      if (!submit || state.actionModalBusy || btn.disabled) return;
+      state.actionModalBusy = true;
+      setBtnBusy(btn, true);
+      try { await submit(); } finally {
+        state.actionModalBusy = false;
+        setBtnBusy(btn, false);
       }
+    };
+    $("#modal-action").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.key !== "Enter" || e.shiftKey || e.altKey) return;
+      // Enter in a one-line field, or Ctrl/⌘+Enter in a text area (batch 备注, like the quick note).
+      const inField = e.target.tagName === "INPUT" && !(e.ctrlKey || e.metaKey);
+      const inArea = e.target.tagName === "TEXTAREA" && (e.ctrlKey || e.metaKey);
+      if (!inField && !inArea) return;
+      e.preventDefault();
+      if (state.actionModalEnter === false) return; // irreversible: only a click on the button confirms
+      $("#btn-ma-confirm").click();
     });
     $("#btn-add-project").onclick = () => openActionModal("新建项目", `<div class="field"><label>项目名称</label><input id="ma-pn" class="input" /></div>`, () => {
       const n = $("#ma-pn").value.trim(); if (!n) return;
@@ -3979,20 +7911,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       try {
         if (pool.length) {
           toast(`正在并发检测代理池中的 ${pool.length} 条代理...`);
-          await runBoundedPool(pool, 4, async (px) => {
-            const t0 = performance.now();
-            try {
-              const res = await A.testProxy({ ...px, checkGeoip: true });
-              px.checked = true;
-              px.ok = Boolean(res.ok);
-              px.latency = res.ok ? (res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0))) : 0;
-              if (res.ok && res.geo) { px.region = `${res.geo.countryCode}/${res.geo.city}`; px.ip = res.geo.ip; }
-            } catch {
-              px.checked = true;
-              px.ok = false;
-              px.latency = 0;
-            }
-          });
+          await runBoundedPool(pool, 4, (px) => testPoolProxy(px, true));
           A.saveExtras();
         }
         await testAllProxies();
@@ -4007,25 +7926,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const t = e.target.closest("[data-px-test]");
       if (t) {
         const px = ex.proxyPool.find((x) => x.id === t.dataset.pxTest);
-        if (!px) return;
-        const t0 = performance.now();
-        try {
-          const res = await A.testProxy({ ...px, checkGeoip: true });
-          px.checked = true;
-          px.ok = Boolean(res.ok);
-          px.latency = res.ok ? (res.geo?.latencyMs || Math.max(1, Math.round(performance.now() - t0))) : 0;
-          if (res.ok && res.geo) { px.region = `${res.geo.countryCode}/${res.geo.city}`; px.ip = res.geo.ip; }
-          A.saveExtras(); renderProxiesView(); toast(res.ok ? "代理连通正常" : "代理连接失败", res.ok ? "ok" : "err");
-        } catch (err) {
-          px.checked = true; px.ok = false; px.latency = 0;
-          A.saveExtras(); renderProxiesView();
-          toast("测活失败: " + err.message, "err");
-        }
+        if (px) await testPoolProxy(px);
         return;
       }
       const c = e.target.closest("[data-px-copy]");
       if (c) {
-        const px = ex.proxyPool.find((x) => x.id === c.dataset.pxCopy);
+        // Never a connection string silently missing its password (vault not loaded).
+        if (!(await poolSecretReady(c.dataset.pxCopy, "复制"))) return;
+        const px = (A.getExtras().proxyPool || []).find((x) => x.id === c.dataset.pxCopy);
         if (px) {
           const fmt = A.formatProxyString(px);
           if (fmt) copyText(fmt, "代理连接串");
@@ -4034,7 +7942,20 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         return;
       }
       const d = e.target.closest("[data-px-del]");
-      if (d) { ex.proxyPool = ex.proxyPool.filter((x) => x.id !== d.dataset.pxDel); A.saveExtras(); renderProxiesView(); toast("已删除"); return; }
+      if (d) {
+        // The saved credentials are gone once deleted, so ask first (themed confirm, not a T1 native one).
+        const px = ex.proxyPool.find((x) => x.id === d.dataset.pxDel);
+        if (!px) return;
+        const h = A.stripHostBrackets(asStr(px.host));
+        const addr = `${h.includes(":") ? `[${h}]` : h}:${asStr(px.port)}`;
+        const user = asStr(px.username);
+        const r = await confirmDialog({ title: "删除代理", message: `确认从代理池删除 ${addr}${user ? `（用户名 ${user}）` : ""}？已保存的账号和密码会一并删除，无法恢复。`, okText: "删除", danger: true, enterConfirms: false });
+        if (!r.ok) return;
+        const cur = A.getExtras();
+        cur.proxyPool = (cur.proxyPool || []).filter((x) => x.id !== px.id);
+        A.saveExtras(); renderProxiesView(); toast(`已删除代理 ${addr}`);
+        return;
+      }
       const pt = e.target.closest("[data-px-prof-test]");
       if (pt) return await testOneProxy(pt.dataset.pxProfTest);
       const pe = e.target.closest("[data-px-prof-edit]");
@@ -4043,11 +7964,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
     $("#btn-add-account").onclick = () => openAddAccountModal("");
     $("#accounts-grid").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-ac-add]")) return openAddAccountModal("");
       const ex = A.getExtras();
       const u = e.target.closest("[data-ac-u]"); if (u) return copyText(ex.accounts.find((x) => x.id === u.dataset.acU)?.username, "账号");
-      const p = e.target.closest("[data-ac-p]"); if (p) return copyText(ex.accounts.find((x) => x.id === p.dataset.acP)?.password, "密码");
+      const p = e.target.closest("[data-ac-p]"); if (p) return copyAccountPassword(() => A.getExtras().accounts.find((x) => x.id === p.dataset.acP));
+      // (data-ac-2: a hyphen before a digit is not camel-cased, so dataset has no "ac2".)
       const a2 = e.target.closest("[data-ac-2]"); if (a2) {
-        const ac = ex.accounts.find((x) => x.id === a2.dataset.ac2);
+        const acId = a2.getAttribute("data-ac-2");
+        if (!(await accountSecretReady(acId, "secret2fa", "2FA 密钥"))) return;
+        const ac = A.getExtras().accounts.find((x) => x.id === acId);
         if (ac) {
           const t = await A.computeTotp(ac.secret2fa);
           if (!t.valid) return toast("2FA 密钥无效：" + (t.error || "无法生成验证码"), "err");
@@ -4079,9 +8004,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         if (!stopped.length) return toast("当前没有可同步的已停止窗口", "warn");
         const { bookmarks, extensions } = getEnabledGlobalBrowserExtras();
         if (!bookmarks.length && !extensions.length) {
-          if (!confirm(`书签与已启用扩展均为空，确认清空 ${stopped.length} 个已停止窗口的书签和扩展配置？`)) {
-            return;
-          }
+          const r = await confirmDialog({ title: "同步书签与扩展", message: `书签与已启用扩展均为空，确认清空 ${stopped.length} 个已停止窗口的书签和扩展配置？`, okText: "清空并同步", enterConfirms: false });
+          if (!r.ok) return;
         }
         btnSyncExt.disabled = true;
         let ok = 0, fail = 0;
@@ -4112,6 +8036,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       btnFPxToggle.onclick = () => {
         const inp = $("#f-px-pass");
         if (inp) inp.type = inp.type === "password" ? "text" : "password";
+        btnFPxToggle.setAttribute("aria-pressed", String(inp?.type === "text"));
       };
     }
     $("#bm-file-input").onchange = async (e) => {
@@ -4147,7 +8072,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     const batchStartSync = async () => {
       const ids = getSyncIds(); if (!ids.length) return toast("请先勾选至少一个窗口", "warn");
       let ok = 0, fail = 0;
-      for (const id of ids) { if (await startProf(id)) ok++; else fail++; }
+      await collectStartWarnings(ids, async () => { for (const id of ids) { if (await startProf(id)) ok++; else fail++; } });
       if (ids.length > 1) toast(fail ? `编排启动完成：成功 ${ok} 个，失败 ${fail} 个` : `已启动 ${ok} 个窗口`, fail ? "warn" : "ok");
     };
     const batchStopSync = async () => {
@@ -4163,13 +8088,27 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (!open.length) return toast("暂无已打开窗口", "warn");
       const ex = A.getExtras(); ex.sync = ex.sync || {}; ex.sync.selectedIds = open; A.saveExtras(); renderSyncView();
     };
+    // The whole row toggles its window (the row already reads as clickable on hover); a click on
+    // the checkbox itself is left to its own change event, so nothing toggles twice.
+    $("#sync-win-list").addEventListener("click", (e) => {
+      const row = e.target.closest("[data-sync-row]");
+      if (!row || e.target.closest("input,button,a,label,select,textarea")) return;
+      const cb = row.querySelector("[data-sync-cb]");
+      if (!cb) return;
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     $("#sync-win-list").addEventListener("change", (e) => {
       const c = e.target.closest("[data-sync-cb]"); if (!c) return;
-      const ex = A.getExtras(); ex.sync = ex.sync || { selectedIds: [] };
+      const ex = A.getExtras(); ex.sync = (ex.sync && typeof ex.sync === "object") ? ex.sync : {};
+      if (!Array.isArray(ex.sync.selectedIds)) ex.sync.selectedIds = [];
       const id = c.dataset.syncCb;
       if (c.checked && !ex.sync.selectedIds.includes(id)) ex.sync.selectedIds.push(id);
       if (!c.checked) ex.sync.selectedIds = ex.sync.selectedIds.filter((x) => x !== id);
+      const hadFocus = document.activeElement === c;
       A.saveExtras(); renderSyncView(); renderShellStatus();
+      // The list is re-rendered: a keyboard user toggling with Space keeps focus on the same box.
+      if (hadFocus) $$("#sync-win-list [data-sync-cb]").find((x) => x.dataset.syncCb === id)?.focus();
     });
     $("#pv-sync").addEventListener("click", async (e) => {
       const t = e.target.closest("[data-sync-act]"); if (!t) return;
@@ -4305,7 +8244,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#btn-ck-page-clear").onclick = async () => {
       const id = $("#ck-page-select").value;
       if (!id) return;
-      if (!confirm("确认清空选中窗口的全部 Cookies？此操作不可撤销。")) return;
+      if (!(await confirmDialog({ title: "清空 Cookies", message: "确认清空选中窗口的全部 Cookies？此操作不可撤销。", okText: "清空", enterConfirms: false })).ok) return;
       const pageSeq = state.cookiePageReqSeq;
       $("#btn-ck-page-save").disabled = true;
       $("#btn-ck-page-clear").disabled = true;
@@ -4329,7 +8268,12 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
     $("#import-zip-input").onchange = async (e) => {
       const f = e.target.files[0]; if (!f) return;
-      try { const r = await A.importZipFile(f); toast(`已导入窗口：${asStr(r.name)}`); await refreshAll(true); }
+      try {
+        const r = await A.importZipFile(f);
+        toast(`已导入窗口：${asStr(r.name)}（已移除启动参数、扩展和自定义偏好）`);
+        if (r?.id) flashProfile(r.id);
+        await refreshAll(true);
+      }
       catch (err) { toast("导入失败: " + err.message, "err"); }
       e.target.value = "";
     };
@@ -4351,26 +8295,145 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#cmd-input").addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") { e.preventDefault(); state.cmdIndex = (state.cmdIndex + 1) % Math.max(1, state.cmdItems.length); renderCommandResults($("#cmd-input").value); }
       else if (e.key === "ArrowUp") { e.preventDefault(); state.cmdIndex = (state.cmdIndex - 1 + state.cmdItems.length) % Math.max(1, state.cmdItems.length); renderCommandResults($("#cmd-input").value); }
-      else if (e.key === "Enter" && state.cmdItems[state.cmdIndex]) { e.preventDefault(); closeMask("#modal-cmd"); state.cmdItems[state.cmdIndex].run(); }
+      else if (e.key === "Enter" && !e.isComposing && state.cmdItems[state.cmdIndex]) {
+        e.preventDefault();
+        const item = state.cmdItems[state.cmdIndex];
+        // Ctrl / Cmd+Enter: the item's second action (a window: open / close), else its main one.
+        const run = ((e.ctrlKey || e.metaKey) && item.alt) || item.run;
+        closeMask("#modal-cmd");
+        state.cmdRanAt = performance.now();
+        try { run(); } finally { state.cmdRanAt = performance.now(); }
+      }
     });
-    $("#cmd-results").addEventListener("click", (e) => { const it = e.target.closest("[data-cmd-idx]"); if (!it) return; const fn = state.cmdItems[Number(it.dataset.cmdIdx)]?.run; closeMask("#modal-cmd"); if (fn) fn(); });
+    $("#cmd-results").addEventListener("click", (e) => {
+      const it = e.target.closest("[data-cmd-idx]");
+      if (!it) return;
+      const item = state.cmdItems[Number(it.dataset.cmdIdx)];
+      const fn = item && (((e.ctrlKey || e.metaKey) && item.alt) || item.run);
+      closeMask("#modal-cmd");
+      if (fn) fn();
+    });
+    // One highlight only: a real pointer move over a row makes it the selected row (what Enter runs).
+    // Same-coordinate moves (Chromium's synthetic move after an ArrowDown scroll) are ignored so the
+    // keyboard selection is not stolen back by a resting mouse.
+    let cmdPtrX = -1, cmdPtrY = -1;
+    $("#cmd-results").addEventListener("pointermove", (e) => {
+      if (e.clientX === cmdPtrX && e.clientY === cmdPtrY) return;
+      cmdPtrX = e.clientX; cmdPtrY = e.clientY;
+      const it = e.target.closest?.("[data-cmd-idx]"); if (!it) return;
+      const idx = Number(it.dataset.cmdIdx);
+      if (!Number.isInteger(idx) || idx === state.cmdIndex || !state.cmdItems[idx]) return;
+      state.cmdIndex = idx;
+      $$("#cmd-results .cmd-item.selected").forEach((n) => n.classList.remove("selected"));
+      it.classList.add("selected");
+    });
 
     // Close drawers / modals (layer-aware cleanup)
     $$(".close-drawer").forEach((b) => { b.onclick = () => closeMask(`#${b.dataset.close}`); });
-    $$(".drawer-mask").forEach((m) => { m.onclick = (e) => { if (e.target === m) closeMask(m); }; });
+    // Backdrop: dialogs (.center) never close on it (Roxy dismissableMask:false; Esc and X do),
+    // except the X-less command palette;
+    // drawers do, except an edited #drawer-editor, which asks first (Esc and X never ask, T3).
+    // A press that started inside the panel (e.g. a text selection drag) is not a backdrop click.
+    $$(".drawer-mask").forEach((m) => {
+      let downOnMask = false;
+      m.addEventListener("pointerdown", (e) => { downOnMask = e.target === m; });
+      // A stray press on a dialog's backdrop (which does not close it) keeps the focus inside the
+      // dialog: on <body> Enter / Tab would act on nothing.
+      m.addEventListener("mousedown", (e) => { if (e.target === m && m.classList.contains("center")) e.preventDefault(); });
+      m.onclick = async (e) => {
+        if (e.target !== m || !downOnMask) return;
+        downOnMask = false;
+        // The 2nd click of a double-click on the trigger (e.g. the ⌘ button) lands on the backdrop
+        // that the 1st click just opened: it must not close it again.
+        if (e.detail > 1) return;
+        // The command palette has no X: its backdrop still closes it (Esc too).
+        if (m.classList.contains("center") && m.id !== "modal-cmd") return;
+        if (m.id === "drawer-editor" && editorFormSignature() !== state.editorFormSig) {
+          const seq = state.editorOpenSeq;
+          // Discarding edits is irreversible: Enter on the focused 继续编辑 keeps editing.
+          const r = await confirmDialog({ title: "放弃未保存的修改？", message: "关闭后，本次在编辑器中的修改不会保存。", okText: "放弃", cancelText: "继续编辑", enterConfirms: false });
+          if (!r.ok || seq !== state.editorOpenSeq || !m.classList.contains("open")) return;
+        }
+        closeMask(m);
+      };
+    });
+    // Editing a field marked invalid (or any part of its proxy combo) clears the mark and message.
+    const clearInvalidOnEdit = (e) => {
+      const t = e.target;
+      const box = t?.closest?.(".proxy-combo.is-invalid") || (t?.classList?.contains("is-invalid") ? t : null);
+      if (box) clearFieldError(box);
+    };
+    document.addEventListener("input", clearInvalidOnEdit, true);
+    document.addEventListener("change", clearInvalidOnEdit, true);
+    // Remember the last focused element inside each open drawer / dialog (restoreMaskFocus).
+    document.addEventListener("focusin", (e) => {
+      const m = e.target?.closest?.(".drawer-mask.open");
+      if (m && e.target !== m) maskLastFocus.set(m, e.target);
+    }, true);
 
-    // Shortcuts (Escape closes menus first, then topmost modal/drawer layer by layer!)
+    // Themed confirm dialog buttons + Enter
+    $("#btn-confirm-ok").onclick = () => settleConfirm(true);
+    $("#btn-confirm-cancel").onclick = () => settleConfirm(false);
+    $("#modal-confirm").addEventListener("keydown", (e) => {
+      const isEnter = e.key === "Enter" && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (!isEnter) {
+        // Any other key (not a modifier alone) is keyboard use: the ring shows from now on.
+        if (!["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) {
+          confirmRing = true;
+          e.currentTarget.classList.remove("no-ring");
+        }
+        if (e.key === "Tab") confirmTabbed = true;
+        return;
+      }
+      // Enter confirms, but a Cancel / X that visibly holds the focus (the ring: tabbed to, a
+      // keyboard-opened dialog, or an irreversible action) keeps its native meaning (cancel): the
+      // screen and the key never disagree on a destructive step.
+      const cancelEl = e.target?.closest?.("#btn-confirm-cancel, .close-drawer");
+      if (cancelEl && (confirmTabbed || confirmRing || !confirmEnterOk)) return;
+      e.preventDefault();
+      settleConfirm(true);
+    });
+
+    // Toast close buttons (the card itself never takes the pointer, T12)
+    $("#toast").addEventListener("click", (e) => {
+      const x = e.target.closest(".t-close");
+      if (x) dismissToast(x.closest(".toast-item"));
+    });
+
+    // Shortcuts. Escape peels one layer: tooltip, then menus/popovers, then the topmost drawer or
+    // dialog, then the search text (when typing in the search box), and only then the row selection.
     document.addEventListener("keydown", (e) => {
       const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+      if (e.key === "Tab" && !mod && !e.altKey) { trapTabInMask(e); return; }
+      // The themed confirm is modal (native confirm() used to block everything): while it is up only
+      // Tab (trapped above), Escape (below) and its own Enter act. No shortcut opens a layer behind
+      // it, moves focus out of it or creates a window while a destructive prompt is pending.
+      if ($("#modal-confirm.open") && e.key !== "Escape") {
+        if (mod && (k === "k" || k === "f" || k === "n")) e.preventDefault();
+        return;
+      }
       if (mod && k === "k") { e.preventDefault(); openCommandPalette(); }
       else if (mod && k === "f") { e.preventDefault(); switchNav("windows"); $("#search-input").focus(); $("#search-input").select(); }
       else if (mod && e.shiftKey && k === "n") { e.preventDefault(); quickCreateWindow(); }
       else if (mod && k === "n") { e.preventDefault(); openEditor(null); }
       else if (e.key === "?" && !e.target.closest("input, textarea, select")) openSettingsModal("shortcuts");
       else if (e.key === "Escape") {
-        if ($(".rx-menu.open, .popover.open")) closeAllMenus();
-        else if (closeTopMask()) { /* closed topmost modal/drawer layer */ }
-        else if (state.selected.size) { state.selected.clear(); renderWindowsTable(); }
+        hideTooltip();
+        if ($(".rx-menu.open, .popover.open")) { closeAllMenus({ discardNote: true }); return; }
+        if (closeTopMask()) return; /* closed topmost modal/drawer layer */
+        if (cancelPendingEditorOpen()) return; /* an editor still loading is the next layer */
+        const t = e.target;
+        if (t && t.closest && t.closest("input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]), textarea, [contenteditable='true']")) {
+          // A text field consumes Escape: the search box clears its text (then blurs when empty);
+          // it never clears the row selection.
+          if (t.id === "search-input") {
+            e.preventDefault();
+            if (t.value) $("#btn-search-clear").click();
+            else t.blur();
+          }
+          return;
+        }
+        if (state.selected.size) { state.selected.clear(); setAnchor(null); renderWindowsTable(); }
       }
     });
   }
@@ -4380,8 +8443,28 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     applyTheme(ex.theme || "light");
     applyDensity(ex.density || "normal");
     applySidebarCollapsed(Boolean(ex.sidebarCollapsed));
+    state.pageSize = PAGE_SIZE_OPTIONS.includes(Number(ex.pageSize)) ? Number(ex.pageSize) : 20;
+    $("#pg-size").value = String(state.pageSize);
     renderCdpSnippet();
+    decorateSelects();
     bindEvents();
+    const fitHost = $("#pv-windows .table-scroll");
+    if (fitHost && typeof ResizeObserver === "function") new ResizeObserver(scheduleTableFit).observe(fitHost);
+    // Sidebar nav on short windows: fade the bottom edge while there is more to scroll.
+    const navSc = $(".nav-scroll");
+    if (navSc) {
+      const syncNavClip = () => navSc.classList.toggle("is-clipped-bottom", navSc.scrollTop + navSc.clientHeight < navSc.scrollHeight - 1);
+      navSc.addEventListener("scroll", syncNavClip, { passive: true });
+      navSc.addEventListener("click", () => requestAnimationFrame(syncNavClip)); // group expand / collapse
+      if (typeof ResizeObserver === "function") new ResizeObserver(syncNavClip).observe(navSc);
+      syncNavClip();
+    }
+    // Skeleton rows right away: nothing else renders the list until the first refreshAll settles.
+    renderWindowsTable();
+    // The address is known before the first health answer (the engine serves this page).
+    if (location.host) $("#st-addr").textContent = location.host;
+    updateRefreshTips();
+    setInterval(updateRefreshTips, 60000);
     try {
       const u = new URL(window.location.href);
       if (u.searchParams.get("portFallback") === "1") {
@@ -4397,5 +8480,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     await A.init();
     await refreshAll(true, false);
     setInterval(() => refreshAll(true, true), 5000);
+    // Once per load, silent: rotation URLs of windows removed outside this UI leave the vault, with
+    // those windows' per-window extras (see the adapter).
+    A.pruneOrphanWindowSecrets((ids) => forgetPurgedWindows(ids, false)).catch(() => {});
   })();
 })();
