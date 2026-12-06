@@ -1124,6 +1124,7 @@
     noVault: false, // the engine has no vault at all (404 / 405 / 501): only marked fields can be pending
     version: 0,
     known: new Map(), // secret key -> value: what the vault holds as far as this page knows (= the merge base)
+    everRead: false, // vault.known came from a read (a later load after an outage merges against it)
     foreign: Object.create(null), // other top-level keys of the vault object (kept on every PUT)
     localSlots: new Set(), // slot keys of the items present here at the last sync (removal = delete)
     // Tombstones: keys of items removed on this page (or by a page sharing its localStorage) before a
@@ -1212,6 +1213,39 @@
     for (const s of secretSlots(ex)) {
       const cur = s.obj[s.field];
       if ((typeof cur !== "string" || !cur) && m.has(s.key)) { s.obj[s.field] = m.get(s.key); n++; }
+    }
+    return n;
+  }
+
+  // A window's rotation URL saved from another browser profile (another browser, localhost vs
+  // 127.0.0.1, the desktop app on a fallback port, cleared site data, a new portable folder: each has
+  // its own localStorage) has no proxy meta record here, hence no slot: it would be invisible (刷新代理
+  // IP / 复制刷新链接 off, an empty drawer field), and saving that window's drawer would make an empty
+  // record whose next vault write deletes the URL for every browser. So every ["pmeta", <id>,
+  // "refreshUrl"] entry of the vault whose window has no record here gets one (prototype-safe, filled
+  // with the vault's value as applySecrets would; filled at once, so a merge after a conflict never
+  // reads the new record as "emptied here"). From then on it is a slot like any other: marked in
+  // vaultMarks, never written to localStorage (storageCopy), kept or changed by a save here. Never a
+  // key this page removed (a tombstone: a window purged or a URL cleared here stays so) or is
+  // retiring. A window deleted elsewhere is adopted too: the once-per-load prune deletes its entry
+  // from the vault and forgets the record. Called whenever vault.known is read from the engine
+  // (fetchVault), after a merge (mergeAfterConflict) and on reloadExtras. Returns the number of
+  // records made.
+  function adoptWindowRefreshUrls(ex) {
+    if (!ex || typeof ex !== "object") return 0;
+    let n = 0;
+    for (const [k, v] of vault.known) {
+      if (typeof v !== "string" || !v || vault.prune.has(k) || vault.retire.has(k)) continue;
+      let p = null;
+      try { p = JSON.parse(k); } catch {}
+      if (!Array.isArray(p) || p.length !== 3 || p[0] !== "pmeta" || p[2] !== "refreshUrl") continue;
+      const id = p[1];
+      // Only the exact key a record here would have (lower-case id, as secretSlots builds it).
+      if (typeof id !== "string" || !id || normId(id) !== id || JSON.stringify(["pmeta", id, "refreshUrl"]) !== k) continue;
+      if (!ex.proxyMeta || typeof ex.proxyMeta !== "object" || Array.isArray(ex.proxyMeta)) ex.proxyMeta = Object.create(null);
+      if (hasOwn(ex.proxyMeta, id)) continue; // this page's own record (its value, or its removal) wins
+      safeSetProp(ex.proxyMeta, id, { refreshUrl: v });
+      n++;
     }
     return n;
   }
@@ -1493,14 +1527,39 @@
     try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
   }
 
+  // Tombstones done with here (a write deleted their keys, or a merge kept another page's newer
+  // value) leave the stored copy at once, not at its next write (which may never come): the next
+  // page of this origin (a reload, a second tab, the next day) would load them back and its first
+  // write would delete those keys whatever the vault holds by then, e.g. a rotation URL saved for
+  // the same window from another browser profile since. Only those keys are taken out of what is
+  // stored; nothing is rewritten from this page's memory (no other field changes, nothing is added,
+  // a copy written meanwhile by another tab of this origin is otherwise kept as it is).
+  function unstoreTombs(keys) {
+    const drop = new Set(keys || []);
+    if (!drop.size) return;
+    try {
+      const raw = localStorage.getItem(LS_EXTRAS_KEY);
+      if (!raw) return;
+      const stored = JSON.parse(raw);
+      if (!stored || typeof stored !== "object" || !Array.isArray(stored.vaultTombs)) return;
+      const left = stored.vaultTombs.filter((k) => !drop.has(k));
+      if (left.length === stored.vaultTombs.length) return;
+      if (left.length) stored.vaultTombs = left;
+      else delete stored.vaultTombs;
+      localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(stored));
+    } catch {}
+  }
+
   function markVaultSynced(local, slots, tombs) {
     vault.localSlots = slots;
     vault.syncedSig = secretsSig(local);
     vault.conflicts = 0;
     if (vault.conflictTimer) { clearTimeout(vault.conflictTimer); vault.conflictTimer = 0; }
-    // The tombstones this write applied are done (the stored copy drops them at its next write; one
-    // left there meanwhile only deletes a key that is already gone).
+    // The tombstones this write applied are done, here and in the stored copy (with plaintext still
+    // pending, the block below rewrites the whole copy anyway). Only after a write that succeeded (or
+    // had nothing to change): a failed one leaves them stored for the next write or the next load.
     for (const k of tombs || []) vault.prune.delete(k);
+    if (!vault.legacy) unstoreTombs(tombs);
     vault.retire.clear(); // written without them (or they were gone already)
     if (vault.legacy) {
       // Plaintext left by an older UI is dropped from localStorage key by key once the vault holds
@@ -1518,11 +1577,12 @@
     }
   }
 
-  // 409 on a write: another page wrote the vault after `base` (what it held at this page's last
-  // read or write; vault.known is now the vault's current content). Three-way merge per key: a field
-  // changed here since then keeps this page's value (or its removal); a field not changed here takes
-  // the vault's current value (or its removal), in memory too; an item removed here (or a tombstone) is
-  // deleted only if nobody changed its secret meanwhile.
+  // 409 on a write (or the read after an outage, see initVault): another page wrote the vault after
+  // `base` (what it held at this page's last read or write; vault.known is now the vault's current
+  // content). Three-way merge per key: a field changed here since then keeps this page's value (or
+  // its removal); a field not changed here takes the vault's current value (or its removal), in
+  // memory too; an item removed here (or a tombstone) is deleted only if nobody changed its secret
+  // meanwhile.
   function mergeAfterConflict(base) {
     const server = vault.known;
     let changed = 0;
@@ -1536,7 +1596,16 @@
       changed++;
     }
     for (const k of Array.from(vault.localSlots)) if (server.get(k) !== base.get(k)) vault.localSlots.delete(k);
-    for (const k of Array.from(vault.prune)) if (server.get(k) !== base.get(k)) vault.prune.delete(k);
+    const dropped = [];
+    for (const k of Array.from(vault.prune)) if (server.get(k) !== base.get(k)) { vault.prune.delete(k); dropped.push(k); }
+    // Final whether a write follows or not (the re-try can fail, the prune's re-read can find nothing
+    // to write, a load after an outage can fail to write): the stored copy drops them now too, or the
+    // next load of this origin would delete the value this merge kept.
+    unstoreTombs(dropped);
+    // A window removed here whose URL another page changed meanwhile keeps that URL (its tombstone was
+    // just dropped): it gets its record now, not at the next read, so an untouched drawer / editor
+    // save in between keeps the URL instead of writing an empty one over it.
+    changed += adoptWindowRefreshUrls(extras);
     if (changed) vaultEvent("changed", "", { count: changed });
   }
 
@@ -1642,6 +1711,16 @@
     vault.version = Number(res.version);
     vault.known = parsed.known;
     vault.foreign = parsed.foreign;
+    vault.everRead = true;
+    // Every read (the load, the re-read after a 409, the prune's re-read): rotation URLs saved from
+    // other browser profiles get their record here before anything merges or writes. Once loaded,
+    // open views are told (the load itself says "ready" when it is done).
+    // A record removed here since the last save (e.g. 解除代理绑定 saves only after its loop of
+    // engine writes, and this read can land in between) is a tombstone first, so it is not adopted
+    // back from the vault: its URL is deleted as the user asked.
+    trackTombs();
+    const adopted = adoptWindowRefreshUrls(extras);
+    if (adopted && vault.state === "ready") vaultEvent("changed", "", { count: adopted });
     return parsed;
   }
 
@@ -1699,9 +1778,14 @@
   // First load (and retries after an outage): read the vault, fill the secrets this page lacks,
   // then write back whatever is only here (the migration of old localStorage plaintext included) and
   // drop the secrets of items that no longer exist.
+  // A read after an outage, once the vault was read before, is a three-way merge against what this
+  // page knew then (as after a 409): a secret another page changed or removed meanwhile (e.g. a
+  // rotation URL cleared in another browser profile) is taken over here, not written back from this
+  // page's stale copy; one changed here meanwhile (cleared included) stays this page's.
   function initVault() {
     if (vault.loadPromise) return vault.loadPromise;
     const wasWarned = vault.warned && vault.state === "unavailable";
+    const base = vault.everRead ? vault.known : null;
     vault.state = "loading";
     vault.loadPromise = (async () => {
       try {
@@ -1711,7 +1795,9 @@
         return vault.state;
       }
       adoptRetired();
-      applySecrets(extras, vault.known);
+      // Not both: filling every empty field would put back a secret cleared here during the outage.
+      if (base) mergeAfterConflict(base);
+      else applySecrets(extras, vault.known);
       adoptEndpointQp();
       const qs = qpSlotOf(extras);
       vault.qpLostKey = qs && !slotHolds(qs, qs.obj[qs.field]) && vault.marks.has(qs.key) && !vault.known.has(qs.key) ? qs.key : "";
@@ -2672,6 +2758,8 @@
       if (loadedMarks) loadedMarks.forEach((k) => vault.marks.add(k));
       loadedTombs.forEach((k) => vault.prune.add(k));
       applySecrets(extras, mem);
+      // After the tombstones above (a URL removed by a page sharing this localStorage stays removed).
+      adoptWindowRefreshUrls(extras);
       applySecrets(extras, vault.known);
       return extras;
     },

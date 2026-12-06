@@ -3244,9 +3244,10 @@
     $(".d-title-act", epTitle).textContent = epAct;
     $(".d-title-sub", epTitle).textContent = `「${shortName}」`;
     epTitle.title = `为「${shortName}」${epAct}`;
+    // No toast for a running window: the title (运行中·只读) and the disabled 请先关闭窗口 button say
+    // it, and the drawer still has valid actions for it (点击检测代理 IP, 刷新代理 IP).
     $("#btn-ep-save").disabled = running;
     $("#btn-ep-save").textContent = running ? "请先关闭窗口" : "保存";
-    if (running) toast("窗口运行中，请先关闭窗口再保存代理修改", "warn");
 
     $("#ep-smart-input").value = "";
     const epHint = $("#ep-smart-hint");
@@ -3891,12 +3892,37 @@
   const EP_TEST_HINT = "点击检测可实时获取出口 IP、地区、时区与延迟。";
   const ROT_ICON_SVG = `<svg class="rot-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
 
+  // A provider's error page is HTML: what a reader should see is its text, not its markup. Script /
+  // style blocks and comments go (a block cut off by the engine's 300-character limit goes to the
+  // end), block tags become a space, other tags (a cut-off one too) vanish, and the few common
+  // entities are decoded, in one pass (so "&amp;lt;" reads "&lt;"). Only a text that is markup (a
+  // closing tag, a comment / doctype, or a page / block tag) is touched: a plain answer such as
+  // "a<b and c>d" stays as it is. Plain text out: the callers put it in through textContent / esc.
+  const HTML_ENT = Object.freeze(Object.assign(Object.create(null), { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " }));
+  const HTML_MARKUP_RE = /<\/[a-z][a-z0-9-]*\s*>|<!--|<!doctype|<(?:html|head|body|br|p|div|script|style|title|h[1-6])\b/i;
+  function htmlToText(s) {
+    const t = asStr(s);
+    if (!HTML_MARKUP_RE.test(t)) return t;
+    return t
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+      .replace(/<\/?(?:address|article|aside|blockquote|body|br|dd|div|dl|dt|footer|h[1-6]|head|header|hr|html|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)\b[^>]*>/gi, " ")
+      .replace(/<[^>]*(?:>|$)/g, "")
+      .replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]{2,6});/gi, (m, e) => {
+        if (e[0] !== "#") return safeGet(HTML_ENT, e.toLowerCase(), m);
+        const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        if (!Number.isFinite(n) || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return m;
+        return n < 0x20 || (n >= 0x7f && n <= 0x9f) ? " " : String.fromCodePoint(n);
+      });
+  }
+
   // Text the engine or the provider sent back about a refresh (refresh.error / refresh.body / an
-  // error's text), for a toast or the drawer's result line: whitespace folded, cut to ~120
-  // characters, and every piece of the rotation URL in it blanked. The engine already redacts the
-  // key; this is a second guard so the link never reaches the page in any form.
+  // error's text), for a toast or the drawer's result line: an HTML page as its text (htmlToText),
+  // whitespace folded, cut to ~120 characters, and every piece of the rotation URL in it blanked
+  // (after the decoding, on the final text). The engine already redacts the key; this is a second
+  // guard so the link never reaches the page in any form.
   function refreshEcho(text, url) {
-    let t = asStr(text).replace(/\s+/g, " ").trim();
+    let t = htmlToText(text).replace(/\s+/g, " ").trim();
     const u = asStr(url).trim();
     if (t && u) {
       const parts = new Set([u]);
@@ -5324,6 +5350,13 @@
       else if (pxVal.field === "port") $("#f-px-port")?.focus();
       return;
     }
+    // A 直连 window keeps no refresh URL, so only a proxied one's is checked.
+    const refBad = pxVal.scheme === "none" ? "" : refreshUrlProblem($("#f-px-refresh-url").value.trim());
+    if (refBad) {
+      $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === "proxy"));
+      $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === "proxy"));
+      return rejectRefreshField($("#f-px-refresh-url"), refBad);
+    }
 
     const openSeq = state.editorOpenSeq;
     state.savingEditor = true;
@@ -5331,6 +5364,8 @@
     if (saveBtn) saveBtn.disabled = true;
     // Read now: a drawer closed while the save is in flight empties its refresh-URL field.
     const refUrlTyped = $("#f-px-refresh-url").value.trim();
+    // An existing window's field left empty and never edited here keeps the saved URL (if any).
+    const refUrlKeep = Boolean(id) && !refUrlTyped && !refreshFieldEdited($("#f-px-refresh-url"));
 
     try {
       const selOs = $("#f-os").value || "windows";
@@ -5519,7 +5554,8 @@
         A.cacheProxyGeo(saved.id, null);
       } else {
         const ipVer = pxVal.host.includes(":") ? "ipv6" : "ipv4";
-        const refUrl = refUrlTyped;
+        // Untouched and empty: what the record holds now (read after the awaits above) stays.
+        const refUrl = refUrlKeep ? asStr(safeGet(ex.proxyMeta, saved.id, {})?.refreshUrl) : refUrlTyped;
         // Left empty while the saved one is not loaded yet: it is kept (filled in from the vault).
         if (refUrl || ipVer === "ipv6" || (id && A.secretPending("pmeta", saved.id, "refreshUrl"))) {
           safeSet(ex.proxyMeta, saved.id, { ipVersion: ipVer, refreshUrl: refUrl });
@@ -5614,6 +5650,17 @@
     toast(`${vaultDownWord()}，刷新 URL 未载入，已中止${verb}；${vaultRetryAdvice("在「编辑代理 IP」中重新填写刷新 URL")}`, "warn");
     return false;
   }
+  // The refresh-URL fields the user changed since they were filled: typed into, cleared, or set by an
+  // action of theirs (smart paste, 直连 emptying it, a pool pick). A save never turns a saved URL into
+  // "" unless its field was changed here: one left empty and untouched (a URL the drawer could not
+  // show, e.g. saved from another browser profile and not loaded yet) keeps the saved value.
+  const refreshFieldsEdited = new WeakSet();
+  const refreshFieldEdited = (inp) => Boolean(inp) && refreshFieldsEdited.has(inp);
+  function setRefreshFieldValue(inp, value) {
+    if (!inp) return;
+    inp.value = value;
+    refreshFieldsEdited.add(inp);
+  }
   // Fills a (masked) refresh-URL field: the saved value, or an empty field whose placeholder says a
   // saved one is not loaded yet (left empty, it is kept).
   const REFRESH_PENDING_PH = "已保存，暂未载入（留空则沿用）";
@@ -5624,21 +5671,66 @@
     inp.dataset.ph = ph;
     inp.placeholder = !value && pending ? REFRESH_PENDING_PH : ph;
     toggle?.setAttribute("aria-pressed", "false");
+    refreshFieldsEdited.delete(inp);
+  }
+  // A character Rust's char::is_whitespace or char::is_control refuses (by code point: C0 / C1
+  // controls, space, NBSP and the other Unicode spaces and line / paragraph separators).
+  const refreshUrlBadChar = (c) => {
+    const n = c.codePointAt(0);
+    return n <= 0x20 || (n >= 0x7f && n <= 0xa0) || n === 0x1680 || (n >= 0x2000 && n <= 0x200a)
+      || n === 0x2028 || n === 0x2029 || n === 0x202f || n === 0x205f || n === 0x3000;
+  };
+  const REFRESH_URL_FORMAT_MSG = "刷新 URL 格式不对：需为 http:// 或 https:// 开头的完整链接";
+  // A 刷新 URL the engine's 刷新代理 IP accepts (proxy_refresh.rs parse_refresh_url, its invalid_url
+  // check): at most 2048 bytes, no whitespace or control character, an absolute http:// or https://
+  // URL with a host. Every form that saves one checks it with this (the edit-proxy drawer, the window
+  // editor, the proxy-pool import, the quick-create default proxy), so a bad link is refused there and
+  // not at the first refresh. "" (no rotation URL) is fine. Returns the Chinese reason, "" when fine;
+  // the reason never quotes the URL (it may carry a provider key).
+  function refreshUrlProblem(raw) {
+    const s = asStr(raw);
+    if (!s) return "";
+    let bytes = s.length;
+    try { bytes = new TextEncoder().encode(s).length; } catch {}
+    if (bytes > 2048) return "刷新 URL 过长（最多 2048 字节）";
+    if (Array.from(s).some(refreshUrlBadChar)) return "刷新 URL 不能含空格、换行等空白或控制字符";
+    let u = null;
+    try { u = new URL(s); } catch { return REFRESH_URL_FORMAT_MSG; }
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return REFRESH_URL_FORMAT_MSG;
+    return "";
+  }
+  // A refresh-URL field holding a URL refreshUrlProblem refuses: marked (editing it clears the mark),
+  // focused, and the reason as an error toast; the caller saves nothing.
+  function rejectRefreshField(inp, why) {
+    toast(why, "err");
+    if (!inp) return;
+    inp.classList.add("is-invalid");
+    inp.setAttribute("aria-invalid", "true");
+    try { inp.focus(); } catch {}
   }
   // The vault was read (or went away) while a drawer / dialog with a "not loaded" refresh-URL field
   // is open: that field gets the loaded value (or keeps saying it is not loaded).
+  // A window's field also when it is empty and was never edited here (`untouched`): a URL saved from
+  // another browser profile has no record (so no "not loaded" placeholder) until the vault read adopts
+  // it; the open drawer / editor then shows it, and its 刷新代理 IP uses it.
   function refillRefreshFields() {
-    const one = (layer, sel, pending, value) => {
+    const one = (layer, sel, pending, value, untouched = false) => {
       const inp = $(sel);
-      if (!inp || !$(layer)?.classList.contains("open") || inp.value || inp.placeholder !== REFRESH_PENDING_PH) return;
+      if (!inp || !$(layer)?.classList.contains("open") || inp.value) return;
+      if (inp.placeholder !== REFRESH_PENDING_PH) {
+        if (!untouched || refreshFieldEdited(inp)) return;
+        const u = asStr(value()).trim();
+        if (u) inp.value = u;
+        return;
+      }
       const v = asStr(value()).trim();
       if (v) inp.value = v;
       inp.placeholder = !v && pending() ? REFRESH_PENDING_PH : (inp.dataset.ph || "");
     };
     const epId = $("#ep-profile-id")?.value;
-    one("#drawer-edit-proxy", "#ep-refresh-url", () => A.secretPending("pmeta", epId, "refreshUrl"), () => safeGet(A.getExtras().proxyMeta, epId, {})?.refreshUrl);
+    one("#drawer-edit-proxy", "#ep-refresh-url", () => A.secretPending("pmeta", epId, "refreshUrl"), () => safeGet(A.getExtras().proxyMeta, epId, {})?.refreshUrl, true);
     const fId = $("#f-id")?.value;
-    one("#drawer-editor", "#f-px-refresh-url", () => Boolean(fId) && A.secretPending("pmeta", fId, "refreshUrl"), () => (fId ? safeGet(A.getExtras().proxyMeta, fId, {})?.refreshUrl : ""));
+    one("#drawer-editor", "#f-px-refresh-url", () => Boolean(fId) && A.secretPending("pmeta", fId, "refreshUrl"), () => (fId ? safeGet(A.getExtras().proxyMeta, fId, {})?.refreshUrl : ""), true);
     const qpSame = () => asStr($("#qp-proxy")?.value).trim() === asStr(A.getExtras().quickPrefs?.proxy).trim();
     one("#modal-quick-prefs", "#qp-proxy-refresh", () => qpSame() && A.quickRefreshPending(), () => (qpSame() ? A.getExtras().quickPrefs?.proxyRefreshUrl : ""));
   }
@@ -7321,6 +7413,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         // A [refresh URL] in the string wins over the field. (An empty field while the saved one is
         // not loaded keeps it for the same endpoint: the vault fills it in.)
         proxyRefreshUrl = sp.refreshUrl || typedRef;
+        const refBad = refreshUrlProblem(proxyRefreshUrl);
+        if (refBad) return rejectRefreshField(sp.refreshUrl ? $("#qp-proxy") : $("#qp-proxy-refresh"), refBad);
         if (typedPw || sp.password) proxyPassword = typedPw || sp.password;
         else if (proxy === prevEp) proxyPassword = asStr(prev.proxyPassword);
         else if (A.quickProxyHadPassword()) {
@@ -7972,8 +8066,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "toggle-run") { if (p.status?.state === "Running") await stopProf(id); else await startProf(id); }
       else if (act === "inspect") await openInspector(id);
       else if (act === "clone") {
+        // The engine copies only a closed window (409 "Stop profile before duplicating"): a running
+        // (or opening / closing) one is refused here in Chinese like the other run-locked actions, and
+        // a 409 that still comes back (started meanwhile) says the same instead of the English text.
+        if (isRunLocked(id)) return runLockedToast([id], "克隆");
         try { const c = await A.duplicateProfile(id); flashProfile(c.id); toast(`已克隆：${asStr(c.name)}`); await refreshAll(true); }
-        catch (err) { toast("克隆失败: " + err.message, "err"); }
+        catch (err) {
+          if (err?.status === 409) runLockedToast([id], "克隆");
+          else toast("克隆失败: " + err.message, "err");
+        }
       } else if (act === "upgrade-kernel") {
         if (isRunLocked(id)) return runLockedToast([id], "切换内核");
         try {
@@ -8055,7 +8156,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       $("#ep-port").value = parsed.port;
       $("#ep-user").value = parsed.username;
       $("#ep-pass").value = parsed.password;
-      if (parsed.refreshUrl) $("#ep-refresh-url").value = parsed.refreshUrl;
+      if (parsed.refreshUrl) setRefreshFieldValue($("#ep-refresh-url"), parsed.refreshUrl);
       if (clearOnOk) $("#ep-smart-input").value = "";
       state.epIpVer = parsed.ipVersion || "ipv4";
       syncEditProxyUi(state.profiles.find((x) => x.id === $("#ep-profile-id").value));
@@ -8106,7 +8207,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         syncEditProxyUi(state.profiles.find((x) => x.id === $("#ep-profile-id").value));
       });
       $(s).addEventListener("change", () => {
-        if (s === "#ep-scheme" && $("#ep-scheme").value === "none") $("#ep-refresh-url").value = "";
+        // 直连 empties a shown URL (the user's own clearing); an already empty field stays untouched.
+        if (s === "#ep-scheme" && $("#ep-scheme").value === "none" && $("#ep-refresh-url").value) setRefreshFieldValue($("#ep-refresh-url"), "");
         invalidateStaleEpGeo();
         syncEditProxyUi(state.profiles.find((x) => x.id === $("#ep-profile-id").value));
       });
@@ -8127,6 +8229,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (!url) return toast("请先填写动态代理刷新 URL", "warn");
       if (await copyText(url, "刷新链接", { quiet: true })) toast("已复制刷新链接：在浏览器中打开以更换 IP，然后点「点击检测代理 IP」查看新出口");
     };
+    // Typing, cutting or pasting in a window's refresh-URL field is an edit (refreshFieldEdited): an
+    // emptied field then removes the saved URL on save.
+    ["#ep-refresh-url", "#f-px-refresh-url"].forEach((s) => {
+      $(s)?.addEventListener("input", (e) => refreshFieldsEdited.add(e.currentTarget));
+    });
     // Eye buttons of the (masked) refresh-URL fields.
     [["#btn-ep-toggle-refresh", "#ep-refresh-url"], ["#btn-f-px-toggle-refresh", "#f-px-refresh-url"], ["#btn-qp-toggle-refresh", "#qp-proxy-refresh"]].forEach(([b, f]) => {
       const btn = $(b);
@@ -8214,6 +8321,12 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const proxyChanged = prevPxSig !== nextPxSig;
       // Read now: a drawer closed while the save is in flight empties its refresh-URL field.
       const refUrlTyped = $("#ep-refresh-url").value.trim();
+      // Empty and never edited in this drawer: the saved URL (if any) is kept, not cleared.
+      const refUrlKeep = !refUrlTyped && !refreshFieldEdited($("#ep-refresh-url"));
+      if (v.scheme !== "none") {
+        const refBad = refreshUrlProblem(refUrlTyped);
+        if (refBad) return rejectRefreshField($("#ep-refresh-url"), refBad);
+      }
 
       state.savingEditProxy = true;
       const epBtn = $("#btn-ep-save");
@@ -8255,7 +8368,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
           }
           const ipVer = v.host.includes(":") ? "ipv6" : (state.epIpVer || "ipv4");
           // (Left empty while the saved one is not loaded yet, it is kept: filled in from the vault.)
-          safeSet(ex.proxyMeta, id, { ipVersion: ipVer, refreshUrl: refUrlTyped });
+          // An untouched empty field keeps what the record holds now (read after the awaits above).
+          const refUrl = refUrlKeep ? asStr(safeGet(ex.proxyMeta, id, {})?.refreshUrl) : refUrlTyped;
+          safeSet(ex.proxyMeta, id, { ipVersion: ipVer, refreshUrl: refUrl });
         }
         A.saveExtras();
         flashProfile(id);
@@ -8464,7 +8579,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
     $("#drawer-editor").addEventListener("input", () => { invalidateStaleEdGeo(); updateFirefoxProxyWarning(); renderFingerprintOverview(); });
     $("#drawer-editor").addEventListener("change", (e) => {
-      if (e.target === $("#f-px-scheme") && $("#f-px-scheme").value === "none") $("#f-px-refresh-url").value = "";
+      // 直连 empties a shown URL (the user's own clearing); an already empty field stays untouched.
+      if (e.target === $("#f-px-scheme") && $("#f-px-scheme").value === "none" && $("#f-px-refresh-url").value) setRefreshFieldValue($("#f-px-refresh-url"), "");
       invalidateStaleEdGeo();
       updateFirefoxProxyWarning();
       renderFingerprintOverview();
@@ -8498,7 +8614,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       clearFieldError($("#f-px-host"));
       $("#f-px-scheme").value = parsed.scheme; $("#f-px-host").value = parsed.host; $("#f-px-port").value = parsed.port;
       $("#f-px-user").value = parsed.username; $("#f-px-pass").value = parsed.password;
-      if (parsed.refreshUrl) $("#f-px-refresh-url").value = parsed.refreshUrl;
+      if (parsed.refreshUrl) setRefreshFieldValue($("#f-px-refresh-url"), parsed.refreshUrl);
       if (clearOnOk) $("#f-px-smart").value = "";
       updateFirefoxProxyWarning(); renderFingerprintOverview();
     };
@@ -8529,7 +8645,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (!px) return;
       clearFieldError($("#f-px-host"));
       $("#f-px-scheme").value = px.scheme; $("#f-px-host").value = px.host; $("#f-px-port").value = px.port;
-      $("#f-px-user").value = px.username || ""; $("#f-px-pass").value = px.password || ""; $("#f-px-refresh-url").value = px.refreshUrl || "";
+      $("#f-px-user").value = px.username || ""; $("#f-px-pass").value = px.password || "";
+      setRefreshFieldValue($("#f-px-refresh-url"), px.refreshUrl || ""); // the picked proxy's own URL (or none)
       updateFirefoxProxyWarning(); renderFingerprintOverview();
     };
     $("#btn-test-proxy").onclick = (e) => withBusy(e.currentTarget, runEditorProxyTest);
@@ -8656,8 +8773,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       let firstErr = "";
       for (const l of lines) {
         const det = A.parseProxyStringDetailed(l);
-        if (det.ok) parsed.push(det.value);
-        else { badCnt++; if (!firstErr) firstErr = det.error; }
+        // A [刷新 URL] the engine would refuse makes the line invalid, as in the other forms.
+        const refBad = det.ok ? refreshUrlProblem(det.value.refreshUrl) : "";
+        if (det.ok && !refBad) parsed.push(det.value);
+        else { badCnt++; if (!firstErr) firstErr = refBad || det.error; }
       }
       if (!parsed.length) return toast(firstErr || "未识别到有效代理行", "err");
       const ex = A.getExtras();
