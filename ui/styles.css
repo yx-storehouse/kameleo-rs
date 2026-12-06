@@ -1173,6 +1173,10 @@ table.ry-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 /* proxy test result line (drawer + editor): text-only status colours */
 .test-ok { color: var(--green-text); font-weight: 500; }
 .test-bad { color: var(--red-text); font-weight: 500; }
+/* A result that is neither pass nor fail (刷新代理 IP: exit IP unchanged, restart needed): amber,
+   the darker tone on light backgrounds (same pair as .field-err.is-soft) */
+.test-warn { color: #9a5700; font-weight: 500; }
+:root:is([data-theme="dim"], [data-theme="dark"]) .test-warn { color: var(--amber-text); }
 .name-text { font-size: 12px; font-weight: 500; color: var(--text-1); padding: 0 8px; overflow: hidden; text-overflow: ellipsis; cursor: default; flex: 1; min-width: 0; }
 .name-inline-input {
   flex: 1; min-width: 0; width: 100%; height: 24px; padding: 0 7px; border-radius: 4px;
@@ -1322,6 +1326,18 @@ table.ry-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .px-bound { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow: hidden; }
 .px-bound > .rx-tag { flex-shrink: 1; min-width: 0; max-width: 100%; overflow: hidden; }
 .px-table td.col-sticky-right .btn + .btn { margin-left: 4px; }
+/* Engines with proxyRefresh (.px-rot-on): every action button sits on the row's middle line (the
+   icon-only 刷新代理 IP button has no text baseline), so busy or idle the row never moves. The
+   button is a 24px square whose icon turns while busy (.rot-ico). */
+.px-table.px-rot-on td.col-sticky-right .btn { vertical-align: middle; }
+/* …and only their 4px margins between them (no extra whitespace gap): 测活 + 刷新 + 复制 + 删除 fit
+   the 180px column at 1280 (the buttons set their own 12px type). */
+.px-table.px-rot-on td.col-sticky-right { font-size: 0; }
+.btn.xs.px-rot-btn { width: 24px; padding: 0; flex-shrink: 0; }
+.btn.px-rot-btn > svg { width: 14px; height: 14px; color: var(--icon-2); }
+.btn.px-rot-btn:hover:not(:disabled) > svg { color: var(--text-1); }
+.btn.px-rot-btn[aria-busy="true"] { cursor: progress; }
+.btn.px-rot-btn[aria-busy="true"] > svg { color: var(--brand); }
 /* 绑定窗口 has no fixed width: it takes what the fixed columns leave, so the table never outgrows
    its card (1280: 1042px); below the min-width the card scrolls horizontally as before. */
 table.px-table { min-width: 1000px; }
@@ -1745,6 +1761,11 @@ html.is-busy, html.is-busy * { cursor: progress !important; }
 /* A busy request button (setBtnBusy) stays enabled for its focus; a press meanwhile does nothing. */
 .btn.is-loading[aria-busy="true"] { cursor: progress; }
 @keyframes busyDim { to { opacity: 0.6; } }
+
+/* Edit-proxy drawer: 点击检测代理 IP and (engines with proxyRefresh) 刷新代理 IP side by side; the
+   refresh icon turns while the engine calls the rotation URL (up to ~65 s). */
+.ep-test-btns { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.btn[aria-busy="true"] .rot-ico { animation: spin 1s linear infinite; }
 
 /* Edit-proxy drawer: radio cards (32, r6, 12/400, filled 16px ring when checked) */
 .radio-cards { display: flex; gap: 8px; }
@@ -2178,6 +2199,20 @@ html.kbd-modality select.input:focus { border-color: var(--brand); }
    alone on a line ahead of a long unbroken word (a Windows path): that word breaks in place. */
 .toast-item .t-li { position: relative; display: block; margin-top: 2px; padding-left: 10px; color: var(--text-2); word-break: normal; overflow-wrap: anywhere; }
 .toast-item .t-li.has-dot::before { content: "·"; position: absolute; left: 0; top: 0; }
+/* A summary toast whose height must stay put (the 刷新代理 IP restart notice over the first rows):
+   one row per line, a too long line ends in an ellipsis. */
+.toast-item.is-oneline .t-li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+/* A row of such a summary (toastRow): only the name part gives way, never the result (.t-row-res):
+   the name's middle (.t-cut) ends in an ellipsis, past that the name part is clipped (fitToastCuts
+   shortens it first). The detail (.t-row-more) wraps onto a second row, which the fixed height
+   hides, unless the whole row fits. A result wider than the row itself (fitToastCuts then keeps only
+   its IP) never runs past it unmarked: it ends in an ellipsis. */
+.toast-item.is-oneline .t-li.t-row { display: flex; flex-wrap: wrap; align-content: flex-start; height: 18px; }
+.toast-item .t-row span { flex: none; white-space: pre; }
+.toast-item .t-row .t-row-main { display: flex; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.toast-item .t-row .t-row-res { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.toast-item .t-row .t-row-name { display: flex; flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.toast-item .t-row .t-cut { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* A start-warning toast updated in place (another window's warnings folded in): no second entry */
 .toast-item.is-update { animation: none; }
 .toast-item .t-foot { display: block; margin-top: 4px; color: var(--text-3); }

@@ -1760,8 +1760,24 @@
   }
   function getMode() { return "live"; }
 
+  // Optional engine features (2.1.3+), from the flags of /api/health. The UI reads health with every
+  // list refresh, so the flags are known from the first load on and follow a reconnect to another
+  // engine build. A flag counts only when it is literally true: an older engine (flag missing or
+  // false) keeps every v2.1.2 behaviour. Never probed with requests instead (probing
+  // /api/tools/refresh-proxy would really call a provider's rotation URL).
+  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt"]);
+  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false };
   async function getHealth() {
-    return await apiFetch("/api/health");
+    const res = await apiFetch("/api/health");
+    // An odd answer (not the health object) keeps what the last good one said.
+    if (res && typeof res === "object" && !Array.isArray(res)) {
+      engineCaps.known = true;
+      ENGINE_CAP_FLAGS.forEach((f) => { engineCaps[f] = res[f] === true; });
+    }
+    return res;
+  }
+  function engineCap(name) {
+    return engineCaps.known && ENGINE_CAP_FLAGS.includes(name) && engineCaps[name] === true;
   }
 
   async function listKernels() {
@@ -1941,11 +1957,16 @@
   //   write: a 409 re-reads and deletes only the keys nobody changed meanwhile (others' new entries are
   //   kept); a failure is not reported and its deletions are dropped (the next load tries again).
   // Resolves with the number of vault entries deleted.
+  // Engines with health.profileIdSnapshot (2.1.3+) take pruneBySnapshot below instead; the passes
+  // here are only the fallback for engines without that flag.
   const PRUNE_RECHECK_MS = 2000;
   async function pruneOrphanWindowSecrets(forget) {
     try {
       if (vault.loadPromise) await vault.loadPromise;
       if (vault.state !== "ready") return 0;
+      // The first list refresh normally read health already; if it failed, ask once here.
+      if (!engineCaps.known) { try { await getHealth(); } catch {} }
+      if (engineCap("profileIdSnapshot")) return await pruneBySnapshot(forget);
       const snap = new Map(); // vault key -> [window id (lower case), value]
       for (const [k, v] of vault.known) {
         let p = null;
@@ -2006,12 +2027,126 @@
     }
   }
 
+  // The same prune on engines with health.profileIdSnapshot (2.1.3+). GET /api/profile-ids answers
+  // every window id and every bin id from one database snapshot, so one read replaces the list / bin
+  // passes, the 2 s re-check and listedIds above:
+  //  1. the vault as this page holds it, version N (read at load, or written by this page since):
+  //     its "pmeta" keys are the candidates (a window's key is written only after the window was
+  //     created, so each candidate's window existed when that version was read);
+  //  2. then the ids: kept = active ∪ trashed ∪ legacy snapshot ids (an id can be in both lists);
+  //  3. a candidate whose window is in none of them is an orphan: the vault is written without the
+  //     orphans with baseVersion N, so the write lands only on exactly the vault they came from.
+  // A 409 (another page wrote the vault in between), or a version this page itself moved on meanwhile,
+  // restarts the whole sequence once from a fresh vault read (its new version and candidates) and
+  // fresh ids: a deletion worked out against an older vault is never merged into a newer one. Any
+  // other failure, an answer that is not two string arrays, two empty lists, or a second conflict
+  // prunes nothing (the next page load tries again). Pool / quick-create / account / snapshot keys
+  // are never touched; silent in every case. Resolves with the number of vault entries deleted.
+  function pmetaCandidates() {
+    const snap = new Map(); // vault key -> [window id (lower case), value]
+    for (const [k, v] of vault.known) {
+      let p = null;
+      try { p = JSON.parse(k); } catch {}
+      if (Array.isArray(p) && p.length === 3 && p[0] === "pmeta" && normId(p[1])) snap.set(k, [normId(p[1]), v]);
+    }
+    return snap;
+  }
+  const isIdList = (a) => Array.isArray(a) && a.every((x) => typeof x === "string");
+  // One vault step of the prune with vault.busy set, like pushVault: a regular save asked for
+  // meanwhile waits (vault.again) and runs right after.
+  async function withVaultBusy(fn) {
+    vault.busy = true;
+    try {
+      return await fn();
+    } finally {
+      vault.busy = false;
+      if (vault.again) { vault.again = false; scheduleVaultSync(); }
+    }
+  }
+  async function pruneBySnapshot(forget) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (vault.state !== "ready" || vault.busy) return 0;
+      if (attempt > 0) {
+        // Step 1 again: read the vault (new version). This page's own unsaved edits are merged into
+        // what it holds, as after any conflict, so the re-read never loses them.
+        const base = vault.known;
+        const read = await withVaultBusy(async () => {
+          try { await fetchVault(); } catch { return false; }
+          mergeAfterConflict(base);
+          return true;
+        });
+        if (!read || vault.state !== "ready") return 0;
+      }
+      const version = vault.version;
+      const snap = pmetaCandidates();
+      if (!snap.size) return 0;
+      const res = await apiFetch("/api/profile-ids");
+      if (!res || typeof res !== "object" || Array.isArray(res) || !isIdList(res.active) || !isIdList(res.trashed)) return 0;
+      // Two empty lists: an empty engine or a wrong answer; either way nothing goes.
+      if (!res.active.length && !res.trashed.length) return 0;
+      const known = new Set();
+      for (const x of [...res.active, ...res.trashed]) { const id = normId(x); if (id) known.add(id); }
+      legacyCache().forEach((s) => { const id = s && typeof s === "object" ? normId(s.id) : ""; if (id) known.add(id); });
+      // Synchronous from here up to the write (nothing else of this page runs in between).
+      if (vault.state !== "ready" || vault.busy) return 0;
+      if (vault.version !== version) {
+        // This page wrote the vault while the ids were read: same as a 409.
+        if (attempt === 0) continue;
+        return 0;
+      }
+      const keys = [];
+      const ids = new Set();
+      for (const [k, [id, v]] of snap) {
+        if (known.has(id) || vault.known.get(k) !== v) continue;
+        keys.push(k);
+        ids.add(id);
+      }
+      if (!keys.length) return 0;
+      // What a regular save would write now (this page's own changes included), minus the orphans.
+      const { next, local, slots, tombs } = nextVaultEntries();
+      keys.forEach((k) => { next.delete(k); local.delete(k); slots.delete(k); });
+      const outcome = await withVaultBusy(async () => {
+        let r;
+        try {
+          r = await apiFetch("/api/vault", { method: "PUT", json: { baseVersion: version, data: buildVaultData(next) } });
+        } catch (e) {
+          return e && e.status === 409 ? "conflict" : "fail";
+        }
+        if (Number.isFinite(Number(r?.version))) vault.version = Number(r.version);
+        vault.known = next;
+        markVaultSynced(local, slots, tombs);
+        // Only now that the vault no longer holds them: those windows' per-window extras go too
+        // (forget does not save), and the tombstones their removal leaves here are already done.
+        if (typeof forget === "function") forget(Array.from(ids));
+        trackTombs();
+        keys.forEach((k) => { vault.prune.delete(k); vault.localSlots.delete(k); });
+        saveExtras(false);
+        return "ok";
+      });
+      if (outcome === "ok") return keys.length;
+      if (outcome === "conflict" && attempt === 0) continue;
+      return 0;
+    }
+    return 0;
+  }
+
   async function getProfile(id) {
     return await apiFetch(`/api/profiles/${encodeURIComponent(id)}`);
   }
 
+  // lastOpenedAt (engine 2.1.3+) is read-only: the engine stamps it when a browser really started.
+  // A body carrying it is refused on a running window (409), so no profile write sends it, whatever
+  // object the caller built the body from (a listed profile, a fetched one, a legacy snapshot). The
+  // caller's object is left as it is.
+  function writableProfile(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) || !hasOwn(payload, "lastOpenedAt")) return payload;
+    const out = { ...payload };
+    delete out.lastOpenedAt;
+    return out;
+  }
+
   async function createProfile(payload) {
-    return await apiFetch("/api/profiles", { method: "POST", json: payload });
+    return await apiFetch("/api/profiles", { method: "POST", json: writableProfile(payload) });
   }
 
   // The organisational fields a PUT may change while the window runs (or is being opened / closed):
@@ -2028,7 +2163,8 @@
   // engineMessage; runLocked says which case it was).
   const PROFILE_RUN_LOCK_MSG = "窗口运行中，请先关闭窗口";
   const PROFILE_BUSY_MSG = "窗口正在进行其他操作，请稍后再试";
-  async function updateProfile(id, payload) {
+  async function updateProfile(id, payloadIn) {
+    const payload = writableProfile(payloadIn);
     try {
       return await apiFetch(`/api/profiles/${encodeURIComponent(id)}`, { method: "PUT", json: payload });
     } catch (e) {
@@ -2388,6 +2524,46 @@
     });
   }
 
+  // 刷新代理 IP (engine 2.1.3+, health.proxyRefresh): the engine calls the provider's rotation URL
+  // itself (one GET, 20 s, up to 3 redirects), waits settleMs and tests the new exit; a valid request
+  // always answers 200 { ok, refresh, test, testSkipped, profileId, running, starting }, an invalid
+  // one 4xx/5xx { error, code } (err.status / err.data, as every apiFetch error). The worst case is
+  // about 65 s, so this POST gets its own 90 s deadline (writes otherwise have none) and a hung
+  // engine ends as err.timeout. The body carries only the known fields: the rotation URL (a vault
+  // secret: sent here and nowhere else, never logged or kept), and either a proxy (the same shape as
+  // test-proxy, for a pool entry or a drawer's unsaved edits) or a window id (the engine tests that
+  // window's saved proxy).
+  const REFRESH_PROXY_TIMEOUT_MS = 90000;
+  async function refreshProxy({ refreshUrl, proxy = null, profileId = "" } = {}) {
+    const body = { refreshUrl: String(refreshUrl || "").trim() };
+    if (proxy && typeof proxy === "object") {
+      body.proxy = {
+        scheme: String(proxy.scheme || "none"),
+        host: String(proxy.host || "").trim(),
+        port: Number(proxy.port) || 0,
+        username: String(proxy.username || ""),
+        password: String(proxy.password || ""),
+      };
+    } else if (profileId) {
+      body.profileId = String(profileId);
+    }
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REFRESH_PROXY_TIMEOUT_MS);
+    try {
+      return await apiFetch("/api/tools/refresh-proxy", { method: "POST", json: body, signal: ctl.signal });
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error(`引擎 ${REFRESH_PROXY_TIMEOUT_MS / 1000} 秒内无响应`);
+        err.timeout = true;
+        throw err;
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function cacheProxyGeo(profileId, geo) {
     if (!extras.proxyGeoCache || typeof extras.proxyGeoCache !== "object") {
       extras.proxyGeoCache = Object.create(null);
@@ -2435,6 +2611,7 @@
     init,
     getMode,
     getHealth,
+    engineCap,
     listKernels,
     installKernel,
     listProfiles,
@@ -2470,6 +2647,7 @@
     generateFingerprint,
     searchFingerprints,
     testProxy,
+    refreshProxy,
     cacheProxyGeo,
     getCookies,
     setCookies,

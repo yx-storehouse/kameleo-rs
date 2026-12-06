@@ -82,6 +82,7 @@
     testingAllProxies: false,
     testingProxyIds: new Set(),
     testingPoolIds: new Set(), // proxy-pool entry ids with a 测活 in flight (proxies page)
+    rotatingProxy: new Set(), // rotKey()s with a 刷新代理 IP in flight: one per window / pool entry
     legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
     legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
@@ -229,6 +230,14 @@
     if (!Array.isArray(p?.tags)) return [];
     return p.tags.map((t) => asStr(t).trim()).filter(Boolean);
   }
+
+  // Optional engine features (2.1.3+): profileIdSnapshot, proxyRefresh, profileLastOpenedAt, from
+  // the flags of /api/health (adapter engineCap). Off on an older engine, which keeps the v2.1.2
+  // behaviour: 复制刷新链接 only, the 最后更新 column.
+  const cap = (name) => Boolean(A.engineCap?.(name));
+  // 最后打开 without a stamp: opens before 2.1.3 were never recorded (not back-filled).
+  const LAST_OPENED_WHY = "v2.1.3 起开始记录，之前的打开不显示";
+  const LAST_OPENED_NONE = `暂无打开记录\n${LAST_OPENED_WHY}`;
 
   function hasValidProxy(p) {
     const px = p?.proxy && typeof p.proxy === "object" ? p.proxy : {};
@@ -535,6 +544,10 @@
   // such a toast is never line-clamped (each line is information that must stay readable: start
   // warnings), is a little wider and stays longer (2s per line, or opts.life).
   // opts.replace: a toast of this page to update in place (same slot in the stack, no new toast).
+  // opts.oneLine (list only): every bullet stays one row, a too long one ends in an ellipsis (a
+  // summary whose height must not grow over the rows: the 刷新代理 IP restart notice).
+  // opts.rows (with oneLine): bullet i is built from rows[i] (toastRow: a window, its result), when
+  // given, instead of its text (msg still holds that line as plain text).
   // toastLast is the element shown (or refreshed) by this call.
   function toast(msg, type = "ok", opts = {}) {
     const stack = $("#toast");
@@ -554,7 +567,7 @@
     if (inPlace) clearTimeout(toastTimers.get(old));
     else while (stack.children.length >= 3) stack.firstElementChild.remove();
     const el = document.createElement("div");
-    el.className = `toast-item ${kind}${list ? " is-list" : ""}`;
+    el.className = `toast-item ${kind}${list ? " is-list" : ""}${list && opts?.oneLine ? " is-oneline" : ""}`;
     el.setAttribute("role", kind === "err" ? "alert" : "status");
     el.innerHTML = `${TOAST_ICONS[kind]}<span class="t-msg"></span><button type="button" class="t-close" aria-label="关闭">${ICON_X_SVG}</button>`;
     const msgEl = el.querySelector(".t-msg");
@@ -563,11 +576,13 @@
       head.className = "t-title";
       head.textContent = lines[0];
       msgEl.appendChild(head);
-      for (const ln of lines.slice(1)) {
+      const rows = opts.oneLine && Array.isArray(opts.rows) ? opts.rows : [];
+      for (const [i, ln] of lines.slice(1).entries()) {
         const li = document.createElement("span");
         const dot = ln.startsWith("· ");
         li.className = dot ? "t-li has-dot" : "t-li";
-        li.textContent = dot ? ln.slice(2) : ln;
+        if (rows[i] && typeof rows[i] === "object") toastRow(li, rows[i]);
+        else li.textContent = dot ? ln.slice(2) : ln;
         msgEl.appendChild(li);
       }
       if (opts.foot) {
@@ -584,8 +599,79 @@
       el.classList.add("is-update"); // no second entry animation for an update in place
       stack.replaceChild(el, old);
     } else stack.appendChild(el);
+    fitToastCuts(el);
     armToast(el, life);
     toastLast = el;
+  }
+
+  // Text split into the characters a reader sees (an emoji flag or a combined mark stays whole).
+  const graphemes = (s) => (typeof Intl.Segmenter === "function"
+    ? Array.from(new Intl.Segmenter().segment(asStr(s)), (x) => x.segment)
+    : Array.from(asStr(s)));
+
+  // A one-row line of a oneLine list toast, KM-3 「name」：result detail, from row = { code, cut, end,
+  // res, more } (plain text; the name is cut + end). The result (res) always shows in full and only
+  // the name part (.t-row-name) gives way, by the layout (styles.css), not by counting characters:
+  // the name's middle (cut) ends in an ellipsis, so the KM code and the name's end stay (past that,
+  // fitToastCuts). more (a detail after res) shows only when the whole row fits (else it wraps onto
+  // a second row the row's height hides).
+  function toastRow(li, row) {
+    const part = (cls, text = "") => {
+      const s = document.createElement("span");
+      if (cls) s.className = cls;
+      s.textContent = asStr(text);
+      return s;
+    };
+    const name = part("t-row-name");
+    name.append(part("", row.code), part("", row.code ? " 「" : "「"), part("t-cut", row.cut), part("", row.end), part("", "」："));
+    const main = part("t-row-main");
+    main.append(name, part("t-row-res", row.res));
+    li.classList.add("t-row");
+    li.append(main);
+    if (asStr(row.more)) li.append(part("t-row-more", row.more));
+  }
+
+  // The name part of a toastRow line, once shown: the CSS ellipsis of its cut ends at a whole
+  // character and leaves the rest of the box blank (a gap before the name's end), so the cut is set
+  // to the characters its box holds and "…", measured (the CSS one stays the fallback). A result too
+  // long to leave room for even 「…end」 (an IPv6 exit) then drops the name's end, then the name,
+  // then the KM code (「KM-3…：」, 「…：」, then nothing): never a clipped code or end that could read
+  // as another window's. A result wider than the whole row (an IPv6 exit in a wide font) first drops
+  // its label (新出口 / 未变化) and keeps its last word, the IP, whose end tells the windows apart.
+  function fitToastCuts(el) {
+    // Sub-pixel widths (clientWidth / scrollWidth round): a box and its text.
+    const textWidth = (node) => { const r = document.createRange(); r.selectNodeContents(node); return r.getBoundingClientRect().width; };
+    const fits = (node) => textWidth(node) <= node.getBoundingClientRect().width + 0.01;
+    for (const name of el.querySelectorAll(".t-row-name")) {
+      if (name.children.length !== 5) continue;
+      const [code, open, cut, end, close] = name.children;
+      const res = name.parentElement?.querySelector(":scope > .t-row-res");
+      if (res && !fits(res)) res.textContent = res.textContent.replace(/^.*\s/, "");
+      if (!fits(cut)) {
+        const room = cut.getBoundingClientRect().width;
+        const cs = graphemes(cut.textContent);
+        const set = (n) => { cut.textContent = `${cs.slice(0, n).join("").replace(/[-_.#·\s]+$/, "")}…`; };
+        let lo = 0;
+        let hi = cs.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          set(mid);
+          if (textWidth(cut) <= room) lo = mid;
+          else hi = mid - 1;
+        }
+        set(lo);
+      }
+      const steps = [
+        () => { end.textContent = ""; },
+        () => { open.textContent = ""; close.textContent = "："; },
+        () => { code.textContent = ""; },
+        () => { cut.textContent = ""; close.textContent = ""; },
+      ];
+      for (const step of steps) {
+        if (fits(name) && fits(cut)) break; // (the cut shrinks first: its overflow hides under the rest)
+        step();
+      }
+    }
   }
 
   // Busy state of a button whose request is in flight: aria-busy + aria-disabled and the delayed
@@ -1722,6 +1808,9 @@
       renderShellStatus();
       renderWindowsTable();
       renderSecondaryDynamic();
+      // Health came with this refresh: an open edit-proxy drawer follows the engine's flags (a
+      // reconnect to an older / newer build hides / shows 刷新代理 IP).
+      if ($("#drawer-edit-proxy")?.classList.contains("open")) syncEpRotateBtn();
       updateRefreshTips();
       if (!silent) toast("列表与引擎状态已刷新");
     } catch (e) {
@@ -2028,12 +2117,17 @@
       const t = new Date(v || 0).getTime();
       return Number.isFinite(t) ? t : 0;
     };
+    // The date column is 最后打开 on engines that stamp lastOpenedAt: a window never opened (no
+    // key) counts as the oldest, so it sorts last descending and first ascending (as the engine's
+    // /api/profiles/search does).
+    const byOpened = !isRecycle && cap("profileLastOpenedAt");
     list.sort((a, b) => {
       let r = 0;
       if (key === "code") r = byCode(a, b);
       else if (key === "name") r = asStr(a.name).localeCompare(asStr(b.name), "zh-CN");
       else if (key === "folder") r = asStr(a.folder, "Default").localeCompare(asStr(b.folder, "Default"), "zh-CN");
       else if (key === "updated" && isRecycle) r = tsOf(a.deletedAt) - tsOf(b.deletedAt);
+      else if (key === "updated" && byOpened) r = tsOf(asStr(a.lastOpenedAt)) - tsOf(asStr(b.lastOpenedAt));
       else if (key === "updated") r = new Date(a.updatedAt || a.createdAt || 0).getTime() - new Date(b.updatedAt || b.createdAt || 0).getTime();
       else r = new Date(a.createdAt || a.updatedAt || 0).getTime() - new Date(b.createdAt || b.updatedAt || 0).getTime();
       // ties keep a stable, predictable order (newest 编号 first) so a refresh never reshuffles rows
@@ -2076,6 +2170,12 @@
     return { bookmarks, extensions };
   }
 
+  // The date column (key "updated", kept for stored layouts and sorts): 最后打开 (lastOpenedAt) on
+  // engines with profileLastOpenedAt, else its stored label 最后更新 (updatedAt).
+  function dateColLabel(c) {
+    return cap("profileLastOpenedAt") ? "最后打开" : asStr(c?.label, "最后更新");
+  }
+
   function getVisibleColumns() {
     const ex = A.getExtras();
     if (!Array.isArray(ex.columns) || !ex.columns.length) ex.columns = JSON.parse(JSON.stringify(A.DEFAULT_COLUMNS));
@@ -2090,9 +2190,11 @@
       sortDir: state.sortDir,
       showNotes: Boolean(ex.showNotes),
       recycle: state.activeTab === "recycle",
+      opened: cap("profileLastOpenedAt"),
     });
-    // In the recycle bin the 最后更新 column shows when the window was deleted (and its size).
-    const colLabel = (c) => (c.key === "updated" && state.activeTab === "recycle" ? "删除时间" : c.label);
+    // In the recycle bin the 最后更新 column shows when the window was deleted (and its size); on an
+    // engine that stamps lastOpenedAt it is 最后打开 elsewhere.
+    const colLabel = (c) => (c.key === "updated" ? (state.activeTab === "recycle" ? "删除时间" : dateColLabel(c)) : c.label);
     if (state.lastTheadSig === sig && $("#profiles-thead").children.length) {
       return;
     }
@@ -2559,10 +2661,13 @@
     empty.classList.add("hidden");
 
     const stableCodeMap = buildStableProfileCodeMap(isRecycle ? state.recycleBin : state.profiles);
+    const byOpened = !isRecycle && cap("profileLastOpenedAt"); // the date column shows lastOpenedAt
     const nextTbodyHtml = pageItems.map((p, idx) => {
       const running = p.status?.state === "Running";
       const busy = state.busyIds.has(p.id);
       const pxTesting = state.testingProxyIds.has(p.id);
+      // 刷新代理 IP in flight for this window (up to ~65 s): its flag node spins meanwhile.
+      const pxRotating = !isRecycle && state.rotatingProxy.has(rotKey("win", p.id));
       const osFam = asLow(p.fingerprint?.os?.family, "windows") || "windows";
       const bp = asLow(p.fingerprint?.browser?.product, "chrome") || "chrome";
       const major = asStr(p.fingerprint?.browser?.major);
@@ -2601,8 +2706,8 @@
                   ${safeGet(OS_SVG, osFam, OS_SVG.windows)}
                 </button>
                 <span class="chain-dash"></span>
-                <button type="button" class="chain-node is-flag" data-flag-kind="${flagSt.kind}" ${isRecycle ? "disabled title=\"回收站中的窗口不可更换代理，请先恢复\"" : `data-act="proxy-menu" data-id="${pid}" data-hover-node="proxy:${pid}" aria-label="代理 IP"`}>
-                  ${pxTesting
+                <button type="button" class="chain-node is-flag" data-flag-kind="${flagSt.kind}" ${isRecycle ? "disabled title=\"回收站中的窗口不可更换代理，请先恢复\"" : `data-act="proxy-menu" data-id="${pid}" data-hover-node="proxy:${pid}" aria-label="${pxRotating ? "代理 IP（正在刷新）" : "代理 IP"}"${pxRotating ? ` aria-busy="true"` : ""}`}>
+                  ${pxTesting || pxRotating
                     ? `<svg class="spinning tint-brand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
                     : flagNodeHtml(flagSt, 16)}
                 </button>
@@ -2674,7 +2779,12 @@
           </td>`,
         updated: () => (isRecycle
           ? `<td class="cell-date c-updated is-trash" title="删除于 ${esc(fmtTime(p.deletedAt))}"><span class="d-main">${esc(fmtTime(p.deletedAt).slice(0, 16))}</span><span class="d-sub">${isSnapshot ? "仅配置" : esc(fmtBytes(p.sizeBytes))}</span></td>`
-          : `<td class="cell-date c-updated">${esc(fmtTime(p.updatedAt || p.createdAt))}</td>`),
+          : byOpened
+            // 最后打开: "-" for a window never opened (or opened before the engine kept the time:
+            // the tip says so, an empty column right after the upgrade is expected); the 最后更新
+            // time stays in the cell's tip (the app's own tip, not a native title).
+            ? `<td class="cell-date c-updated" data-tip="${esc(`${asStr(p.lastOpenedAt) ? "" : `${LAST_OPENED_NONE}\n`}最后更新：${fmtTime(p.updatedAt || p.createdAt)}`)}">${esc(fmtTime(p.lastOpenedAt))}</td>`
+            : `<td class="cell-date c-updated">${esc(fmtTime(p.updatedAt || p.createdAt))}</td>`),
         proxy: () => `<td class="mono" style="font-size:12px;color:${badPx ? "var(--red)" : "var(--text-2)"}">${hasPx ? `${esc(pxScheme.toUpperCase())} ${esc(pxHost)}:${esc(pxPort)}` : badPx ? `${esc(pxScheme.toUpperCase())} 配置不完整` : "直连"}</td>`,
         kernel: () => `<td class="cell-kernel">${esc(browserName(bp))} ${esc(major)} · ${esc(osName(osFam))}</td>`,
         other: () => `
@@ -2982,6 +3092,7 @@
     // The refresh URL itself (it often carries an API token) never goes into an attribute.
     if (hasRefresh) { refreshBtn.removeAttribute("data-tip"); refreshBtn.setAttribute("aria-label", "复制刷新链接（在浏览器中打开以更换出口 IP）"); }
     else { refreshBtn.setAttribute("data-tip", "未配置刷新链接：可在「编辑代理 IP」中填写刷新 URL"); refreshBtn.removeAttribute("aria-label"); }
+    syncRotateMenuItem($("#pxm-rotate-btn"), id, rotateOffReason(p));
     // A direct window has nothing to test or delete (Roxy filters noproxy rows out of testing).
     const isDirect = !hasPx && !hasIncompleteProxy(p);
     $("#pxm-test-btn").disabled = isDirect;
@@ -3068,6 +3179,7 @@
     // Single-window items are disabled while the menu targets several windows.
     $$("#ctx-menu [data-ctx]").forEach((b) => { b.disabled = multi && !CTX_MULTI_ACTS.has(b.dataset.ctx); });
     if (!multi) $("#ctx-px-refresh").disabled = !hasRefresh;
+    syncRotateMenuItem($("#ctx-px-rotate"), id, isRec ? "回收站中的窗口" : rotateOffReason(p), multi);
     const noProxy = (t) => !hasValidProxy(t) && !hasIncompleteProxy(t);
     const allDirect = !isRec && targets.every(noProxy);
     $$('#ctx-menu [data-ctx="test-proxy"], #ctx-menu [data-ctx="unbind-proxy"]').forEach((b) => { if (allDirect) b.disabled = true; });
@@ -3163,7 +3275,10 @@
         ? `<span class="lat-err">上次检测失败：${esc(lastFail)}</span>`
         : lastOkLat
           ? `<span class="lat-ok">上次检测：已连通 · 延迟 ${esc(lastOkLat)}</span> · 未获取到出口地区（GeoIP 不可达）`
-          : "点击检测可实时获取出口 IP、地区、时区与延迟。";
+          : EP_TEST_HINT;
+    // After the line above: a refresh of this window still running (started from a menu) says so there.
+    delete $("#ep-test-out").dataset.rotBusy;
+    syncEpRotateBtn();
 
     syncEditProxyUi(p);
     openMask("#drawer-edit-proxy");
@@ -3725,15 +3840,607 @@
     return results;
   }
 
-  // 复制刷新链接: the engine does not call a provider's rotation URL itself, so the UI cannot rotate
-  // the exit IP; it copies the link (a vault secret, copied on this click only, never shown) and says
-  // what to do next. No automatic re-test: the IP only changes once the link was opened.
+  // 复制刷新链接: an engine without proxyRefresh does not call a provider's rotation URL itself, so
+  // the UI cannot rotate the exit IP there; it copies the link (a vault secret, copied on this click
+  // only, never shown) and says what to do next. No automatic re-test: the IP only changes once the
+  // link was opened. (Engines with proxyRefresh offer 刷新代理 IP below; this stays the secondary item.)
   const REFRESH_COPIED_MSG = "已复制刷新链接：在浏览器中打开以更换 IP，然后点「测试代理 IP」";
   async function refreshDynamicProxyForProfile(id) {
     if (!(await refreshSecretReady("pmeta", id, "复制刷新链接"))) return;
     const meta = safeGet(A.getExtras().proxyMeta, id, {});
     if (!meta.refreshUrl) return toast("该代理为静态代理，未配置刷新链接", "warn");
     if (await copyText(meta.refreshUrl, "刷新链接", { quiet: true })) toast(REFRESH_COPIED_MSG);
+  }
+
+  // --------------------------------------------------------------------------
+  // 刷新代理 IP (engines whose /api/health says proxyRefresh, 2.1.3+): the engine calls the rotation
+  // URL itself (A.refreshProxy), waits for the provider to switch and tests the new exit; the UI sends
+  // the URL from the vault (or the edit-proxy drawer's field) and shows the result. One refresh per
+  // window / pool entry at a time in this page (the engine also refuses a second call of the same
+  // URL: 409 refresh_in_progress). The URL never goes into the DOM, an attribute, a tooltip, a toast,
+  // the console or localStorage; text the engine or the provider sent back is shown only as toast /
+  // result text (textContent or esc) and with every piece of that URL blanked (refreshEcho).
+  // --------------------------------------------------------------------------
+  const rotKey = (kind, id) => `${kind}:${asStr(id)}`; // "win:<window id>" | "pool:<pool entry id>"
+  const ROTATE_FAIL_ZH = Object.freeze(Object.assign(Object.create(null), {
+    timeout: "刷新链接超时（20 秒）",
+    dns: "无法解析刷新链接的域名",
+    blocked_address: "刷新链接指向本机或内网地址，已拦截",
+    connect: "无法连接刷新链接",
+    redirect_blocked: "刷新链接的跳转被拦截",
+    provider_failed: "代理商返回失败",
+  }));
+  const ROTATE_API_ERR_ZH = Object.freeze(Object.assign(Object.create(null), {
+    invalid_body: "请求格式不对",
+    invalid_url: "刷新链接格式不对（需为 http:// 或 https:// 链接，不能含空格）",
+    blocked_address: "刷新链接指向本机或内网地址，已拦截",
+    invalid_proxy: "代理配置不对，无法检测",
+    invalid_profile_id: "窗口 ID 无效",
+    profile_not_found: "窗口不存在（可能已被删除）",
+    internal: "引擎内部错误",
+  }));
+  const ROTATE_SKIP_ZH = Object.freeze(Object.assign(Object.create(null), {
+    no_proxy: "未配置代理",
+    disabled: "已关闭 IP 检测",
+    invalid_stored_proxy: "已保存的代理格式不对",
+  }));
+  const ROTATE_IN_PROGRESS_MSG = "这条刷新链接正在被其他窗口或页面刷新，请稍候";
+  const ROTATE_RESTART_LINE = "窗口正在运行，浏览器仍用启动时的出口，重启窗口后生效";
+  const ROTATE_STARTING_LINE = "窗口正在启动，浏览器用的是刷新前的出口，重启窗口后生效";
+  const ROTATE_BUSY_TIP = "正在刷新代理 IP…（最长约 1 分钟）";
+  const EP_TEST_HINT = "点击检测可实时获取出口 IP、地区、时区与延迟。";
+  const ROT_ICON_SVG = `<svg class="rot-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+
+  // Text the engine or the provider sent back about a refresh (refresh.error / refresh.body / an
+  // error's text), for a toast or the drawer's result line: whitespace folded, cut to ~120
+  // characters, and every piece of the rotation URL in it blanked. The engine already redacts the
+  // key; this is a second guard so the link never reaches the page in any form.
+  function refreshEcho(text, url) {
+    let t = asStr(text).replace(/\s+/g, " ").trim();
+    const u = asStr(url).trim();
+    if (t && u) {
+      const parts = new Set([u]);
+      try {
+        const x = new URL(u);
+        const add = (s) => { if (s && s.length >= 4) { parts.add(s); try { parts.add(encodeURIComponent(s)); } catch {} } };
+        x.searchParams.forEach((v) => add(v));
+        x.pathname.split("/").forEach((s) => { if (s.length >= 8) add(s); });
+        add(x.username);
+        add(x.password);
+        add(x.search.slice(1));
+      } catch {}
+      for (const s of Array.from(parts).sort((a, b) => b.length - a.length)) t = t.split(s).join("***");
+    }
+    return t.length > 120 ? `${t.slice(0, 119)}…` : t;
+  }
+
+  // A name cut to about `max` units (a CJK / full-width character counts 2, any other 1) keeping its
+  // head AND its end: windows made in a batch share a prefix and differ only at the end
+  // (「TikTok-US-店铺-01」…「-06」), so a plain cut makes them alike.
+  function clipMid(s, max) {
+    const cs = Array.from(asStr(s));
+    const w = (c) => (c.codePointAt(0) >= 0x2e80 ? 2 : 1);
+    if (cs.reduce((n, c) => n + w(c), 0) <= max) return cs.join("");
+    const room = Math.max(2, max - 2); // the ellipsis
+    let tail = [];
+    let used = 0;
+    for (let i = cs.length - 1; i >= 0 && used + w(cs[i]) <= Math.ceil(room / 2); i--) { tail.unshift(cs[i]); used += w(cs[i]); }
+    const head = [];
+    for (let i = 0; i < cs.length - tail.length && used + w(cs[i]) <= room; i++) { head.push(cs[i]); used += w(cs[i]); }
+    if (!head.length && !tail.length) tail = [cs[cs.length - 1]];
+    return `${head.join("")}…${tail.join("")}`;
+  }
+
+  // Refresh results of windows that run (or are starting): the browser keeps the exit it started
+  // with, so the result says to restart, in ONE warn toast naming the window; while it is up, the
+  // next such window's result folds into it (a refresh of several windows never piles toasts up).
+  // Two or more windows read as a summary: a line per window with its KM code (unique), its name
+  // and its result, at most 4 lines of one row each (the newest 3 and 另有 N 个窗口：KM-…), so the
+  // toast never grows over the first row. A row too long for the toast cuts the name only, in the
+  // middle (a batch's names differ at the end): the result (tag: the new exit IP …) always shows in
+  // full, its detail (more) only when the whole row fits (toastRow, fitToastCuts).
+  // e: { key, pid (window id, "" for none), name, brief, tag, more, starting }; refreshOnly: only
+  // bring a notice already up that names e.key up to date (the drawer shows the result itself).
+  const rotRestartToast = { el: null, entries: [] };
+  // A name as [head, end] for a summary row: the end stays when the row cuts the name. A longer
+  // name's end is its last part after a separator (「-02」 of 「TikTok-US-店铺-02」), or its last 6
+  // characters when there is none close to the end.
+  function nameEnds(s) {
+    const cs = graphemes(s);
+    if (cs.length <= 10) return [cs.join(""), ""];
+    let at = cs.length - 6;
+    for (let i = cs.length - 2; i >= cs.length - 7; i--) if (/^[-_.#·\s]$/.test(cs[i])) { at = i; break; }
+    return [cs.slice(0, at).join(""), cs.slice(at).join("")];
+  }
+  function postRotateRestart(e, refreshOnly = false) {
+    const cur = rotRestartToast.el;
+    const live = cur && cur.isConnected && !cur.classList.contains("leaving") ? cur : null;
+    const before = live ? rotRestartToast.entries : [];
+    if (refreshOnly && !before.some((x) => x.key === e.key)) return;
+    const entries = [...before.filter((x) => x.key !== e.key), e];
+    const flat = (s) => asStr(s).replace(/\s+/g, " ").trim(); // a line break in a name never adds a line
+    if (entries.length === 1) {
+      const name = flat(e.name);
+      toast(`${name ? `${clipMid(name, 28)} ` : ""}已刷新代理 IP\n· ${flat(e.brief)}\n· ${e.starting ? ROTATE_STARTING_LINE : ROTATE_RESTART_LINE}`, "warn", { list: true, replace: live });
+    } else {
+      const codes = buildStableProfileCodeMap(state.profiles);
+      const label = (x) => {
+        const p = x.pid ? state.profiles.find((q) => q.id === x.pid) : null;
+        const n = p ? codes.get(p.id) : 0;
+        return { code: n ? `KM-${n}` : "", name: flat(p?.name || x.name) || "窗口" };
+      };
+      const rowOf = (x) => {
+        const { code, name } = label(x);
+        const [cut, end] = nameEnds(name);
+        return { code, cut, end, res: flat(x.tag), more: flat(x.more) };
+      };
+      const MAX_LINES = 4;
+      const shown = entries.length > MAX_LINES ? entries.slice(-(MAX_LINES - 1)) : entries;
+      const rows = shown.map(rowOf);
+      const lines = rows.map((r) => `· ${r.code ? `${r.code} ` : ""}「${r.cut}${r.end}」：${r.res}${r.more}`);
+      if (entries.length > MAX_LINES) {
+        // KM codes until the row ends in an ellipsis
+        const rest = entries.slice(0, entries.length - shown.length);
+        const names = rest.slice(0, 20).map((x) => { const { code, name } = label(x); return code || `「${clipMid(name, 10)}」`; });
+        lines.push(`· 另有 ${rest.length} 个窗口：${names.join("、")}${rest.length > names.length ? " 等" : ""}`);
+      }
+      toast(`${entries.length} 个窗口已刷新代理 IP，重启窗口后生效\n${lines.join("\n")}`, "warn",
+        { list: true, oneLine: true, rows, foot: "浏览器仍用启动时的出口，重启这些窗口后生效", replace: live, life: Math.min(14000, 6000 + 1500 * lines.length) });
+    }
+    rotRestartToast.el = toastLast;
+    rotRestartToast.entries = entries;
+  }
+
+  // One refresh call and its result toast ("<name> 已刷新代理 IP，…": ctx.name prefixes it).
+  // ctx.onRefreshed(test, res) runs when the provider switched (test: the new exit's test result, or
+  // null when it was skipped) before the toast, so the row / entry already shows the new exit.
+  // ctx.quiet(): true while the caller shows the result itself (the edit-proxy drawer's result
+  // line, which also says 重启窗口后生效), asked when the result comes in (the drawer may have
+  // opened or closed meanwhile): no toast then, not even the restart notice (one already
+  // up that names this window is only brought up to date). ctx.pid: the window refreshed (its KM
+  // code in the restart notice). ctx.fixHint (string or function): where to fix a rejected rotation
+  // URL. Resolves with a summary for an inline result line:
+  // { ok, type: ok|warn|err, text, geo?, same?, restart? } (text: plain, never the URL).
+  async function runProxyRotate(ctx) {
+    const who = ctx.name ? `${ctx.name} ` : "";
+    const say = (msg, type, opts) => { if (!ctx.quiet?.()) toast(msg, type, opts); };
+    const fixHint = () => asStr(typeof ctx.fixHint === "function" ? ctx.fixHint() : ctx.fixHint);
+    let res;
+    try {
+      res = await A.refreshProxy(ctx.body);
+    } catch (e) {
+      const code = asStr(e?.data && typeof e.data === "object" ? e.data.code : "");
+      if (e?.status === 409 && code === "refresh_in_progress") {
+        const text = ctx.name ? `${ctx.name} 的刷新链接正在被其他窗口或页面刷新，请稍候` : ROTATE_IN_PROGRESS_MSG;
+        say(text, "info");
+        return { ok: false, type: "warn", text: ROTATE_IN_PROGRESS_MSG };
+      }
+      // A known error code has its own Chinese reason (the engine's English text is not repeated);
+      // only an unknown one shows what the engine said.
+      let why = "";
+      let detail = "";
+      if (e?.timeout) why = asStr(e.message, "引擎无响应");
+      else if (!e?.status) why = "无法连接引擎";
+      else if (e.status === 401 || e.status === 403) why = "无权调用（令牌无效），请刷新页面后重试";
+      else {
+        why = safeGet(ROTATE_API_ERR_ZH, code, "");
+        if (why && (code === "invalid_url" || code === "blocked_address") && fixHint()) why += `，${fixHint()}`;
+        if (!why) {
+          why = e.status === 404 ? "当前引擎不支持刷新代理 IP" : `引擎返回 HTTP ${e.status}`;
+          detail = refreshEcho(e?.data && typeof e.data === "object" ? e.data.error : "", ctx.url);
+        }
+      }
+      const text = `刷新代理 IP 失败：${why}${detail && detail !== why ? `（${detail}）` : ""}`;
+      say(`${who}${text}`, "err");
+      return { ok: false, type: "err", text };
+    }
+    const rf = res && typeof res === "object" && res.refresh && typeof res.refresh === "object" ? res.refresh : null;
+    if (!rf) {
+      say(`${who}刷新代理 IP 失败：引擎返回格式无效`, "err");
+      return { ok: false, type: "err", text: "刷新代理 IP 失败：引擎返回格式无效" };
+    }
+    if (rf.ok !== true) {
+      const code = asStr(rf.code);
+      const st = Number(rf.httpStatus);
+      let why = code === "http_status"
+        ? `代理商返回 HTTP ${Number.isInteger(st) && st > 0 ? st : "错误"}`
+        : safeGet(ROTATE_FAIL_ZH, code, "") || refreshEcho(rf.error, ctx.url) || "刷新失败";
+      if (code === "blocked_address" && fixHint()) why += `，${fixHint()}`;
+      const body = refreshEcho(rf.body, ctx.url);
+      if (body) say(`${who}刷新代理 IP 失败\n· ${why}\n· 代理商返回：${body}`, "err", { list: true });
+      else say(`${who}刷新代理 IP 失败：${why}`, "err");
+      return { ok: false, type: "err", text: `刷新代理 IP 失败：${why}${body ? `（代理商返回：${body}）` : ""}` };
+    }
+    const test = res.test && typeof res.test === "object" ? res.test : null;
+    try { ctx.onRefreshed?.(test, res); } catch {}
+    // text: the whole sentence (toast / result line); brief: the same without 已刷新代理 IP (the
+    // restart notice of one window); tag + more: the short form for a line of the restart summary
+    // (tag always, more only when the line has room).
+    let out;
+    if (!test) {
+      const skip = asStr(res.testSkipped);
+      const why = safeGet(ROTATE_SKIP_ZH, skip, "");
+      const brief = `${why ? `${why}，` : ""}未检测新出口`;
+      out = { ok: true, type: skip === "disabled" ? "ok" : "warn", text: `已刷新代理 IP；${brief}`, brief, tag: why || "未检测新出口", more: why ? "，未检测新出口" : "", skipped: true };
+    } else if (test.ok) {
+      const geo = test.geo && typeof test.geo === "object" ? test.geo : null;
+      const ip = asStr(geo?.ip).trim();
+      // The same exit as before: the provider has not switched yet (or is cooling down).
+      const same = Boolean(ip && ctx.prevIp && ip === ctx.prevIp);
+      if (!ip) {
+        const brief = "代理已连通，未获取到出口 IP（GeoIP 不可达）";
+        out = { ok: true, type: "ok", text: `已刷新代理 IP，${brief}`, brief, tag: "已连通，未获取到出口 IP", more: "", geo };
+      } else if (same) {
+        const brief = `出口 IP 未变化（${ip}，${geoLabel(geo)}），代理商可能尚未切换，可稍后再刷新`;
+        // tag: as wide as 新出口 <ip> (a 39-character IPv6 exit fits a summary row with either)
+        out = { ok: true, type: "warn", text: `已调用刷新链接，但${brief}`, brief, tag: `未变化 ${ip}`, more: `（${geoLabel(geo)}）`, geo, same };
+      } else {
+        const brief = `新出口 ${ip}（${geoLabel(geo)}）`;
+        out = { ok: true, type: "ok", text: `已刷新代理 IP，${brief}`, brief, tag: `新出口 ${ip}`, more: `（${geoLabel(geo)}）`, geo, same };
+      }
+    } else {
+      const why = proxyTestErrText(test);
+      const brief = `代理检测失败：${why}`;
+      out = { ok: true, type: "warn", text: `已刷新代理 IP，但${brief}`, brief, tag: "代理检测失败", more: `：${why}`, testFailed: true };
+    }
+    if (res.running === true || res.starting === true) {
+      out.restart = true;
+      // The drawer showing this window says it in its result line: no toast over the drawer's title.
+      postRotateRestart({ key: ctx.key || ctx.name, pid: asStr(ctx.pid), name: ctx.name, brief: out.brief, tag: out.tag, more: out.more,
+        starting: res.running !== true }, Boolean(ctx.quiet?.()));
+    } else {
+      say(`${who}${out.text}`, out.type);
+    }
+    return out;
+  }
+
+  // The exit test of a refresh, into the caches a 测试代理 IP fills (latency / failure reason,
+  // exit geo): the rows' flags, tips and inspector show the new exit. Every window on the very same
+  // proxy (proxySig: endpoint and login) shares that exit, so all of them get it, not only the one
+  // the refresh came from. The old exit's geo is stale once the provider switched, so it goes when
+  // the test brought none. A window whose proxy changed meanwhile is not touched (the result is
+  // about the old one).
+  function applyRotateToWindows(testedSig, test) {
+    if (!testedSig || testedSig.startsWith("none|")) return;
+    const hit = state.profiles.filter((x) => hasValidProxy(x) && proxySig(x.proxy) === testedSig);
+    if (!hit.length) return;
+    const geo = test && test.ok && test.geo && typeof test.geo === "object" ? test.geo : null;
+    for (const x of hit) {
+      if (!test) {
+        safeDel(state.proxyLatency, x.id);
+      } else if (test.ok) {
+        const ms = Number(test.latencyMs) || Number(test.geo?.latencyMs) || 0;
+        safeSet(state.proxyLatency, x.id, { ok: true, label: ms > 0 ? `${Math.round(ms)}ms` : "已连通" });
+      } else {
+        safeSet(state.proxyLatency, x.id, { ok: false, label: "失败", err: proxyTestErrText(test) });
+      }
+      A.cacheProxyGeo(x.id, geo);
+    }
+    renderWindowsTable();
+    renderSecondaryDynamic();
+  }
+
+  // A refresh result about window `pid`'s proxy `sig`, for the edit-proxy drawer when it shows that
+  // window and its form still holds that proxy: like a passing 点击检测代理 IP, the new exit can be
+  // synced (时区 / 语言) and saved.
+  function applyRotateToDrawer(pid, sig, test) {
+    if (!epShows(pid)) return;
+    // The form's proxy the way 点击检测代理 IP / 刷新代理 IP send it (validated host and port).
+    const v = validateProxyFields($("#ep-scheme").value, $("#ep-host").value, $("#ep-port").value);
+    if (!v.ok || v.scheme === "none") return;
+    if (proxySig({ scheme: v.scheme, host: v.host, port: v.port, username: $("#ep-user").value, password: $("#ep-pass").value }) !== sig) return;
+    const geo = test && test.ok && test.geo && typeof test.geo === "object" ? test.geo : null;
+    state.epLastGeo = geo;
+    state.epLastGeoKey = geo ? sig : "";
+    state.epSyncGeoFlag = false;
+    $("#btn-ep-sync-geo").classList.toggle("hidden", !geo);
+  }
+
+  // The drawer's result line for a refresh summary (runProxyRotate): escaped, never the URL.
+  function epRotateLineHtml(sum) {
+    const g = sum.geo && asStr(sum.geo.ip).trim() ? sum.geo : null;
+    const tail = sum.restart ? ` · <span class="test-warn">窗口运行中，重启窗口后生效</span>` : "";
+    if (sum.ok && g) {
+      const where = `IP: <strong>${esc(asStr(g.ip))}</strong> | ${esc(geoLabel(g))}${asStr(g.timezone).trim() ? ` | ${esc(asStr(g.timezone))}` : ""}`;
+      return sum.same
+        ? `<span class="test-warn">出口 IP 未变化</span> · ${where} · 代理商可能尚未切换，可稍后再刷新${tail}`
+        : `<span class="test-ok">已刷新</span> · 新出口 ${where}${tail}`;
+    }
+    const cls = sum.type === "ok" ? "test-ok" : sum.type === "warn" ? "test-warn" : "test-bad";
+    return `<span class="${cls}">${esc(asStr(sum.text))}</span>${tail}`;
+  }
+  const epShows = (pid) => $("#drawer-edit-proxy")?.classList.contains("open") && $("#ep-profile-id").value === pid;
+
+  // Everything that shows a window's 刷新代理 IP busy state: its row, the drawer's button and result
+  // line, the proxies page and a window menu left open across the start / end of the refresh.
+  function syncRotateBusy() {
+    renderWindowsTable();
+    syncEpRotateBtn();
+    renderProxiesView();
+    resyncRotateMenus();
+  }
+
+  // 刷新代理 IP of a saved window (flag menu, row menu, proxies page): its vaulted rotation URL; the
+  // engine tests the window's saved proxy (profileId) and says whether the window runs. While it
+  // runs the window's flag node spins and its menu items show 刷新中… (disabled, aria-busy).
+  async function rotateProxyForProfile(id) {
+    if (!cap("proxyRefresh")) return toast("当前引擎不支持刷新代理 IP，请使用「复制刷新链接」", "warn");
+    const key = rotKey("win", id);
+    if (state.rotatingProxy.has(key)) return toast("该窗口的代理 IP 正在刷新中，请稍候", "info");
+    const p = state.profiles.find((x) => x.id === id);
+    if (!p) return;
+    if (!hasValidProxy(p)) return toast(hasIncompleteProxy(p) ? "该窗口的代理配置不完整，请先在「编辑代理 IP」中补全" : "该窗口未绑定代理 IP", "warn");
+    state.rotatingProxy.add(key);
+    syncRotateBusy();
+    try {
+      if (!(await refreshSecretReady("pmeta", id, "刷新代理 IP"))) return;
+      const url = asStr(safeGet(A.getExtras().proxyMeta, id, {})?.refreshUrl).trim();
+      if (!url) return toast("该代理为静态代理，未配置刷新链接", "warn");
+      const cur = state.profiles.find((x) => x.id === id) || p;
+      const testedSig = proxySig(cur.proxy);
+      const sum = await runProxyRotate({
+        url,
+        key,
+        pid: id,
+        name: asStr(cur.name, "Profile"),
+        prevIp: asStr(getProfileGeo(cur)?.ip).trim(),
+        // The drawer opened on this window meanwhile shows the result in its line (below): no toast
+        // over it then (asked when the result comes in).
+        quiet: () => epShows(id),
+        fixHint: "请在「编辑代理 IP」中修改刷新 URL",
+        body: { refreshUrl: url, profileId: id },
+        onRefreshed: (test) => {
+          applyRotateToWindows(testedSig, test);
+          applyRotateToDrawer(id, testedSig, test);
+        },
+      });
+      // The drawer was opened on this window meanwhile: its result line gets the result (instead of
+      // a toast: quiet).
+      if (epShows(id)) {
+        const out = $("#ep-test-out");
+        delete out.dataset.rotBusy;
+        out.innerHTML = epRotateLineHtml(sum);
+      }
+    } finally {
+      state.rotatingProxy.delete(key);
+      syncRotateBusy();
+    }
+  }
+
+  // The drawer's 刷新 URL field is empty (and nothing is saved): mark it, put the cursor in it and
+  // say so in the result line (a toast would only cover the drawer's title).
+  function markEpRefreshUrlMissing() {
+    const inp = $("#ep-refresh-url");
+    if (!inp) return;
+    inp.classList.add("is-invalid");
+    inp.setAttribute("aria-invalid", "true");
+    $("#ep-test-out").innerHTML = testResultHtml(false, "请先在上方「刷新 URL」中填写代理商提供的换 IP 链接，再点「刷新代理 IP」");
+    try { inp.focus(); } catch {}
+  }
+
+  // The edit-proxy drawer's 刷新代理 IP: the URL in its field (or the saved one, waited for when it is
+  // not loaded yet). Unsaved proxy edits are tested as typed (the same proxy as 点击检测代理 IP);
+  // a form equal to the saved proxy lets the engine test the window's own (profileId), and the row
+  // then shows the new exit too. While the drawer shows this window the result goes in its result
+  // line only (no toast over the drawer, like 点击检测代理 IP); closed meanwhile, it is a toast.
+  async function rotateProxyFromDrawer() {
+    // Read the form now: a drawer closed while the vault loads or the call runs empties its fields.
+    const pid = $("#ep-profile-id").value;
+    const typedUrl = $("#ep-refresh-url").value.trim();
+    const form = { scheme: $("#ep-scheme").value, host: $("#ep-host").value, port: $("#ep-port").value, username: $("#ep-user").value, password: $("#ep-pass").value };
+    if (!pid) return;
+    if (!cap("proxyRefresh")) {
+      syncEpRotateBtn(); // the engine changed under an open drawer: the button goes
+      return toast("当前引擎不支持刷新代理 IP，请使用「复制刷新链接」", "warn");
+    }
+    const key = rotKey("win", pid);
+    if (state.rotatingProxy.has(key)) return toast("该窗口的代理 IP 正在刷新中，请稍候", "info");
+    const v = validateProxyFields(form.scheme, form.host, form.port);
+    if (!v.ok) {
+      $("#ep-test-out").innerHTML = testResultHtml(false, v.error);
+      markProxyFieldError(v, { scheme: "ep-scheme", host: "ep-host", port: "ep-port" });
+      return toast(v.error, "err");
+    }
+    if (v.scheme === "none") return toast("当前为直连（未设置代理），没有可刷新的代理 IP", "warn");
+    if (!typedUrl && !A.secretPending("pmeta", pid, "refreshUrl")) return markEpRefreshUrlMissing();
+    const px = { scheme: v.scheme, host: v.host, port: v.port, username: form.username, password: form.password };
+    const formSig = proxySig(px);
+    const stillHere = () => epShows(pid);
+    const prevOut = $("#ep-test-out").innerHTML; // put back when the refresh never ran
+    let wrote = false;
+    state.rotatingProxy.add(key);
+    syncRotateBusy();
+    try {
+      let url = typedUrl;
+      if (!url) {
+        if (!(await refreshSecretReady("pmeta", pid, "刷新代理 IP"))) return;
+        url = asStr(safeGet(A.getExtras().proxyMeta, pid, {})?.refreshUrl).trim();
+        refillRefreshFields();
+      }
+      if (!url) {
+        if (!stillHere()) return toast("请先在「编辑代理 IP」中填写刷新 URL", "warn");
+        wrote = true;
+        delete $("#ep-test-out").dataset.rotBusy;
+        return markEpRefreshUrlMissing();
+      }
+      const p = state.profiles.find((x) => x.id === pid);
+      const asSaved = Boolean(p) && proxySig(p.proxy) === formSig;
+      const prevIp = state.epLastGeo && state.epLastGeoKey === formSig
+        ? asStr(state.epLastGeo.ip).trim()
+        : asSaved ? asStr(getProfileGeo(p)?.ip).trim() : "";
+      const sum = await runProxyRotate({
+        url,
+        key,
+        pid,
+        name: asStr(p?.name, "Profile"),
+        prevIp,
+        quiet: stillHere,
+        fixHint: () => (stillHere() ? "请修改上方的「刷新 URL」" : "请在「编辑代理 IP」中修改刷新 URL"),
+        body: asSaved ? { refreshUrl: url, profileId: pid } : { refreshUrl: url, proxy: px },
+        onRefreshed: (test) => {
+          if (asSaved) applyRotateToWindows(formSig, test);
+          applyRotateToDrawer(pid, formSig, test);
+        },
+      });
+      if (!stillHere()) return;
+      wrote = true;
+      const out = $("#ep-test-out");
+      delete out.dataset.rotBusy;
+      out.innerHTML = epRotateLineHtml(sum);
+    } finally {
+      state.rotatingProxy.delete(key);
+      // The refresh never ran (vault not loaded …): the line goes back to what it said before,
+      // unless the drawer was reopened meanwhile (it then shows that opening's line).
+      const out = $("#ep-test-out");
+      if (!wrote && stillHere() && out.textContent === ROTATE_BUSY_TIP) {
+        delete out.dataset.rotBusy;
+        out.innerHTML = prevOut;
+      }
+      syncRotateBusy();
+    }
+  }
+
+  // The drawer's 刷新代理 IP button: shown only with proxyRefresh; 刷新中… with a turning icon while
+  // this window's refresh runs (aria-busy + aria-disabled, never the disabled property, which would
+  // throw a keyboard user's focus to <body>; a press meanwhile does nothing). Meanwhile (refresh
+  // started here or from a menu) the result line says so and 点击检测代理 IP waits: both write
+  // that line and the detected exit.
+  function syncEpRotateBtn() {
+    const btn = $("#btn-ep-rotate");
+    if (!btn) return;
+    const on = cap("proxyRefresh");
+    btn.classList.toggle("hidden", !on);
+    const pid = $("#ep-profile-id")?.value;
+    const busy = on && Boolean(pid) && state.rotatingProxy.has(rotKey("win", pid));
+    setBtnBusy(btn, busy);
+    const lbl = $(".rot-lbl", btn);
+    if (lbl) lbl.textContent = busy ? "刷新中…" : "刷新代理 IP";
+    const testBtn = $("#btn-ep-test");
+    const out = $("#ep-test-out");
+    if (busy) {
+      if (testBtn && !testBtn.dataset.rotBusy) { testBtn.dataset.rotBusy = "1"; setBtnBusy(testBtn, true); }
+      if (out && !out.dataset.rotBusy) { out.dataset.rotBusy = "1"; out.textContent = ROTATE_BUSY_TIP; }
+    } else {
+      if (testBtn?.dataset.rotBusy) { delete testBtn.dataset.rotBusy; setBtnBusy(testBtn, false); }
+      if (out?.dataset.rotBusy) {
+        delete out.dataset.rotBusy;
+        if (out.textContent === ROTATE_BUSY_TIP) out.textContent = EP_TEST_HINT;
+      }
+    }
+  }
+
+  // Why a window's 刷新代理 IP cannot run ("" when it can): no proxy, an incomplete one, or no
+  // rotation URL. Plain text (a data-tip).
+  function rotateOffReason(p) {
+    if (!p) return "未绑定代理 IP";
+    if (!hasValidProxy(p)) return hasIncompleteProxy(p) ? "代理配置不完整：请先在「编辑代理 IP」中补全" : "未绑定代理 IP";
+    return hasRefreshUrl(p.id) ? "" : "未配置刷新链接：可在「编辑代理 IP」中填写刷新 URL";
+  }
+
+  // A window menu's 刷新代理 IP item (flag menu / row menu): shown only with proxyRefresh (else kept
+  // hidden and disabled, so the menus are exactly the older ones); disabled with its reason as the
+  // tip (offReason: rotateOffReason) or in a multi-selection; 刷新中… with a spinner, disabled and
+  // aria-busy while this window's refresh runs.
+  function syncRotateMenuItem(btn, id, offReason, multi = false) {
+    if (!btn) return;
+    const on = cap("proxyRefresh");
+    btn.classList.toggle("hidden", !on);
+    if (!on) { btn.disabled = true; return; }
+    const busy = !multi && state.rotatingProxy.has(rotKey("win", id));
+    btn.disabled = multi || busy || Boolean(offReason);
+    if (busy) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
+    const lbl = $(".rot-lbl", btn);
+    if (lbl) lbl.textContent = busy ? "刷新中…" : "刷新代理 IP";
+    // The flag menu's item turns its own icon; the row menu's (text only) gets a spinner while busy.
+    const own = $("svg:not(.rot-spin)", btn);
+    if (own) own.classList.toggle("spinning", busy);
+    else if (busy && !$(".rot-spin", btn)) btn.insertAdjacentHTML("afterbegin", SPIN_RING_SVG.replace('class="spinning"', 'class="spinning rot-spin"'));
+    if (!busy) $(".rot-spin", btn)?.remove();
+    if (multi) btn.removeAttribute("data-tip");
+    else if (busy) btn.setAttribute("data-tip", ROTATE_BUSY_TIP);
+    else if (offReason) btn.setAttribute("data-tip", offReason);
+    else btn.removeAttribute("data-tip");
+  }
+
+  // A window menu left open while a refresh starts or ends shows the current state of its item.
+  function resyncRotateMenus() {
+    if ($("#pop-proxy-menu")?.classList.contains("open") && state.pxMenuId) {
+      const p = state.profiles.find((x) => x.id === state.pxMenuId);
+      if (p) syncRotateMenuItem($("#pxm-rotate-btn"), p.id, rotateOffReason(p));
+    }
+    const cm = $("#ctx-menu");
+    if (cm?.classList.contains("open") && !cm.classList.contains("is-recycle") && !cm.classList.contains("is-multi") && state.ctxId) {
+      const p = state.profiles.find((x) => x.id === state.ctxId);
+      const item = $("#ctx-px-rotate");
+      if (p && item) {
+        syncRotateMenuItem(item, p.id, rotateOffReason(p));
+        // Its submenu's entry is disabled only while every item in it is.
+        const row = item.closest(".ctx-row");
+        const kids = row ? $$(".ctx-submenu [data-ctx]", row) : [];
+        const head = row ? $(":scope > .ctx-item", row) : null;
+        if (head) head.disabled = kids.length > 0 && kids.every((k) => k.disabled);
+      }
+    }
+  }
+
+  // A pool entry's refresh result, the way 测活 records it (status, latency, region, IP); its old
+  // region / IP are stale once the provider switched.
+  function applyRotateToPool(poolId, test) {
+    const px = (A.getExtras().proxyPool || []).find((x) => x && x.id === poolId);
+    if (!px) return;
+    if (!test) {
+      px.checked = false; px.ok = null; px.latency = 0;
+    } else {
+      px.checked = true;
+      px.ok = Boolean(test.ok);
+      const ms = Number(test.latencyMs) || Number(test.geo?.latencyMs) || 0;
+      px.latency = test.ok ? Math.max(1, Math.round(ms)) : 0;
+    }
+    const cc = asStr(test?.ok ? test.geo?.countryCode : "").trim().toUpperCase();
+    const city = asStr(test?.ok ? test.geo?.city : "").trim();
+    px.region = /^[A-Z]{2}$/.test(cc) ? (city ? `${cc}/${city}` : cc) : "";
+    px.ip = asStr(test?.ok ? test.geo?.ip : "").trim();
+    A.saveExtras();
+  }
+
+  // A proxy-pool entry has a rotation URL (loaded, or saved but not loaded yet).
+  const poolHasRefresh = (px) => Boolean(asStr(px?.refreshUrl).trim()) || A.secretPending("pool", px?.id, "refreshUrl");
+
+  // 刷新代理 IP of a proxy-pool entry: its vaulted rotation URL and its own proxy (password included,
+  // both waited for when not loaded yet); the result is recorded like its 测活, and windows bound to
+  // the very same proxy get the new exit too (applyRotateToWindows).
+  async function rotatePoolProxy(poolId) {
+    if (!cap("proxyRefresh")) return toast("当前引擎不支持刷新代理 IP，请使用「复制刷新链接」", "warn");
+    const key = rotKey("pool", poolId);
+    if (state.rotatingProxy.has(key)) return toast("这条代理正在刷新中，请稍候", "info");
+    state.rotatingProxy.add(key);
+    renderProxiesView();
+    try {
+      if (!(await poolSecretReady(poolId, "刷新代理 IP", true))) return;
+      const px = (A.getExtras().proxyPool || []).find((x) => x && x.id === poolId);
+      if (!px) return;
+      const url = asStr(px.refreshUrl).trim();
+      if (!url) return toast("这条代理未配置刷新链接", "warn");
+      const v = validateProxyFields(px.scheme, px.host, px.port);
+      if (!v.ok) return toast(v.error, "err");
+      const h = A.stripHostBrackets(v.host);
+      const proxy = { scheme: v.scheme, host: v.host, port: v.port, username: asStr(px.username), password: asStr(px.password) };
+      const sig = proxySig(proxy);
+      await runProxyRotate({
+        url,
+        key,
+        name: `${h.includes(":") ? `[${h}]` : h}:${v.port}`,
+        prevIp: asStr(px.ip).trim(),
+        body: { refreshUrl: url, proxy },
+        onRefreshed: (test) => {
+          applyRotateToPool(poolId, test);
+          applyRotateToWindows(sig, test);
+        },
+      });
+    } finally {
+      state.rotatingProxy.delete(key);
+      renderProxiesView();
+    }
   }
 
   // Tests only windows that have a proxy bound (Roxy filters noproxy rows). The button shows the
@@ -4128,7 +4835,7 @@
     applyDensity(ex.density || "normal");
     $("#col-cfg-list").innerHTML = ex.columns.map((c, idx) => `
       <div class="col-cfg-row">
-        <label><input type="checkbox" class="cb" data-col-vis="${esc(c.key)}" ${c.visible ? "checked" : ""} ${c.key === "name" || c.key === "action" ? "disabled" : ""} /><span>${esc(c.label)}</span>${c.key === "updated" ? `<span class="col-cfg-fit-hint${tableFit.hideUpdated ? "" : " hidden"}" title="窗口宽度不足，已自动隐藏此列；缩窄或隐藏其他列即可显示">空间不足已隐藏</span>` : ""}</label>
+        <label><input type="checkbox" class="cb" data-col-vis="${esc(c.key)}" ${c.visible ? "checked" : ""} ${c.key === "name" || c.key === "action" ? "disabled" : ""} /><span>${esc(c.key === "updated" ? dateColLabel(c) : c.label)}</span>${c.key === "updated" ? `<span class="col-cfg-fit-hint${tableFit.hideUpdated ? "" : " hidden"}" title="窗口宽度不足，已自动隐藏此列；缩窄或隐藏其他列即可显示">空间不足已隐藏</span>` : ""}</label>
         <div style="display:inline-flex;gap:2px">
           <button class="micro-btn" data-col-move="${idx}:-1" aria-label="上移" ${idx === 0 ? "disabled" : ""}>${ARROW_UP_SVG}</button>
           <button class="micro-btn" data-col-move="${idx}:1" aria-label="下移" ${idx === ex.columns.length - 1 ? "disabled" : ""}>${ARROW_DOWN_SVG}</button>
@@ -5054,6 +5761,16 @@
         <div class="sec-title"><span>本次启动提示（${runWarns.length} 条）</span></div>
         <ul class="insp-warn-list">${runWarns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
       </div>` : "";
+    // Engines that stamp lastOpenedAt (the list's date column is 最后打开 there): both times here. No
+    // stamp = not opened since the engine began recording it (earlier opens are not back-filled).
+    const timesHtml = cap("profileLastOpenedAt") ? `
+      <div class="sec-card" id="insp-times">
+        <div class="sec-title"><span>时间记录</span></div>
+        <div class="kv-list">
+          <div class="kv-row"><span>最后打开</span>${asStr(p.lastOpenedAt) ? `<strong>${esc(fmtTime(p.lastOpenedAt))}</strong>` : `<strong data-tip="${esc(LAST_OPENED_WHY)}">暂无打开记录</strong>`}</div>
+          <div class="kv-row"><span>最后更新</span><strong>${esc(fmtTime(p.updatedAt || p.createdAt))}</strong></div>
+        </div>
+      </div>` : "";
 
     const prevFocus = document.activeElement;
     const focusId = $("#insp-body")?.contains(prevFocus) ? (prevFocus.id || "insp-body") : "";
@@ -5077,7 +5794,7 @@
           <div class="kv-row"><span>GPU</span><strong style="max-width:260px">${esc(effGpu)}</strong></div>
           <div class="kv-row"><span>Canvas / WebGL / Audio</span><strong>${esc(asStr(sp.canvas, "-"))} / ${esc(asStr(sp.webgl, "-"))} / ${esc(asStr(sp.audio, "-"))}</strong></div>
         </div>
-      </div>`;
+      </div>${timesHtml}`;
     // Re-drawing an inspector that is open already (vault loaded, another row inspected) keeps its
     // place in the overlay stack and leaves menus / a confirm above it alone.
     const drawer = $("#drawer-inspector");
@@ -5199,11 +5916,34 @@
     }
   }
 
+  // 刷新代理 IP of a proxies-page row with a rotation URL (proxyRefresh engines): a compact 24px icon
+  // button (the label is its aria-label and tip), so the actions column barely widens and 绑定窗口
+  // keeps its room. While it runs the icon turns and it is aria-busy + aria-disabled (never the
+  // disabled property: a keyboard user's focus stays on it; a press meanwhile does nothing). Same
+  // size busy or not, so the row never jumps. The URL itself is never in the row.
+  // attr: data-px-rotate (pool entry id) or data-px-prof-rotate (window id).
+  function pxRotateBtn(attr, id, busy) {
+    const label = busy ? "正在刷新代理 IP" : "刷新代理 IP";
+    const tip = busy ? ROTATE_BUSY_TIP : "刷新代理 IP（调用刷新链接后检测新出口）";
+    return `<button type="button" class="btn xs px-rot-btn${busy ? " is-loading" : ""}" ${attr}="${esc(id)}" aria-label="${label}" data-tip="${esc(tip)}"${busy ? ` aria-busy="true" aria-disabled="true"` : ""}>${ROT_ICON_SVG}</button>`;
+  }
+  // Focus on a 刷新代理 IP button survives a redraw of the proxies table (its own busy state, the 5 s
+  // list refresh).
+  const PX_ROT_ATTRS = ["data-px-rotate", "data-px-prof-rotate"];
+
   function renderProxiesView() {
     const pool = A.getExtras().proxyPool || [];
     renderVaultNotes();
     const seen = new Set();
     const rows = [];
+    // The actions column widens a little only while some pool entry shows 刷新代理 IP (else the
+    // stock 155px); with the flag the row's buttons sit on its middle line (an icon-only button
+    // has no text baseline).
+    const rotOn = cap("proxyRefresh");
+    const rotAny = rotOn && pool.some((px) => px && poolHasRefresh(px));
+    const actTh = $("#pv-proxies .px-table thead th.col-sticky-right");
+    if (actTh) actTh.style.width = rotAny ? "180px" : "155px";
+    $("#pv-proxies .px-table")?.classList.toggle("px-rot-on", rotOn);
 
     // 1. Standalone user proxy pool entries (dedup key includes username & normalized brackets!)
     for (const px of pool) {
@@ -5239,6 +5979,7 @@
           ${pxProjectCell(bound)}
           <td class="col-sticky-right">
             ${pxTestBtn("data-px-test", px.id, poolBusy)}
+            ${rotOn && poolHasRefresh(px) ? pxRotateBtn("data-px-rotate", px.id, state.rotatingProxy.has(rotKey("pool", px.id))) : ""}
             <button class="btn xs ghost" data-px-copy="${esc(px.id)}">复制</button>
             <button class="btn xs danger" data-px-del="${esc(px.id)}">删除</button>
           </td>
@@ -5266,6 +6007,8 @@
       const geo = getProfileGeo(p);
       const badRow = hasIncompleteProxy(p);
       const profBusy = state.testingProxyIds.has(p.id);
+      // 刷新代理 IP here too when a window on this proxy has a rotation URL (the first such window's).
+      const rotWin = rotOn ? boundProfs.find((bp) => hasValidProxy(bp) && hasRefreshUrl(bp.id)) : null;
       const hostDisp = cleanH.includes(":") ? `[${cleanH}]:${pt}` : `${cleanH}:${pt}`;
       const statusHtml = badRow
         ? `<span class="lat-err">配置异常</span>`
@@ -5284,12 +6027,21 @@
           ${pxProjectCell(boundProfs)}
           <td class="col-sticky-right">
             ${pxTestBtn("data-px-prof-test", asStr(p.id), profBusy)}
+            ${rotWin ? pxRotateBtn("data-px-prof-rotate", asStr(rotWin.id), state.rotatingProxy.has(rotKey("win", rotWin.id))) : ""}
             <button class="btn xs ghost" data-px-prof-edit="${esc(asStr(p.id))}">编辑</button>
           </td>
         </tr>`);
     }
 
-    $("#proxies-tbody").innerHTML = rows.join("") || `<tr class="px-empty-row"><td colspan="7">暂无已配置代理 IP，点击右上角「批量添加代理 IP」或在窗口国旗菜单中配置。</td></tr>`;
+    const tb = $("#proxies-tbody");
+    const ae = document.activeElement;
+    const focusAttr = ae && tb.contains(ae) ? PX_ROT_ATTRS.find((a) => ae.hasAttribute(a)) : "";
+    const focusVal = focusAttr ? ae.getAttribute(focusAttr) : "";
+    tb.innerHTML = rows.join("") || `<tr class="px-empty-row"><td colspan="7">暂无已配置代理 IP，点击右上角「批量添加代理 IP」或在窗口国旗菜单中配置。</td></tr>`;
+    if (focusAttr) {
+      const el = tb.querySelector(`[${focusAttr}="${CSS.escape(focusVal)}"]`);
+      if (el) { try { el.focus({ preventScroll: true }); } catch {} }
+    }
   }
 
   // An account without a usable 2FA secret shows a plain note, not a ticking countdown for a code
@@ -6821,7 +7573,12 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         const st = proxyFlagState(p);
         const geo = getProfileGeo(p);
         const tip = proxyStateTip(p, st);
-        if (st.kind === "bad") {
+        // 刷新代理 IP in flight (its node spins): the card says so, never 未检测 / 去测活 meanwhile.
+        const rotating = state.rotatingProxy.has(rotKey("win", id));
+        if (rotating && (st.kind === "unknown" || st.kind === "geo")) {
+          const now = st.kind === "geo" ? `<div class="rx-tt-sub">当前出口：${esc(geoLabel(geo))}${geo?.ip ? ` · IP: ${esc(asStr(geo.ip))}` : ""}</div>` : "";
+          showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(tip.addr)}</span></div><div class="rx-tt-sub">${esc(ROTATE_BUSY_TIP)}</div>${now}`);
+        } else if (st.kind === "bad") {
           showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc rx-tt-warn">${esc(tip.addr)}</span></div><div class="rx-tt-sub">端口或主机缺失，已启用 Fail-Closed 拦截</div>`);
         } else if (st.kind === "direct") {
           showTooltip(node, `<div class="rx-tt-top"><span class="rx-tt-loc">${esc(tip.addr)}</span></div><div class="rx-tt-sub">点击可配置或选用代理 IP</div>`);
@@ -7067,6 +7824,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       closeAllMenus();
       if (!id) return;
       if (act === "test") await testOneProxy(id);
+      else if (act === "rotate") await rotateProxyForProfile(id);
       else if (act === "refresh") await refreshDynamicProxyForProfile(id);
       else if (act === "edit") openEditProxyDrawer(id);
       else if (act === "pick") openPickPoolProxyModal([id]);
@@ -7202,6 +7960,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       else if (act === "fav") toggleFav(id);
       else if (act === "edit") await openEditor(id);
       else if (act === "test-proxy") await testOneProxy(id);
+      else if (act === "rotate-proxy") await rotateProxyForProfile(id);
       else if (act === "refresh-proxy") await refreshDynamicProxyForProfile(id);
       else if (act === "edit-proxy") openEditProxyDrawer(id);
       else if (act === "pick-proxy") openPickPoolProxyModal([id]);
@@ -7380,6 +8139,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       };
     });
     $("#btn-ep-test").onclick = (e) => withBusy(e.currentTarget, runEpTest);
+    // 刷新代理 IP (proxyRefresh engines): its busy state belongs to the window (syncEpRotateBtn), so a
+    // refresh started from a menu shows here too and a press meanwhile does nothing.
+    $("#btn-ep-rotate").onclick = (e) => {
+      // Also not while 点击检测代理 IP runs: both write the result line and the detected exit.
+      if (isBtnBusy(e.currentTarget) || isBtnBusy($("#btn-ep-test"))) return;
+      rotateProxyFromDrawer();
+    };
     const runEpTest = async () => {
       const targetId = $("#ep-profile-id").value;
       const v = validateProxyFields($("#ep-scheme").value, $("#ep-host").value, $("#ep-port").value);
@@ -7927,6 +8693,16 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (t) {
         const px = ex.proxyPool.find((x) => x.id === t.dataset.pxTest);
         if (px) await testPoolProxy(px);
+        return;
+      }
+      const rt = e.target.closest("[data-px-rotate]");
+      if (rt) {
+        if (!isBtnBusy(rt)) await rotatePoolProxy(rt.dataset.pxRotate);
+        return;
+      }
+      const prt = e.target.closest("[data-px-prof-rotate]");
+      if (prt) {
+        if (!isBtnBusy(prt)) await rotateProxyForProfile(prt.dataset.pxProfRotate);
         return;
       }
       const c = e.target.closest("[data-px-copy]");
