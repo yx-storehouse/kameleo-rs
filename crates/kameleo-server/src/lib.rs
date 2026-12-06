@@ -38,6 +38,8 @@ use kameleo_proxy::test_proxy_connection_full;
 
 mod peer_guard;
 mod profile_archive;
+/// Proxy IP refresh through the provider's rotation link (`POST /api/tools/refresh-proxy`).
+mod proxy_refresh;
 mod start_status;
 mod ui_cookie;
 pub mod vault;
@@ -568,8 +570,12 @@ async fn security_guard(
             || req.headers().contains_key("sec-fetch-dest");
 
         // The encrypted vault returns decrypted secrets: always require the token for it (fail-closed),
-        // even for non-browser loopback clients in non-strict mode.
-        let token_always_required = path.to_ascii_lowercase().starts_with("/api/vault");
+        // even for non-browser loopback clients in non-strict mode. The proxy refresh route carries a secret
+        // provider URL and makes the engine send an outbound request, so it fails closed the same way: a
+        // tokenless local script must not be able to use the engine as an outbound request tool.
+        let lower = path.to_ascii_lowercase();
+        let token_always_required =
+            lower.starts_with("/api/vault") || lower.starts_with("/api/tools/refresh-proxy");
 
         if is_browser_req || st.strict_token_all || token_always_required {
             let provided = extract_request_token(&req);
@@ -672,6 +678,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(trash_routes::router())
         .route("/api/tools/test-proxy", post(handle_test_proxy))
         .route(
+            "/api/tools/refresh-proxy",
+            post(proxy_refresh::handle_refresh_proxy)
+                .layer(DefaultBodyLimit::max(proxy_refresh::BODY_LIMIT)),
+        )
+        .route(
             "/api/vault",
             get(vault::handle_vault_get)
                 .put(vault::handle_vault_put)
@@ -727,6 +738,8 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "sqliteWal": true,
         "quicSocks5Udp": true,
         "dualEngine": true,
+        // v2.1.3: live profiles carry the server-owned `lastOpenedAt` (UI feature detection, no probing).
+        "profileLastOpenedAt": true,
         "embeddedBundle": st.config.is_embedded_bundle,
         "kernelsDir": st.config.kernels_dir.to_string_lossy(),
         "hasLegacyWorkspace": st.config.has_legacy_workspace(),
@@ -737,6 +750,10 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "activeJunglefoxVersion": active_junglefox_ver,
         "runningCount": running_count,
         "runningProfiles": { "total": running_count },
+        // Capability flag for UI feature detection: GET /api/profile-ids (one-snapshot live + trash ids).
+        "profileIdSnapshot": true,
+        // v2.1.3 capability flag: `POST /api/tools/refresh-proxy` exists (the UI feature-detects with it).
+        "proxyRefresh": true,
     }))
 }
 
@@ -1668,43 +1685,64 @@ async fn handle_delete_cookies(
     }
 }
 
-async fn handle_test_proxy(Json(body): Json<Value>) -> Response {
-    let scheme_raw = match body.get("scheme") {
+/// Proxy connection fields as accepted by `POST /api/tools/test-proxy` (top level of its body) and by
+/// `POST /api/tools/refresh-proxy` (its `proxy` object, or the stored profile proxy).
+pub(crate) struct ProxyFields {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+/// Parse `scheme` / `host` / `port` / `username` / `password` from a proxy object. Missing or `null`
+/// fields fall back to "no proxy" defaults; wrong types are rejected with the exact messages
+/// `/api/tools/test-proxy` has always returned (both routes share them, clients match on them).
+pub(crate) fn parse_proxy_fields(v: &Value) -> Result<ProxyFields, String> {
+    let scheme = match v.get("scheme") {
         None | Some(Value::Null) => "none",
-        Some(v) => match v.as_str() {
+        Some(s) => match s.as_str() {
             Some(s) => s,
-            None => return json_err(StatusCode::BAD_REQUEST, "Invalid proxy.scheme (must be string)"),
+            None => return Err("Invalid proxy.scheme (must be string)".to_string()),
         },
     };
-    if !is_valid_proxy_scheme(scheme_raw) {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            format!("Invalid proxy.scheme '{scheme_raw}' (allowed: none, http, https, socks5, ssh)"),
-        );
+    if !is_valid_proxy_scheme(scheme) {
+        return Err(format!(
+            "Invalid proxy.scheme '{scheme}' (allowed: none, http, https, socks5, ssh)"
+        ));
     }
-    let port: u16 = match body.get("port") {
+    let port: u16 = match v.get("port") {
         None | Some(Value::Null) => 0,
-        Some(v) => match v.as_u64().and_then(|n| u16::try_from(n).ok()) {
+        Some(p) => match p.as_u64().and_then(|n| u16::try_from(n).ok()) {
             Some(p) => p,
-            None => {
-                return json_err(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid proxy.port (must be integer 0..=65535)",
-                );
-            }
+            None => return Err("Invalid proxy.port (must be integer 0..=65535)".to_string()),
         },
     };
-    let host = match body.get("host") {
+    let host = match v.get("host") {
         None | Some(Value::Null) => "",
-        Some(v) => match v.as_str() {
+        Some(h) => match h.as_str() {
             Some(s) => s,
-            None => return json_err(StatusCode::BAD_REQUEST, "Invalid proxy.host (must be string)"),
+            None => return Err("Invalid proxy.host (must be string)".to_string()),
         },
     };
-    let user = body.get("username").and_then(Value::as_str).unwrap_or("");
-    let pass = body.get("password").and_then(Value::as_str).unwrap_or("");
+    Ok(ProxyFields {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        port,
+        username: v.get("username").and_then(Value::as_str).unwrap_or("").to_string(),
+        password: v.get("password").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+async fn handle_test_proxy(Json(body): Json<Value>) -> Response {
+    let p = match parse_proxy_fields(&body) {
+        Ok(p) => p,
+        Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+    };
     let check_geoip = body.get("checkGeoip").and_then(Value::as_bool).unwrap_or(true);
-    let res = test_proxy_connection_full(scheme_raw, host, port, user, pass, 5, check_geoip).await;
+    let res =
+        test_proxy_connection_full(&p.scheme, &p.host, p.port, &p.username, &p.password, 5, check_geoip)
+            .await;
     Json(res).into_response()
 }
 
@@ -2384,6 +2422,7 @@ mod integration_fix_tests {
             "/api/profiles",
             "/api/health",
             "/api/trash",
+            "/api/profile-ids",
             "/api/vault",
             "/cdp/abc/json/version",
             "/cdp/abc/json/list",

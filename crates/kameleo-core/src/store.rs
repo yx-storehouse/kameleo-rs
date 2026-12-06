@@ -31,7 +31,11 @@ mod trash;
 #[cfg(test)]
 #[path = "store_unlocked_removal_tests.rs"]
 mod unlocked_removal_tests;
-pub use trash::{PurgeAllOutcome, PurgeOutcome, TrashEntry, TrashError, TrashReconcileReport, TrashedProfile};
+// v2.1.3 F3: server-owned `lastOpenedAt` (column, overlay, stamp, search).
+#[cfg(test)]
+#[path = "store_last_opened_tests.rs"]
+mod last_opened_tests;
+pub use trash::{ProfileIdSnapshot, PurgeAllOutcome, PurgeOutcome, TrashEntry, TrashError, TrashReconcileReport, TrashedProfile};
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339()
@@ -1474,6 +1478,32 @@ pub fn normalize_profile_payload(
 /// Fields a PUT may change while the profile is running (they never reach the running browser).
 pub const RUNNING_EDITABLE_FIELDS: [&str; 4] = ["name", "notes", "tags", "folder"];
 
+/// Profile JSON key of the server-owned "last opened" time (RFC 3339 UTC, stamped by every successful launch,
+/// see [`ProfileStore::record_profile_opened`]). Read-only for clients: it lives ONLY in the nullable
+/// `profiles.last_opened_at` column and is overlaid on reads; it is never stored in `data_json` or
+/// `<profile>/profile.json`, so a metadata edit racing a start can never lose it (or be lost by it).
+pub const LAST_OPENED_AT_KEY: &str = "lastOpenedAt";
+
+/// Nullable `profiles` column (added by [`ProfileStore::ensure_last_opened_column`]) holding [`LAST_OPENED_AT_KEY`].
+const LAST_OPENED_COLUMN: &str = "last_opened_at";
+
+/// Overlay the `last_opened_at` column on a profile JSON read from `data_json`. The column is the only source:
+/// the key is set when the column holds a non-empty text and REMOVED otherwise (never opened = key absent, not
+/// null), so even a stray copy in `data_json` is never visible.
+fn apply_last_opened_at(prof: &mut Value, at: Option<String>) {
+    let Some(map) = prof.as_object_mut() else {
+        return;
+    };
+    match at.filter(|s| !s.is_empty()) {
+        Some(at) => {
+            map.insert(LAST_OPENED_AT_KEY.into(), Value::String(at));
+        }
+        None => {
+            map.remove(LAST_OPENED_AT_KEY);
+        }
+    }
+}
+
 /// Normalized organisational metadata of a profile (see [`normalize_profile_metadata`]).
 pub(crate) struct ProfileMetadata {
     pub name: String,
@@ -2129,6 +2159,8 @@ fn extract_profile_col_str(item: &Value, col: &str) -> String {
             .or_else(|| item.get("createdAt").and_then(Value::as_str))
             .unwrap_or("")
             .to_string(),
+        // Never opened = "" (sorts last when descending, first when ascending).
+        "lastOpenedAt" => item.get(LAST_OPENED_AT_KEY).and_then(Value::as_str).unwrap_or("").to_string(),
         "status.lifetimeState" | "status.state" | "lifetimeState" => item
             .pointer("/status/lifetimeState")
             .or_else(|| item.pointer("/status/state"))
@@ -2208,8 +2240,20 @@ fn extract_profile_col_str(item: &Value, col: &str) -> String {
 fn is_range_column(col: &str) -> bool {
     matches!(
         col,
-        "createdAt" | "updatedAt" | "browser.major" | "browserMajor" | "proxy.extra.port" | "proxy.port" | "proxyPort"
+        "createdAt"
+            | "updatedAt"
+            | "lastOpenedAt"
+            | "browser.major"
+            | "browserMajor"
+            | "proxy.extra.port"
+            | "proxy.port"
+            | "proxyPort"
     )
+}
+
+/// RFC 3339 timestamp columns: their `[min, max]` range filter compares strings.
+fn is_date_column(col: &str) -> bool {
+    matches!(col, "createdAt" | "updatedAt" | "lastOpenedAt")
 }
 
 fn profile_matches_column_filter(item: &Value, col: &str, fval: &Value) -> bool {
@@ -2244,15 +2288,22 @@ fn profile_matches_column_filter(item: &Value, col: &str, fval: &Value) -> bool 
 
     // Range filter `[min, max]` for date/numeric columns (supports single-sided `null` open bounds)
     if let Value::Array(arr) = fval {
-        if is_range_column(col) && arr.len() == 2 && (arr[0].is_null() || arr[1].is_null() || arr[0].is_number() || arr[1].is_number() || col == "createdAt" || col == "updatedAt") {
-            if col == "createdAt" || col == "updatedAt" {
+        if is_range_column(col) && arr.len() == 2 && (arr[0].is_null() || arr[1].is_null() || arr[0].is_number() || arr[1].is_number() || is_date_column(col)) {
+            if is_date_column(col) {
                 let cur = extract_profile_col_str(item, col);
-                if let Some(min_s) = arr[0].as_str().filter(|s| !s.is_empty()) {
+                let min_s = arr[0].as_str().filter(|s| !s.is_empty());
+                let max_s = arr[1].as_str().filter(|s| !s.is_empty());
+                // A never-opened profile has no last-opened time, so it matches no bounded range (it would
+                // otherwise sort as "" and pass every `[null, max]` filter). createdAt/updatedAt are unchanged.
+                if cur.is_empty() && col == "lastOpenedAt" && (min_s.is_some() || max_s.is_some()) {
+                    return false;
+                }
+                if let Some(min_s) = min_s {
                     if cur.as_str() < min_s {
                         return false;
                     }
                 }
-                if let Some(max_s) = arr[1].as_str().filter(|s| !s.is_empty()) {
+                if let Some(max_s) = max_s {
                     if cur.as_str() > max_s {
                         return false;
                     }
@@ -2374,8 +2425,38 @@ impl ProfileStore {
                 updated_at TEXT NOT NULL\
             )",
         )?;
+        // Fatal: every profile read selects the column, so an engine without it could only answer 500s.
+        Self::ensure_last_opened_column(&con)?;
         if let Err(e) = self.migrate_case_variant_profile_ids(&mut con) {
             tracing::warn!("Profile ID case canonicalization migration failed: {e}");
+        }
+        Ok(())
+    }
+
+    /// One-time, idempotent schema upgrade (v2.1.3): add the nullable `last_opened_at` column to a `profiles`
+    /// table created by an older version. `ADD COLUMN` without a default is a schema-only change (no table
+    /// rewrite). Older engines keep working on the upgraded file: every INSERT they run names its 8 columns
+    /// (the new one stays NULL), they only ever read `data_json`, and their recycle bin copies rows with
+    /// `SELECT *` + a schema-filtered INSERT, so a downgrade/upgrade cycle keeps the value.
+    fn ensure_last_opened_column(con: &Connection) -> Result<()> {
+        let has_col = || -> rusqlite::Result<bool> {
+            let mut stmt = con.prepare("PRAGMA table_info(profiles)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in names {
+                if name?.eq_ignore_ascii_case(LAST_OPENED_COLUMN) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if has_col()? {
+            return Ok(());
+        }
+        if let Err(e) = con.execute_batch("ALTER TABLE profiles ADD COLUMN last_opened_at TEXT") {
+            // Another engine process may have added it between the check and the ALTER.
+            if !has_col().unwrap_or(false) {
+                bail!("Could not add column {LAST_OPENED_COLUMN} to the profiles table: {e}");
+            }
         }
         Ok(())
     }
@@ -2485,7 +2566,8 @@ impl ProfileStore {
         folder_exact: bool,
     ) -> Result<Vec<Value>> {
         let con = self.connect()?;
-        let mut stmt = con.prepare("SELECT data_json FROM profiles ORDER BY created_at DESC")?;
+        // One statement per row: `data_json` and the last-opened overlay are always read consistently.
+        let mut stmt = con.prepare("SELECT data_json, last_opened_at FROM profiles ORDER BY created_at DESC")?;
         let mut rows = stmt.query([])?;
         let ql = query.trim().to_ascii_lowercase();
         let fl = folder.trim();
@@ -2493,9 +2575,11 @@ impl ProfileStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
-            let Ok(item) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
+            // Tolerant read: a non-text value acts as "never opened" instead of failing the whole list.
+            apply_last_opened_at(&mut item, row.get::<_, Option<String>>(1).ok().flatten());
             if !fl.is_empty() && (folder_exact || !fl.eq_ignore_ascii_case("ALL")) {
                 let raw_f = item
                     .get("folder")
@@ -2670,14 +2754,35 @@ impl ProfileStore {
         };
         let con = self.connect()?;
         let mut stmt = con.prepare(
-            "SELECT data_json FROM profiles WHERE lower(id) = ?1 ORDER BY (id = ?1) DESC LIMIT 1",
+            "SELECT data_json, last_opened_at FROM profiles WHERE lower(id) = ?1 ORDER BY (id = ?1) DESC LIMIT 1",
         )?;
         let mut rows = stmt.query(params![pid])?;
         if let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
-            return Ok(Some(serde_json::from_str(&raw)?));
+            let mut prof: Value = serde_json::from_str(&raw)?;
+            // Tolerant read: a non-text value acts as "never opened" instead of failing the request.
+            apply_last_opened_at(&mut prof, row.get::<_, Option<String>>(1).ok().flatten());
+            return Ok(Some(prof));
         }
         Ok(None)
+    }
+
+    /// Stamp the server-owned "last opened" time ([`LAST_OPENED_AT_KEY`]) of a profile whose browser was just
+    /// launched. ONE autocommit `UPDATE` of the `last_opened_at` column only: it never reads or rewrites
+    /// `data_json` / `profile.json` and never touches `updated_at` (最后更新 keeps its meaning). Because no other
+    /// writer touches that column and nothing is read-modified-written, a metadata-only edit running at the same
+    /// time (allowed during a start) can neither lose this stamp nor be lost by it; SQLite (WAL) serializes the
+    /// two statements. Returns whether a row was stamped (`false` for an unknown or non-canonical id).
+    pub fn record_profile_opened(&self, profile_id: &str) -> Result<bool> {
+        let Some(pid) = lookup_profile_id(profile_id) else {
+            return Ok(false);
+        };
+        let con = self.connect()?;
+        let n = con.execute(
+            "UPDATE profiles SET last_opened_at = ?1 WHERE lower(id) = ?2",
+            params![now_iso(), pid],
+        )?;
+        Ok(n > 0)
     }
 
     fn profile_row_exists(con: &Connection, canon_id: &str) -> Result<bool> {
@@ -2892,6 +2997,14 @@ impl ProfileStore {
                 pid,
             ],
         )?;
+        // What was written is clean (normalize keeps a fixed key list, so a client `lastOpenedAt` is dropped);
+        // the response carries the stored value. The caller's offline-op guard excludes a start, so `existing`
+        // holds the current column value.
+        let mut prof = prof;
+        apply_last_opened_at(
+            &mut prof,
+            existing.get(LAST_OPENED_AT_KEY).and_then(Value::as_str).map(String::from),
+        );
         Ok(Some(prof))
     }
 
@@ -2899,7 +3012,10 @@ impl ProfileStore {
     /// allowed while the profile runs. Any other key is refused. Everything else in the stored profile
     /// (fingerprint, proxy, spoofing, browser settings, ...) is kept as stored instead of being re-normalized, and
     /// the profile dir is never created. Callers hold `BrowserRuntimeManager::try_lock_for_metadata_op` so the
-    /// edit cannot race a delete / recycle-bin move / full update of the same profile.
+    /// edit cannot race a delete / recycle-bin move / full update of the same profile. A start of the same profile
+    /// may run concurrently: its "last opened" stamp is a separate column ([`Self::record_profile_opened`]) that
+    /// this write never names, so neither write can lose the other. The response shows the value read just
+    /// before this write (a stamp landing in between appears on the next read).
     pub fn update_profile_metadata(&self, profile_id: &str, payload: &Value) -> Result<Option<Value>> {
         let Some(obj) = payload.as_object() else {
             bail!("Invalid profile update: expected a JSON object");
@@ -2917,6 +3033,8 @@ impl ProfileStore {
         let Some(map) = prof.as_object_mut() else {
             bail!("Stored profile {pid} is not a JSON object");
         };
+        // The read overlay is never written into data_json / profile.json (the column is its only home).
+        let last_opened = map.remove(LAST_OPENED_AT_KEY);
         map.insert("name".into(), Value::String(name));
         map.insert("folder".into(), Value::String(folder));
         map.insert("tags".into(), tags);
@@ -2942,6 +3060,9 @@ impl ProfileStore {
         )?;
         if changed == 0 {
             return Ok(None);
+        }
+        if let Some(v) = last_opened {
+            prof[LAST_OPENED_AT_KEY] = v;
         }
         Ok(Some(prof))
     }
@@ -3179,9 +3300,11 @@ impl ProfileStore {
         clone["createdAt"] = json!(now);
         clone["updatedAt"] = json!(now);
         // A duplicate is a NEW identity: it must not reuse the source's Intelligent Canvas seed, so
-        // it falls back to its own fresh ID (core-misc#4).
+        // it falls back to its own fresh ID (core-misc#4). It has never been opened either (a copy is not an
+        // open; normalize would drop the server-owned key anyway).
         if let Some(obj) = clone.as_object_mut() {
             obj.remove(CANVAS_SEED_KEY);
+            obj.remove(LAST_OPENED_AT_KEY);
         }
 
         let src_dir = self.profile_dir(&src_id)?;
@@ -3268,9 +3391,14 @@ impl ProfileStore {
     }
 
     pub fn export_profile_zip_bytes(&self, profile_id: &str) -> Result<Vec<u8>> {
-        let prof = self
+        let mut prof = self
             .get_profile(profile_id)?
             .ok_or_else(|| anyhow!("Profile {profile_id} not found"))?;
+        // Privacy: the last-opened time is usage history of THIS installation; archives handed to other
+        // people never carry it.
+        if let Some(m) = prof.as_object_mut() {
+            m.remove(LAST_OPENED_AT_KEY);
+        }
         let pdir = self.profile_dir(profile_id)?;
         let mut cursor = std::io::Cursor::new(Vec::new());
         {

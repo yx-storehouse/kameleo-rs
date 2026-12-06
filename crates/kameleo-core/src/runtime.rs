@@ -5194,6 +5194,10 @@ pub struct BrowserRuntimeManager {
     cancel_starting: Arc<Mutex<HashSet<String>>>,
     stop_all_epoch: Arc<AtomicU64>,
     geo_cache: Arc<Mutex<HashMap<String, (Instant, ProxyGeoInfo)>>>,
+    /// Bumped (under the `geo_cache` lock) by [`Self::clear_proxy_geo_cache`]. A GeoIP lookup records it
+    /// BEFORE its network round trip and caches its answer only if it is unchanged, so a lookup that
+    /// overlapped a proxy IP rotation can never repopulate the cache with the pre-rotation exit.
+    geo_cache_epoch: Arc<AtomicU64>,
     #[cfg(windows)]
     job: Option<Arc<KillOnCloseJob>>,
     http: reqwest::Client,
@@ -5217,6 +5221,7 @@ impl BrowserRuntimeManager {
             cancel_starting: Arc::new(Mutex::new(HashSet::new())),
             stop_all_epoch: Arc::new(AtomicU64::new(0)),
             geo_cache: Arc::new(Mutex::new(HashMap::new())),
+            geo_cache_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(windows)]
             job: KillOnCloseJob::create().map(Arc::new),
             http,
@@ -5237,6 +5242,17 @@ impl BrowserRuntimeManager {
         user: &str,
         pass: &str,
     ) -> Option<ProxyGeoInfo> {
+        // Futures are lazy: the lookup starts only where `_with` awaits it, after the epoch read.
+        self.resolve_cached_proxy_geo_with(cache_key, resolve_proxy_geoip(scheme, host, port, user, pass, 4))
+            .await
+    }
+
+    /// [`Self::resolve_cached_proxy_geo`] with the network lookup injected (tests drive it across a
+    /// [`Self::clear_proxy_geo_cache`]). `lookup` is polled only on a cache miss.
+    async fn resolve_cached_proxy_geo_with<Fut>(&self, cache_key: &str, lookup: Fut) -> Option<ProxyGeoInfo>
+    where
+        Fut: std::future::Future<Output = Result<ProxyGeoInfo>>,
+    {
         {
             let guard = self.geo_cache.lock().unwrap();
             if let Some((ts, info)) = guard.get(cache_key) {
@@ -5245,22 +5261,12 @@ impl BrowserRuntimeManager {
                 }
             }
         }
-        match resolve_proxy_geoip(scheme, host, port, user, pass, 4).await {
+        // Recorded before the network round trip: if a proxy refresh clears the cache meanwhile, the
+        // (possibly pre-rotation) answer is still returned to this caller but never cached.
+        let epoch = self.geo_cache_epoch.load(Ordering::SeqCst);
+        match lookup.await {
             Ok(info) => {
-                const MAX_GEO_CACHE_ENTRIES: usize = 512;
-                let mut cache = self.geo_cache.lock().unwrap();
-                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
-                if cache.len() >= MAX_GEO_CACHE_ENTRIES {
-                    if let Some(oldest_key) = cache
-                        .iter()
-                        .min_by_key(|(_, (ts, _))| *ts)
-                        .map(|(k, _)| k.clone())
-                    {
-                        cache.remove(&oldest_key);
-                    }
-                }
-                cache.insert(cache_key.to_string(), (Instant::now(), info.clone()));
-                drop(cache);
+                self.insert_geo_if_current(cache_key, epoch, &info);
                 tracing::info!(
                     "Resolved proxy exit GeoIP: ip={} country={} tz={} ({:.0}ms)",
                     info.ip,
@@ -5275,6 +5281,67 @@ impl BrowserRuntimeManager {
                 None
             }
         }
+    }
+
+    /// Cache a resolved exit geo unless [`Self::clear_proxy_geo_cache`] ran since `epoch` was read (checked
+    /// under the cache lock, which the clear holds while bumping). Returns whether it was inserted.
+    fn insert_geo_if_current(&self, cache_key: &str, epoch: u64, info: &ProxyGeoInfo) -> bool {
+        const MAX_GEO_CACHE_ENTRIES: usize = 512;
+        let mut cache = self.geo_cache.lock().unwrap();
+        if self.geo_cache_epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
+        if cache.len() >= MAX_GEO_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(cache_key.to_string(), (Instant::now(), info.clone()));
+        true
+    }
+
+    /// Forget every cached proxy exit geo and invalidate lookups still in flight (proxy IP refresh: the
+    /// provider may have rotated the exit, so a start within the 60 s cache window must look it up again
+    /// instead of spoofing WebRTC / timezone / geolocation for the old IP). `geo_cache` is a leaf lock.
+    pub fn clear_proxy_geo_cache(&self) {
+        let mut cache = self.geo_cache.lock().unwrap();
+        cache.clear();
+        self.geo_cache_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times [`Self::clear_proxy_geo_cache`] ran (diagnostics; lets the server's tests check that
+    /// a refresh invalidates the cache when its window opens and again when it closes).
+    pub fn proxy_geo_cache_epoch(&self) -> u64 {
+        self.geo_cache_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Loopback ports owned by running instances: each CDP / Juggler port plus the listen ports of its
+    /// local relays (the proxy relay, which attaches the upstream credentials, and the WebRTC UDP sink).
+    /// Snapshot under the `running` lock alone (last in the lock order), released before returning.
+    pub fn running_owned_ports(&self) -> Vec<u16> {
+        let (mut ports, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            let mut ports = Vec::with_capacity(map.len() * 2);
+            for inst in map.values() {
+                ports.push(inst.cdp_port);
+                ports.extend(inst.proxy_tunnel.as_ref().map(ProxyTunnelHandle::local_port));
+                ports.extend(inst.webrtc_blackhole_tunnel.as_ref().map(ProxyTunnelHandle::local_port));
+            }
+            (ports, dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        ports.retain(|p| *p != 0);
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 
     fn drain_dead_locked(map: &mut HashMap<String, RunningInstance>) -> Vec<RunningInstance> {
@@ -5385,7 +5452,8 @@ impl BrowserRuntimeManager {
     /// Guard for a metadata-only edit (name / notes / tags / folder) that is allowed whatever the run state is.
     /// Returns `None` while an offline op (delete, recycle bin, full update, cookie import, ...) or another metadata
     /// edit of the same profile is in flight, so the edit can never race a delete and recreate its data dir, and two
-    /// edits never lose each other's fields. It does not block `start_profile` (which only reads the profile).
+    /// edits never lose each other's fields. It does not block `start_profile` (which only reads the profile and
+    /// stamps the separate `last_opened_at` column, see [`ProfileStore::record_profile_opened`]).
     /// Lock order: `mutating -> meta_editing` (a prefix of the global order, see [`Self::try_lock_for_offline_op`]).
     pub fn try_lock_for_metadata_op(&self, profile_id: &str) -> Option<ProfileOpGuard> {
         let m = self.mutating.lock().unwrap();
@@ -5471,6 +5539,24 @@ impl BrowserRuntimeManager {
         out
     }
 
+    /// Record a successful launch as the profile's "last opened" time (one `UPDATE` of its own column on a
+    /// blocking thread, see [`ProfileStore::record_profile_opened`]).
+    ///
+    /// Call only after the instance is committed to `running` and while the start's `StartingGuard` is still
+    /// held: then every offline op (trash, restore, full update, delete, ...) is refused for this id, so the row
+    /// cannot move or be re-normalized under the write. No runtime mutex may be held (the only wait is SQLite's
+    /// writer lock, bounded by its busy timeout). Never fails the start: the browser is already up and owned by
+    /// `running`, so an error is only logged. If the HTTP client disconnects, the spawned write still completes.
+    async fn record_successful_open(&self, profile_id: &str) {
+        let store = self.store.clone();
+        let pid = profile_id.to_string();
+        match tokio::task::spawn_blocking(move || store.record_profile_opened(&pid)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("profile {profile_id}: could not record the last-opened time: {e:#}"),
+            Err(e) => tracing::warn!("profile {profile_id}: last-opened write aborted: {e}"),
+        }
+    }
+
     pub async fn start_profile(&self, profile_id: &str) -> Result<RunningStatusSnapshot> {
         // Atomically check running/starting/mutating/stopping under strict lock order:
         // `starting -> mutating -> stopping -> running` so a concurrent finish/stop/mutation can NEVER race!
@@ -5537,7 +5623,9 @@ impl BrowserRuntimeManager {
             .unwrap_or("chrome")
             .to_ascii_lowercase();
         if browser_product == "firefox" {
-            return self.start_junglefox_profile(profile_id, &prof, start_epoch).await;
+            let snap = self.start_junglefox_profile(profile_id, &prof, start_epoch).await?;
+            self.record_successful_open(profile_id).await;
+            return Ok(snap);
         }
         let kernel_id = prof.pointer("/browserSettings/kernelId").and_then(Value::as_str);
         // A missing pin prefers an installed kernel of the same major (from the id, else the fingerprint's
@@ -6128,6 +6216,8 @@ impl BrowserRuntimeManager {
             };
             map.insert(profile_id.to_string(), inst);
         }
+        // After the `running` guard is released: committed launches only (a cancelled start returned above).
+        self.record_successful_open(profile_id).await;
 
         Ok(snap)
     }
@@ -6754,7 +6844,8 @@ impl BrowserRuntimeManager {
         //     `_startCompletePromise` so `_targetRegistry.targets()[0]` is ready).
         //     Also enforce critical security prefs via `userPrefs` AFTER `playwright.cfg` AutoConfig runs
         //     (`playwright.cfg` sets `security.fileuri.strict_origin_policy=false` which overrides `user.js`!).
-        cdp_rpc(
+        //     It waits for the browser's startup to complete, so it gets a longer timeout than other RPCs.
+        cdp_rpc_with_timeout(
             &mut ws,
             next_rpc_id(),
             "Browser.enable",
@@ -6766,6 +6857,7 @@ impl BrowserRuntimeManager {
                     {"name": "xpinstall.whitelist.required", "value": true}
                 ]
             }),
+            JUGGLER_BOOTSTRAP_ENABLE_TIMEOUT,
         )
         .await?;
         let _ = cdp_rpc(&mut ws, next_rpc_id(), "Target.setDiscoverTargets", json!({"discover": true})).await;
@@ -9036,6 +9128,201 @@ where
     Ok(Some(sid))
 }
 
+/// v2.1.3 proxy IP refresh support: exit-geo cache invalidation (epoch) and the loopback ports owned by
+/// running instances (refused as refresh targets by the server).
+#[cfg(test)]
+mod geo_cache_tests {
+    use super::*;
+
+    fn manager() -> (BrowserRuntimeManager, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("km_geoc_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        (BrowserRuntimeManager::new(cfg, store), tmp)
+    }
+
+    fn geo(ip: &str) -> ProxyGeoInfo {
+        ProxyGeoInfo {
+            ip: ip.into(),
+            country: "United States".into(),
+            country_code: "US".into(),
+            region: "NY".into(),
+            city: "New York".into(),
+            timezone: "America/New_York".into(),
+            latitude: 40.7,
+            longitude: -74.0,
+            isp: "mock".into(),
+            language: "en-US".into(),
+            languages: "en-US,en".into(),
+            latency_ms: 1.0,
+        }
+    }
+
+    fn epoch(m: &BrowserRuntimeManager) -> u64 {
+        m.geo_cache_epoch.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn geo_cache_clear_empties_the_cache_and_bumps_the_epoch() {
+        let (m, tmp) = manager();
+        let e0 = epoch(&m);
+        assert!(m.insert_geo_if_current("p1|a", e0, &geo("203.0.113.1")));
+        assert!(m.insert_geo_if_current("p2|b", e0, &geo("203.0.113.2")));
+        assert_eq!(m.geo_cache.lock().unwrap().len(), 2);
+        m.clear_proxy_geo_cache();
+        assert!(m.geo_cache.lock().unwrap().is_empty());
+        assert_eq!(epoch(&m), e0 + 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn geo_cache_insert_only_with_the_current_epoch() {
+        let (m, tmp) = manager();
+        let stale = epoch(&m);
+        m.clear_proxy_geo_cache();
+        assert!(!m.insert_geo_if_current("p1|a", stale, &geo("203.0.113.1")), "stale epoch: nothing cached");
+        assert!(m.geo_cache.lock().unwrap().is_empty());
+        let cur = epoch(&m);
+        assert!(m.insert_geo_if_current("p1|a", cur, &geo("203.0.113.9")));
+        assert_eq!(m.geo_cache.lock().unwrap().get("p1|a").map(|(_, g)| g.ip.clone()), Some("203.0.113.9".into()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Critique #0: the refresh handler clears (bumps) when the provider call starts and again when it ends.
+    /// A start whose lookup read the epoch INSIDE that window (e.g. during the settle sleep, while the
+    /// provider may still be switching the exit) must not cache its answer either.
+    #[test]
+    fn geo_cache_epoch_read_inside_the_refresh_window_never_inserts() {
+        let (m, tmp) = manager();
+        let before = epoch(&m);
+        m.clear_proxy_geo_cache(); // window begins
+        let inside = epoch(&m);
+        m.clear_proxy_geo_cache(); // window ends
+        assert!(!m.insert_geo_if_current("p|k", before, &geo("203.0.113.1")));
+        assert!(!m.insert_geo_if_current("p|k", inside, &geo("203.0.113.1")));
+        assert!(m.geo_cache.lock().unwrap().is_empty());
+        let after = epoch(&m);
+        assert!(m.insert_geo_if_current("p|k", after, &geo("203.0.113.2")), "lookups after the window cache again");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Drives `resolve_cached_proxy_geo_with("p|k", ..)` with a lookup that signals when it is polled and
+    /// then waits for a release; `between` runs while the lookup is in flight. Returns the call's answer.
+    async fn resolve_with_lookup_in_flight(
+        m: &BrowserRuntimeManager,
+        between: impl FnOnce(&BrowserRuntimeManager),
+    ) -> Option<ProxyGeoInfo> {
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let lookup = async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            Ok(geo("203.0.113.1"))
+        };
+        let (got, ()) = tokio::join!(m.resolve_cached_proxy_geo_with("p|k", lookup), async {
+            started_rx.await.expect("the lookup is polled on a cache miss");
+            between(m);
+            let _ = release_tx.send(());
+        });
+        got
+    }
+
+    /// Critique #0 end to end: the epoch is read BEFORE the lookup and the insert re-checks it, so a lookup
+    /// in flight across a refresh's clear answers its caller but caches nothing.
+    #[tokio::test]
+    async fn geo_cache_lookup_in_flight_across_a_clear_is_not_cached() {
+        let (m, tmp) = manager();
+        let got = resolve_with_lookup_in_flight(&m, BrowserRuntimeManager::clear_proxy_geo_cache).await;
+        assert_eq!(got.map(|g| g.ip), Some("203.0.113.1".to_string()));
+        assert!(m.geo_cache.lock().unwrap().is_empty(), "pre-rotation answer must not be cached");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Control for the test above (same set-up minus the clear), plus the cache-hit early return.
+    #[tokio::test]
+    async fn geo_cache_lookup_without_a_clear_is_cached_and_reused() {
+        let (m, tmp) = manager();
+        let got = resolve_with_lookup_in_flight(&m, |_| {}).await;
+        assert_eq!(got.map(|g| g.ip), Some("203.0.113.1".to_string()));
+        assert_eq!(
+            m.geo_cache.lock().unwrap().get("p|k").map(|(_, g)| g.ip.clone()),
+            Some("203.0.113.1".to_string())
+        );
+        let hit = m
+            .resolve_cached_proxy_geo_with("p|k", async { panic!("a cache hit never polls the lookup") })
+            .await;
+        assert_eq!(hit.map(|g| g.ip), Some("203.0.113.1".to_string()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn geo_cache_running_owned_ports_lists_cdp_and_relay_ports() {
+        let (m, tmp) = manager();
+        assert!(m.running_owned_ports().is_empty(), "fresh manager: nothing running");
+
+        // A live placeholder process stands in for the browser (is_alive() must stay true).
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        // kill_on_drop: a failed assertion (instance still in the map) must not leave the placeholder running.
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let sink = kameleo_proxy::start_webrtc_udp_blackhole_relay().await.unwrap();
+        let sink_port = sink.local_port();
+        // Stands in for the credentialed proxy relay (same ProxyTunnelHandle type): the port critique #4
+        // most needs refused.
+        let relay = kameleo_proxy::start_webrtc_udp_blackhole_relay().await.unwrap();
+        let relay_port = relay.local_port();
+        assert_ne!(relay_port, sink_port);
+        let inst = RunningInstance {
+            profile_id: "ports-1".into(),
+            profile_dir: tmp.join("ports-1"),
+            child,
+            cdp_port: 45_678,
+            cdp_ws_url: String::new(),
+            automation_protocol: "cdp".into(),
+            kernel_path: String::new(),
+            started_at: 0.0,
+            proxy_tunnel: Some(relay),
+            webrtc_blackhole_tunnel: Some(sink),
+            temp_kpp_dir: None,
+            resolved_geo: None,
+            effective_webrtc: Value::Null,
+            effective_timezone: None,
+            emulation_shutdown: None,
+            warnings: Vec::new(),
+            #[cfg(windows)]
+            instance_job: None,
+        };
+        m.running.lock().unwrap().insert("ports-1".into(), inst);
+        let ports = m.running_owned_ports();
+        let mut want = vec![45_678, relay_port, sink_port];
+        want.sort_unstable();
+        assert_eq!(ports, want);
+
+        let mut inst = m.running.lock().unwrap().remove("ports-1").unwrap();
+        let _ = inst.child.start_kill();
+        let _ = inst.child.wait().await;
+        drop(inst);
+        assert!(m.running_owned_ports().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
 /// Repair round: window rounding, WebGPU-first shader backend, Junglefox DPR / RFP prefs, kpp backstop.
 #[cfg(test)]
 mod rt_repair_tests {
@@ -10022,7 +10309,27 @@ async fn connect_cdp_ws(
     Ok(ws)
 }
 
+/// How long a CDP / Juggler RPC waits for its response by default.
+const CDP_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long Junglefox's bootstrap `Browser.enable` may take. Juggler answers it only after the
+/// browser's own startup has completed (`_startCompletePromise`: first window and target registered),
+/// which on a loaded machine (several browsers starting, test suites driving Playwright) regularly
+/// takes longer than the 5 s every other RPC gets; the start then failed with a 500
+/// ("CDP RPC timed out waiting for response to Browser.enable") although the browser came up fine.
+const JUGGLER_BOOTSTRAP_ENABLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 async fn cdp_rpc<S>(ws: &mut S, id: u64, method: &str, params: Value) -> Result<Value>
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    cdp_rpc_with_timeout(ws, id, method, params, CDP_RPC_TIMEOUT).await
+}
+
+/// [`cdp_rpc`] with an explicit response timeout (for the few calls that legitimately wait on the browser).
+async fn cdp_rpc_with_timeout<S>(ws: &mut S, id: u64, method: &str, params: Value, timeout: Duration) -> Result<Value>
 where
     S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
@@ -10030,7 +10337,7 @@ where
 {
     let req = json!({"id": id, "method": method, "params": params});
     ws.send(Message::Text(req.to_string().into())).await?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ws.next()).await {
@@ -10654,6 +10961,45 @@ mod tests {
         assert!(res.is_err(), "cdp_rpc must return Err on abrupt WS disconnect, not Ok({{}})");
     }
 
+    /// A browser that answers after `delay` (like Juggler's bootstrap `Browser.enable` on a busy machine):
+    /// a timeout shorter than the delay fails, a longer one gets the answer.
+    #[tokio::test]
+    async fn test_v213_cdp_rpc_with_timeout_waits_for_a_slow_answer() {
+        async fn slow_server(delay: Duration) -> u16 {
+            let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = srv.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((tcp, _)) = srv.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                        if let Some(Ok(Message::Text(req))) = ws.next().await {
+                            let id = serde_json::from_str::<Value>(&req).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
+                            tokio::time::sleep(delay).await;
+                            let resp = json!({"id": id, "result": {"slow": true}}).to_string();
+                            let _ = ws.send(Message::Text(resp.into())).await;
+                            let _ = ws.next().await;
+                        }
+                    }
+                }
+            });
+            port
+        }
+        let delay = Duration::from_millis(1500);
+
+        let port = slow_server(delay).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let err = cdp_rpc_with_timeout(&mut ws, 7, "Browser.enable", json!({}), Duration::from_millis(500))
+            .await
+            .expect_err("a timeout shorter than the answer must fail");
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let port = slow_server(delay).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let ok = cdp_rpc_with_timeout(&mut ws, 8, "Browser.enable", json!({}), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(ok, json!({"slow": true}));
+
+        assert!(JUGGLER_BOOTSTRAP_ENABLE_TIMEOUT > CDP_RPC_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn test_p0_runtime_fail_closed_on_incomplete_proxy_row() {
         let tmp = std::env::temp_dir().join(format!("km_rt_fc_{}", uuid::Uuid::new_v4()));
@@ -10708,8 +11054,114 @@ mod tests {
                 msg.contains("fail-closed") || msg.contains("incomplete"),
                 "expected fail-closed error for {pid}, got: {msg}"
             );
+            // A failed launch is never recorded as an open (v2.1.3 lastOpenedAt).
+            assert!(
+                rt.store.get_profile(pid).unwrap().unwrap().get("lastOpenedAt").is_none(),
+                "failed start of {pid} must not stamp lastOpenedAt"
+            );
         }
         drop(con);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn last_opened_column(store: &ProfileStore, id: &str) -> Option<String> {
+        rusqlite::Connection::open(&store.db_path)
+            .unwrap()
+            .query_row("SELECT last_opened_at FROM profiles WHERE id = ?1", rusqlite::params![id], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Hermetic config (never looks at a real Kameleo installation / workspace).
+    fn last_opened_cfg(tmp: &Path) -> EngineConfig {
+        let mut cfg = EngineConfig::discover(Some(tmp.to_path_buf()), Some(tmp.join("data")), None, None);
+        cfg.kameleo_install_dir = None;
+        cfg.kameleo_legacy_workspace = None;
+        cfg.c_db_path = None;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn test_v213_record_successful_open_stamps_and_ignores_missing_ids() {
+        let tmp = std::env::temp_dir().join(format!("km_rt_lastopen_{}", uuid::Uuid::new_v4()));
+        let cfg = last_opened_cfg(&tmp);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let rt = BrowserRuntimeManager::new(cfg, store.clone());
+        let p = store.create_profile(&json!({"name": "Stamp"})).unwrap();
+        let pid = p["id"].as_str().unwrap();
+        assert!(p.get("lastOpenedAt").is_none() && last_opened_column(&store, pid).is_none());
+
+        rt.record_successful_open(pid).await;
+        let col = last_opened_column(&store, pid).expect("stamped");
+        let got = store.get_profile(pid).unwrap().unwrap();
+        assert_eq!(got["lastOpenedAt"].as_str(), Some(col.as_str()));
+        assert_eq!(got["updatedAt"], p["updatedAt"], "a start stamp never touches updatedAt");
+
+        // Unknown / alias ids: no panic, no row created, nothing else touched.
+        let count = |s: &ProfileStore| -> i64 {
+            rusqlite::Connection::open(&s.db_path)
+                .unwrap()
+                .query_row("SELECT count(*) FROM profiles", [], |r| r.get(0))
+                .unwrap()
+        };
+        rt.record_successful_open("does-not-exist").await;
+        rt.record_successful_open(&pid.to_ascii_uppercase()).await;
+        rt.record_successful_open("bad id/../x").await;
+        assert_eq!(count(&store), 1);
+        assert_eq!(last_opened_column(&store, pid).as_deref(), Some(col.as_str()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Deterministic start-vs-metadata proof (critique #1): while a start holds its `starting` mark (offline ops
+    /// refused), a metadata-only edit may still take its guard, and the start's stamp and the edit's write run
+    /// concurrently without losing each other, whatever order SQLite serializes them in.
+    #[tokio::test]
+    async fn test_v213_open_stamp_and_metadata_edit_during_a_start_never_lose_each_other() {
+        let tmp = std::env::temp_dir().join(format!("km_rt_lastopen_race_{}", uuid::Uuid::new_v4()));
+        let cfg = last_opened_cfg(&tmp);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let rt = BrowserRuntimeManager::new(cfg, store.clone());
+        let p = store.create_profile(&json!({"name": "Race", "notes": "n"})).unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+
+        // Exactly what start_profile holds between its commit and its stamp.
+        rt.starting.lock().unwrap().insert(pid.clone());
+        let _start_guard = StartingGuard {
+            set: rt.starting.clone(),
+            cancel_set: rt.cancel_starting.clone(),
+            id: pid.clone(),
+        };
+        assert!(rt.try_lock_for_offline_op(&pid).is_none(), "offline ops are refused during a start");
+
+        let mut prev: Option<String> = None;
+        for i in 0..25 {
+            let meta = rt.try_lock_for_metadata_op(&pid).expect("a metadata edit never waits for a start");
+            let st = store.clone();
+            let id = pid.clone();
+            let edit = tokio::task::spawn_blocking(move || {
+                let _meta = meta;
+                st.update_profile_metadata(&id, &json!({"notes": format!("n{i}")}))
+            });
+            let (_, edited) = tokio::join!(rt.record_successful_open(&pid), edit);
+            let edited = edited.unwrap().unwrap().expect("profile exists");
+            assert_eq!(edited["notes"], json!(format!("n{i}")));
+
+            let now = store.get_profile(&pid).unwrap().unwrap();
+            assert_eq!(now["notes"], json!(format!("n{i}")), "round {i}: the metadata edit was lost");
+            let stamp = now["lastOpenedAt"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| panic!("round {i}: the stamp was lost"));
+            assert_eq!(Some(stamp.clone()), last_opened_column(&store, &pid));
+            if let Some(prev) = &prev {
+                assert!(stamp.as_str() >= prev.as_str(), "round {i}: stamp went backwards");
+            }
+            prev = Some(stamp);
+            let raw: String = rusqlite::Connection::open(&store.db_path)
+                .unwrap()
+                .query_row("SELECT data_json FROM profiles WHERE id = ?1", rusqlite::params![pid], |r| r.get(0))
+                .unwrap();
+            assert!(!raw.contains("lastOpenedAt"), "round {i}: the overlay leaked into data_json");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -10857,6 +11309,10 @@ mod tests {
         assert!(rt.try_lock_for_offline_op(pid).is_none(), "second concurrent offline lock must fail");
         let start_err = rt.start_profile(pid).await.expect_err("start_profile must conflict while offline op lock held");
         assert!(start_err.to_string().contains("正在被修改"));
+        assert!(
+            rt.store.get_profile(pid).unwrap().unwrap().get("lastOpenedAt").is_none(),
+            "a refused (409) start must not stamp lastOpenedAt"
+        );
         drop(guard);
         assert!(rt.try_lock_for_offline_op(pid).is_some(), "lock must be released on drop");
 

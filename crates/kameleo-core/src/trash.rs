@@ -5,6 +5,8 @@
 //!   `<data_dir>/trash/<id>`; nothing inside it (cookies, cache, extensions, ...) is touched.
 //! - Its SQLite `profiles` row is moved, in ONE transaction, into the `trash` table (`profile_json` keeps the
 //!   exact `data_json` string; `row_json` keeps every `profiles` column so a restore re-inserts the identical row).
+//!   The listing therefore shows the stored `data_json` snapshot without server-owned overlays such as
+//!   `lastOpenedAt` (column `last_opened_at`, kept in `row_json`; a restore brings it back).
 //! - Trash = rename dir, then transaction; if the transaction fails the rename is rolled back. Restore is the
 //!   mirror image. A failed rename leaves the profile exactly where it was (never a half state).
 //! - Purge deletes the `trash` row first (and records a `trash_pending_purge` row in the same transaction), then
@@ -198,8 +200,18 @@ pub struct TrashEntry {
     pub name: String,
     pub deleted_at: String,
     pub size_bytes: u64,
-    /// The stored profile JSON (identical to what `get_profile` returned before trashing).
+    /// The stored `data_json` snapshot: what `get_profile` returned before trashing WITHOUT server-owned overlays
+    /// such as `lastOpenedAt` (that one lives in its own column, kept in `row_json` and back after a restore).
     pub profile: Value,
+}
+
+/// Ids of every live profile and every recycle-bin entry at one instant ([`ProfileStore::profile_id_snapshot`]).
+/// Both lists are sorted ascending (byte order). An id may be in both lists (a same-id profile created while the
+/// old one is in the bin), so a caller deciding "exists nowhere" must take the union.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileIdSnapshot {
+    pub active: Vec<String>,
+    pub trashed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -439,7 +451,8 @@ fn read_profile_row(con: &Connection, id: &str) -> rusqlite::Result<Option<Map<S
 }
 
 /// Rebuild the `profiles` columns from a profile JSON the same way `create_profile` derives them
-/// (used for trash rows recreated from `profile.json` that have no captured `row_json`).
+/// (used for trash rows recreated from `profile.json` that have no captured `row_json`). Such rows come back
+/// without `last_opened_at` (NULL): `profile.json` intentionally never mirrors that server-owned value.
 fn derive_profile_row(id: &str, data_json: &str) -> Map<String, Value> {
     let prof: Value = serde_json::from_str(data_json).unwrap_or_else(|_| json!({}));
     let now = now_rfc3339();
@@ -765,6 +778,38 @@ impl ProfileStore {
         Ok(out)
     }
 
+    /// Ids of all live profiles and all trash entries as ONE consistent read, for callers that must decide
+    /// "this id exists nowhere" (the UI's vault cleanup) without racing create / trash / restore / purge / delete.
+    ///
+    /// Why one statement: in autocommit mode SQLite runs each statement in its own read transaction, which in
+    /// WAL mode pins one snapshot (and in rollback-journal mode holds a SHARED lock) until the statement is
+    /// done. Every move between the two tables is one transaction (trash, restore, purge) and create / delete
+    /// are single statements, so an existing profile is always in at least one list. Two separate reads
+    /// (`list_profiles` + `list_trash`) are two snapshots and can miss a profile moving between them.
+    ///
+    /// Only the `id` columns are read, so rows whose JSON does not parse (which `list_profiles` skips) are
+    /// still listed: a missing id would look deleted. A NULL id (no route can address it) is skipped; a
+    /// non-text id fails the call (fail-closed). Takes no Rust lock: the SQL atomicity is all it needs, so it
+    /// never waits behind a trash rename / commit-lock backoff. `trash_connect` creates the trash tables if
+    /// missing, so a DB that never had them yields an empty `trashed` list instead of "no such table".
+    pub fn profile_id_snapshot(&self) -> anyhow::Result<ProfileIdSnapshot> {
+        let con = self.trash_connect()?;
+        let mut stmt = con.prepare("SELECT 0, id FROM profiles UNION ALL SELECT 1, id FROM trash ORDER BY 1, 2")?;
+        let mut rows = stmt.query([])?;
+        let mut snap = ProfileIdSnapshot::default();
+        while let Some(r) = rows.next()? {
+            let Some(id) = r.get::<_, Option<String>>(1)? else {
+                continue;
+            };
+            if r.get::<_, i64>(0)? == 0 {
+                snap.active.push(id);
+            } else {
+                snap.trashed.push(id);
+            }
+        }
+        Ok(snap)
+    }
+
     /// Profile JSON of every trashed profile (used by legacy-import dedupe so a re-import does not duplicate
     /// something sitting in the trash).
     pub fn trashed_profiles_for_dedupe(&self) -> Vec<Value> {
@@ -885,7 +930,21 @@ impl ProfileStore {
                 },
             },
         };
-        Ok(serde_json::from_str::<Value>(&data_json).unwrap_or_else(|_| json!({ "id": profile_id })))
+        // Same shape as `get_profile`: re-overlay the server-owned last-opened time restored with the row (the API
+        // caller holds the offline-op guard, so the row is stable here).
+        let mut prof = serde_json::from_str::<Value>(&data_json).unwrap_or_else(|_| json!({ "id": profile_id }));
+        let opened: Option<String> = con
+            .query_row(
+                "SELECT last_opened_at FROM profiles WHERE id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        super::apply_last_opened_at(&mut prof, opened);
+        Ok(prof)
     }
 
     /// `profiles/<id>` without a live row that holds nothing but cookies staged by `add_cookies_offline` (a cookie
@@ -1717,6 +1776,47 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// v2.1.3 F3: the server-owned `lastOpenedAt` survives trash + restore (column copied through `row_json`), the
+    /// listing shows the stored `data_json` snapshot WITHOUT that overlay (pinned on purpose), and a trash row rebuilt
+    /// from `profile.json` (no `row_json`) comes back as never opened.
+    #[test]
+    fn trash_restore_keeps_last_opened() {
+        let (tmp, store) = mk_store("lastopen");
+        let p = store.create_profile(&json!({"name": "Opened"})).unwrap();
+        let id = p["id"].as_str().unwrap().to_string();
+        assert!(store.record_profile_opened(&id).unwrap());
+        let before = store.get_profile(&id).unwrap().unwrap();
+        let stamp = before["lastOpenedAt"].as_str().expect("stamped").to_string();
+        let before_row = raw_row(&store, &id).unwrap();
+        assert_eq!(before_row["last_opened_at"], json!(stamp));
+        let mut snapshot = before.clone();
+        snapshot.as_object_mut().unwrap().remove("lastOpenedAt");
+
+        for round in 0..2 {
+            store.trash_profile(&id).unwrap();
+            let items = store.list_trash().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].profile, snapshot, "round {round}: listing = stored snapshot without the overlay");
+            assert!(items[0].profile.get("lastOpenedAt").is_none());
+            let restored = store.restore_trashed_profile(&id).unwrap();
+            assert_eq!(restored, before, "round {round}: restore returns the get_profile shape");
+            assert_eq!(store.get_profile(&id).unwrap().unwrap(), before);
+            assert_eq!(raw_row(&store, &id).unwrap(), before_row, "round {round}: column restored verbatim");
+        }
+
+        // Crash-recovery row without `row_json`: rebuilt from data_json, so it restores as never opened.
+        store.trash_profile(&id).unwrap();
+        store
+            .connect()
+            .unwrap()
+            .execute("UPDATE trash SET row_json = NULL WHERE id = ?1", params![id])
+            .unwrap();
+        let restored = store.restore_trashed_profile(&id).unwrap();
+        assert_eq!(restored, snapshot);
+        assert!(store.get_profile(&id).unwrap().unwrap().get("lastOpenedAt").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn test_trash_profile_without_data_dir_and_not_found_cases() {
         let (tmp, store) = mk_store("nodir");
@@ -2269,6 +2369,179 @@ mod tests {
         assert!(store.profile_dir(&id).unwrap().join("browser/Default/fresh").exists());
         assert!(!store.profile_dir(&id).unwrap().join(marker).exists());
         clear_faults();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn id_of(p: &Value) -> String {
+        p["id"].as_str().unwrap().to_string()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    fn table_exists(store: &ProfileStore, name: &str) -> bool {
+        store
+            .connect()
+            .unwrap()
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(()))
+            .optional()
+            .unwrap()
+            .is_some()
+    }
+
+    fn live_ids(store: &ProfileStore) -> Vec<String> {
+        sorted(store.list_profiles("", "", "").unwrap().iter().map(id_of).collect())
+    }
+
+    /// `GET /api/profile-ids` contents: live + trash ids, sorted; a same-id profile created while the old one is
+    /// in the bin is in BOTH lists; purged and permanently deleted ids are in neither.
+    #[test]
+    fn test_profile_id_snapshot_contents() {
+        let (tmp, store) = mk_store("idsnap");
+        // A DB that never had the trash tables: empty lists, not "no such table".
+        assert!(!table_exists(&store, "trash"));
+        assert_eq!(store.profile_id_snapshot().unwrap(), ProfileIdSnapshot::default());
+        assert!(table_exists(&store, "trash"));
+
+        let a = id_of(&store.create_profile(&json!({"name": "A"})).unwrap());
+        let b = id_of(&store.create_profile(&json!({"name": "B"})).unwrap());
+        let c = id_of(&store.create_profile(&json!({"name": "C"})).unwrap());
+        let dual = id_of(&store.create_profile(&json!({"id": "Dual", "name": "Dual old"})).unwrap());
+        assert_eq!(dual, "dual");
+        store.trash_profile(&b).unwrap();
+        store.trash_profile(&dual).unwrap();
+        // Explicit-id creates do not look at the trash table: "dual" is now live AND in the bin.
+        store.create_profile(&json!({"id": "dual", "name": "Dual new"})).unwrap();
+        store.trash_profile(&c).unwrap();
+        store.purge_trashed_profile(&c).unwrap();
+        assert!(store.delete_profile(&a).unwrap());
+        let d = id_of(&store.create_profile(&json!({"name": "D"})).unwrap());
+
+        let snap = store.profile_id_snapshot().unwrap();
+        assert_eq!(
+            snap,
+            ProfileIdSnapshot {
+                active: sorted(vec![d, dual.clone()]),
+                trashed: sorted(vec![b, dual]),
+            }
+        );
+        // Quiescent: the same sets as the two separate (racy under concurrency) listings.
+        let bin = sorted(store.list_trash().unwrap().into_iter().map(|e| e.id).collect());
+        assert_eq!((snap.active, snap.trashed), (live_ids(&store), bin));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// `list_profiles` silently skips a row whose `data_json` does not parse, so a "missing from the listing"
+    /// rule would treat that live profile as deleted. The snapshot reads only the id columns.
+    #[test]
+    fn test_profile_id_snapshot_lists_rows_with_corrupt_json() {
+        let (tmp, store) = mk_store("idsnap_bad");
+        let broken = id_of(&store.create_profile(&json!({"name": "Broken"})).unwrap());
+        let fine = id_of(&store.create_profile(&json!({"name": "Fine"})).unwrap());
+        let binned = id_of(&store.create_profile(&json!({"name": "Binned"})).unwrap());
+        store.trash_profile(&binned).unwrap();
+        let con = store.connect().unwrap();
+        con.execute("UPDATE profiles SET data_json = '{not json' WHERE id = ?1", params![broken]).unwrap();
+        con.execute("UPDATE trash SET profile_json = 'nope' WHERE id = ?1", params![binned]).unwrap();
+
+        assert_eq!(live_ids(&store), vec![fine.clone()], "documents the hazard: the JSON listing drops the row");
+        let snap = store.profile_id_snapshot().unwrap();
+        assert_eq!(snap.active, sorted(vec![broken, fine]));
+        assert_eq!(snap.trashed, vec![binned]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A NULL id (SQLite lets a TEXT PRIMARY KEY of a rowid table hold NULL) addresses nothing and is skipped. A
+    /// non-text id cannot be compared with anything, so the whole call fails (the caller aborts its prune)
+    /// instead of silently leaving it out.
+    #[test]
+    fn test_profile_id_snapshot_skips_null_ids_and_fails_closed_on_non_text_ids() {
+        let (tmp, store) = mk_store("idsnap_odd");
+        let live = id_of(&store.create_profile(&json!({"name": "Live"})).unwrap());
+        let con = store.trash_connect().unwrap();
+        con.execute("INSERT INTO trash (id, name, profile_json, deleted_at) VALUES (NULL, 'n', '{}', 'x')", [])
+            .unwrap();
+        let expected = ProfileIdSnapshot { active: vec![live.clone()], trashed: vec![] };
+        assert_eq!(store.profile_id_snapshot().unwrap(), expected);
+
+        con.execute(
+            "INSERT INTO profiles (id, name, data_json, created_at, updated_at) VALUES (X'0102', 'blob', '{}', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        assert!(store.profile_id_snapshot().is_err(), "a non-text id must fail closed");
+        con.execute("DELETE FROM profiles WHERE typeof(id) = 'blob'", []).unwrap();
+        assert_eq!(store.profile_id_snapshot().unwrap(), expected);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The guarantee the UI's vault prune relies on: while trash and restore commit concurrently, every snapshot
+    /// has the profile in exactly one list (never neither, never both). Two separate reads could see neither.
+    #[test]
+    fn test_profile_id_snapshot_is_atomic_while_trash_and_restore_commit() {
+        let (tmp, store) = mk_store("idsnap_race");
+        let x = id_of(&store.create_profile(&json!({"name": "X"})).unwrap());
+        write_fake_browser_data(&store, &x);
+        let (mut snaps, mut seen_active, mut seen_trashed) = (0usize, 0usize, 0usize);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for _ in 0..60 {
+                    store.trash_profile(&x).unwrap();
+                    store.restore_trashed_profile(&x).unwrap();
+                }
+            });
+            while !w.is_finished() {
+                let snap = store.profile_id_snapshot().unwrap();
+                let (a, t) = (snap.active.contains(&x), snap.trashed.contains(&x));
+                assert!(a ^ t, "{x} must be in exactly one list: {snap:?}");
+                snaps += 1;
+                if a {
+                    seen_active += 1;
+                } else {
+                    seen_trashed += 1;
+                }
+            }
+            w.join().unwrap();
+        });
+        assert!(snaps > 0, "no snapshot was taken while the writer ran");
+        eprintln!("profile_id_snapshot vs trash/restore: {snaps} snapshots ({seen_active} active, {seen_trashed} trashed)");
+        assert_eq!(store.profile_id_snapshot().unwrap(), ProfileIdSnapshot { active: vec![x], trashed: vec![] });
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Committed before the snapshot implies listed: an id whose create returned before the read started is
+    /// always in `active` (the UI writes a vault key for an id only after its create returned).
+    #[test]
+    fn test_profile_id_snapshot_sees_every_committed_create() {
+        let (tmp, store) = mk_store("idsnap_create");
+        let committed = Mutex::new(Vec::<String>::new());
+        let mut snaps = 0usize;
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for n in 0..50 {
+                    let p = store
+                        .create_profile(&json!({"id": format!("snap-{n}"), "name": format!("S{n}")}))
+                        .unwrap();
+                    committed.lock().unwrap().push(id_of(&p));
+                }
+            });
+            while !w.is_finished() {
+                let before = committed.lock().unwrap().clone();
+                let snap = store.profile_id_snapshot().unwrap();
+                for id in &before {
+                    assert!(snap.active.contains(id), "{id} was committed before the snapshot but is missing: {snap:?}");
+                }
+                assert!(snap.trashed.is_empty());
+                snaps += 1;
+            }
+            w.join().unwrap();
+        });
+        assert!(snaps > 0, "no snapshot was taken while the writer ran");
+        let all = committed.into_inner().unwrap();
+        assert_eq!(all.len(), 50);
+        assert_eq!(store.profile_id_snapshot().unwrap().active, sorted(all));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

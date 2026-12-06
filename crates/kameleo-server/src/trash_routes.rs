@@ -7,6 +7,7 @@
 //! - `POST   /api/trash/restore`             batch restore `{"ids":[...]}`
 //! - `DELETE /api/trash/{id}`                purge one permanently
 //! - `DELETE /api/trash[?olderThanDays=N]`   purge all / older than N days
+//! - `GET    /api/profile-ids`               `{"active":[ids],"trashed":[ids]}` from one read snapshot (an id may be in both)
 //!
 //! All routes sit behind the same `security_guard` layer as every other `/api` route.
 
@@ -23,6 +24,7 @@ use serde_json::{json, Value};
 
 use kameleo_core::store::{canonical_profile_id, TrashError, TrashedProfile};
 
+use crate::vault::no_store;
 use crate::{enrich_profile, host_from_headers, json_err, AppState};
 
 const MAX_BATCH_IDS: usize = 1000;
@@ -52,6 +54,9 @@ pub(crate) fn router() -> Router<Arc<AppState>> {
         )
         .route("/api/trash/{id}", delete(handle_purge_one))
         .route("/api/trash/{id}/restore", post(handle_restore_one))
+        // Outside `/api/profiles/{id}` and `/api/trash/{id}` on purpose: it shadows no profile id, so it needs no
+        // RESERVED_PROFILE_IDS entry (a profile whose id is literally "profile-ids" stays reachable).
+        .route("/api/profile-ids", get(handle_profile_ids))
 }
 
 /// Startup reconciliation of the recycle bin: fast disk/DB consistency pass now, then retry of pending
@@ -217,6 +222,25 @@ async fn handle_list_trash(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         })
         .collect();
     Json(json!({ "items": items })).into_response()
+}
+
+/// `GET /api/profile-ids`: ids of all live profiles and all trash entries from ONE SQLite read snapshot
+/// ([`kameleo_core::store::ProfileStore::profile_id_snapshot`]), never paged or capped, for clients that must
+/// decide "this id exists nowhere" (vault cleanup) without racing trash / restore / purge. Two separate reads of
+/// `/api/profiles` and `/api/trash` can both miss a profile that moves between them. `no-store`: a stale cached
+/// answer must never feed a deletion decision.
+async fn handle_profile_ids(State(st): State<Arc<AppState>>) -> Response {
+    let store = st.store.clone();
+    let snap = blocking(move || {
+        store
+            .profile_id_snapshot()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))
+    })
+    .await;
+    no_store(match snap {
+        Ok(s) => Json(json!({ "active": s.active, "trashed": s.trashed })).into_response(),
+        Err(e) => api_err(e),
+    })
 }
 
 async fn handle_restore_one(
@@ -854,6 +878,170 @@ mod tests {
         let (code, r) = s.call(M::POST, &format!("/api/trash/{id}/restore"), None).await;
         assert_eq!(code, 200, "{r}");
         assert_eq!(r["profile"]["name"], "Orphan");
+        s.stop();
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    fn ids_at(v: &Value, list_key: &str) -> Vec<String> {
+        v[list_key]
+            .as_array()
+            .unwrap_or_else(|| panic!("no array {list_key:?} in {v}"))
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn header_str(h: &reqwest::header::HeaderMap, name: &str) -> String {
+        h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+    }
+
+    /// One raw HTTP/1.1 request (reqwest always sends the real Host header).
+    async fn raw_http(base: &str, req: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(base.trim_start_matches("http://")).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// `GET /api/profile-ids`: `{"active":[...],"trashed":[...]}`, sorted, both lists from one snapshot, an id
+    /// may be in both; `Cache-Control: no-store`; query strings ignored; HEAD served; 500 + json_err on a DB error.
+    #[tokio::test]
+    async fn test_profile_ids_route_contract() {
+        let s = Srv::start("ids").await;
+        let url = format!("{}/api/profile-ids", s.base);
+        let (code, v) = s.call(M::GET, "/api/profile-ids", None).await;
+        assert_eq!((code, v), (200, json!({"active": [], "trashed": []})));
+        let (_, health) = s.call(M::GET, "/api/health", None).await;
+        assert_eq!(health["profileIdSnapshot"], true, "capability flag for UI feature detection: {health}");
+
+        let a = s.create(json!({"name": "A"})).await;
+        let b = s.create(json!({"name": "B"})).await;
+        let (code, _) = s.call(M::POST, &format!("/api/profiles/{b}/trash"), None).await;
+        assert_eq!(code, 200);
+        let dual = s.create(json!({"id": "dual", "name": "Dual old"})).await;
+        let (code, _) = s.call(M::POST, "/api/profiles/dual/trash", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(s.create(json!({"id": "dual", "name": "Dual new"})).await, dual);
+
+        let resp = s.http.get(&url).header("X-Kameleo-Token", &s.st.api_token).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let headers = resp.headers().clone();
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(header_str(&headers, "cache-control"), "no-store");
+        assert!(header_str(&headers, "content-type").starts_with("application/json"), "{headers:?}");
+        assert_eq!(header_str(&headers, "x-content-type-options"), "nosniff", "security_guard headers apply");
+        assert!(headers.get("access-control-allow-origin").is_none(), "no CORS: a foreign page cannot read it");
+        assert_eq!(
+            body,
+            json!({"active": sorted(vec![a.clone(), dual.clone()]), "trashed": sorted(vec![b.clone(), dual.clone()])})
+        );
+
+        // Quiescent: the same sets as GET /api/profiles and GET /api/trash.
+        let (_, list) = s.call(M::GET, "/api/profiles", None).await;
+        let (_, trash) = s.call(M::GET, "/api/trash", None).await;
+        let as_strings = |v: &Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(as_strings(&body["active"]), sorted(ids_at(&list, "profiles")));
+        assert_eq!(as_strings(&body["trashed"]), sorted(ids_at(&trash, "items")));
+
+        // Any query string is ignored (no paging, no filtering).
+        let (code, v) = s.call(M::GET, "/api/profile-ids?limit=1&offset=1&q=A", None).await;
+        assert_eq!((code, v), (200, body.clone()));
+        // HEAD is served by the GET route (headers only).
+        let resp = s.http.head(&url).header("X-Kameleo-Token", &s.st.api_token).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(header_str(resp.headers(), "cache-control"), "no-store");
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        // A DB error (here: a non-text id, which the snapshot refuses to drop) is a 500 in the json_err shape,
+        // never a shortened list. The caller must abort its prune.
+        let con = rusqlite::Connection::open(&s.st.store.db_path).unwrap();
+        con.execute(
+            "INSERT INTO profiles (id, name, data_json, created_at, updated_at) VALUES (X'00ff', 'b', '{}', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        let resp = s.http.get(&url).header("X-Kameleo-Token", &s.st.api_token).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 500);
+        assert_eq!(header_str(resp.headers(), "cache-control"), "no-store");
+        let err: Value = resp.json().await.unwrap();
+        assert!(err["error"].as_str().is_some_and(|e| !e.is_empty()), "{err}");
+        assert_eq!(err.as_object().unwrap().len(), 1, "{err}");
+        con.execute("DELETE FROM profiles WHERE typeof(id) = 'blob'", []).unwrap();
+        let (code, v) = s.call(M::GET, "/api/profile-ids", None).await;
+        assert_eq!((code, v), (200, body));
+        s.stop();
+    }
+
+    /// The new static path shadows no profile id, and it sits behind the same guard as every /api route.
+    #[tokio::test]
+    async fn test_profile_ids_route_does_not_shadow_and_is_guarded() {
+        let s = Srv::start("idsguard").await;
+        let url = format!("{}/api/profile-ids", s.base);
+        // Not reserved: a profile whose id is literally "profile-ids" can be created and reached.
+        assert_eq!(s.create(json!({"id": "profile-ids", "name": "Literal"})).await, "profile-ids");
+        let (code, v) = s.call(M::GET, "/api/profiles/profile-ids", None).await;
+        assert_eq!((code, v["id"].clone(), v["name"].clone()), (200, json!("profile-ids"), json!("Literal")));
+        let (code, v) = s.call(M::GET, "/api/profile-ids", None).await;
+        assert_eq!((code, v), (200, json!({"active": ["profile-ids"], "trashed": []})));
+        let (code, v) = s.call(M::POST, "/api/profiles/profile-ids/trash", None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = s.call(M::GET, "/api/profile-ids", None).await;
+        assert_eq!((code, v), (200, json!({"active": [], "trashed": ["profile-ids"]})));
+        let (code, v) = s.call(M::POST, "/api/trash/profile-ids/restore", None).await;
+        assert_eq!(code, 200, "{v}");
+
+        // Read-only: every other method is 405 (with the token, so the guard lets it through to routing).
+        for m in [M::POST, M::PUT, M::DELETE, M::PATCH] {
+            let (code, v) = s.call(m.clone(), "/api/profile-ids", Some(json!({"active": []}))).await;
+            assert_eq!(code, 405, "{m}: {v}");
+        }
+        let (code, v) = s.call(M::GET, "/api/profile-ids", None).await;
+        assert_eq!((code, v), (200, json!({"active": ["profile-ids"], "trashed": []})));
+
+        // Foreign Origin (even with the token) and cross-site fetch metadata -> 403.
+        let resp = s
+            .http
+            .get(&url)
+            .header("X-Kameleo-Token", &s.st.api_token)
+            .header("Origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let resp = s
+            .http
+            .get(&url)
+            .header("X-Kameleo-Token", &s.st.api_token)
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        // Browser-originated without the token -> 401.
+        let resp = s.http.get(&url).header("Sec-Fetch-Site", "same-origin").send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v, json!({"error": "Unauthorized: missing or invalid X-Kameleo-Token"}));
+        // DNS rebinding: a non-loopback Host header -> 403.
+        let token = &s.st.api_token;
+        let r = raw_http(
+            &s.base,
+            &format!("GET /api/profile-ids HTTP/1.1\r\nHost: evil.example\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert!(!r.contains("profile-ids\"]"), "{r}");
+        // Same-user policy as GET /api/profiles: a tokenless non-browser client of the engine's own OS user is served.
+        let resp = s.http.get(&url).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
         s.stop();
     }
 }

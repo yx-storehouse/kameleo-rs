@@ -164,6 +164,113 @@ async fn put_while_busy_only_metadata_and_never_races_offline_ops() {
     s.stop();
 }
 
+/// v2.1.3 F3: the server-owned `lastOpenedAt` is served on every live-profile read and search, is read-only for
+/// clients (ignored by create / full PUT, a 409 for a busy profile because it is not a metadata field), never
+/// leaves through duplicate / export / the bin listing, and comes back with a restore. A real launch stamps it
+/// (covered by tests/test_v213_last_opened.py); here the store stamps it directly.
+#[tokio::test]
+async fn last_opened_is_exposed_and_read_only_over_http() {
+    const FORGED: &str = "2000-01-01T00:00:00+00:00";
+    let s = Srv::start("lastopen").await;
+    let (code, created) = s.call(M::POST, "/api/profiles", Some(json!({"name": "Opened", "lastOpenedAt": FORGED}))).await;
+    assert_eq!(code, 201, "{created}");
+    assert!(created.get("lastOpenedAt").is_none(), "create ignores a client value: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let never = s.create(json!({"name": "Never"})).await;
+    let path = format!("/api/profiles/{id}");
+    let (_, unopened) = s.call(M::GET, &path, None).await;
+    assert!(unopened.get("lastOpenedAt").is_none(), "absent (not null) until the first launch: {unopened}");
+
+    assert!(s.st.store.record_profile_opened(&id).unwrap());
+    let stamp = s.st.store.get_profile(&id).unwrap().unwrap()["lastOpenedAt"].as_str().unwrap().to_string();
+
+    // Reads: GET one, GET list, search (sort + range filter).
+    let (code, one) = s.call(M::GET, &path, None).await;
+    assert_eq!(code, 200, "{one}");
+    assert_eq!(one["lastOpenedAt"], json!(stamp));
+    let (_, list) = s.call(M::GET, "/api/profiles", None).await;
+    let listed = |pid: &str| list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == pid).cloned().unwrap();
+    assert_eq!(listed(&id)["lastOpenedAt"], json!(stamp));
+    assert!(listed(&never).get("lastOpenedAt").is_none());
+    let search_ids = |page: &Value| -> Vec<String> {
+        page["items"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect()
+    };
+    let (code, page) = s
+        .call(M::POST, "/api/profiles/search", Some(json!({"sorting": [{"id": "lastOpenedAt", "desc": true}]})))
+        .await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(search_ids(&page), vec![id.clone(), never.clone()], "opened first when descending");
+    assert_eq!(page["items"][0]["lastOpenedAt"], json!(stamp));
+    let (_, page) = s
+        .call(M::POST, "/api/profiles/search", Some(json!({"sorting": [{"id": "lastOpenedAt", "desc": false}]})))
+        .await;
+    assert_eq!(search_ids(&page), vec![never.clone(), id.clone()], "never opened first when ascending");
+    let (_, page) = s
+        .call(M::POST, "/api/profiles/search", Some(json!({"columnFilters": [{"id": "lastOpenedAt", "value": [null, "9999"]}]})))
+        .await;
+    assert_eq!(search_ids(&page), vec![id.clone()], "a never-opened profile matches no bounded range");
+
+    // A metadata PUT of a busy profile (a held metadata guard stands in for "running": both make the offline guard
+    // fail) waits for the other edit and returns the stored value.
+    let meta = s.st.runtime.try_lock_for_metadata_op(&id).unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(meta);
+    });
+    let (code, v) = s.call(M::PUT, &path, Some(json!({"name": "Renamed"}))).await;
+    releaser.await.unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["name"], "Renamed");
+    assert_eq!(v["lastOpenedAt"], json!(stamp));
+    // `lastOpenedAt` is not a metadata field: a busy profile refuses such a body (409), nothing is written.
+    let meta = s.st.runtime.try_lock_for_metadata_op(&id).unwrap();
+    let (code, v) = s.call(M::PUT, &path, Some(json!({"name": "X", "lastOpenedAt": FORGED}))).await;
+    assert_eq!(code, 409, "{v}");
+    assert!(v.to_string().contains("only name, notes, tags and folder"), "{v}");
+    drop(meta);
+    // Idle full PUT: the client value is ignored, the stored one is returned and kept.
+    let (code, v) = s.call(M::PUT, &path, Some(json!({"name": "Full", "lastOpenedAt": FORGED}))).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["name"].as_str(), v["lastOpenedAt"].as_str()), (Some("Full"), Some(stamp.as_str())));
+    let (_, now) = s.call(M::GET, &path, None).await;
+    assert_eq!((now["name"].as_str(), now["lastOpenedAt"].as_str()), (Some("Full"), Some(stamp.as_str())));
+
+    // Duplicate (a copy is not an open) and export (no usage history in archives) never carry it.
+    let (code, dup) = s.call(M::POST, &format!("/api/profiles/{id}/duplicate"), None).await;
+    assert_eq!(code, 201, "{dup}");
+    assert!(dup.get("lastOpenedAt").is_none(), "{dup}");
+    let resp = s
+        .http
+        .get(format!("{}/api/profiles/{id}/export", s.base))
+        .header("X-Kameleo-Token", &s.st.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let zip_bytes = resp.bytes().await.unwrap();
+    let mut za = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.to_vec())).unwrap();
+    let mut pj = String::new();
+    std::io::Read::read_to_string(&mut za.by_name("profile.json").unwrap(), &mut pj).unwrap();
+    assert!(pj.contains("\"Full\"") && !pj.contains("lastOpenedAt"), "{pj}");
+
+    // Recycle bin: the listing is the stored snapshot (no overlay); restore brings the value back.
+    let (code, v) = s.call(M::POST, &format!("/api/profiles/{id}/trash"), None).await;
+    assert_eq!(code, 200, "{v}");
+    let (_, bin) = s.call(M::GET, "/api/trash", None).await;
+    let item = bin["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).cloned().unwrap();
+    assert!(item["profile"].get("lastOpenedAt").is_none(), "{item}");
+    let (code, r) = s.call(M::POST, &format!("/api/trash/{id}/restore"), None).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["profile"]["lastOpenedAt"], json!(stamp));
+    let (_, now) = s.call(M::GET, &path, None).await;
+    assert_eq!(now["lastOpenedAt"], json!(stamp));
+
+    let (code, h) = s.call(M::GET, "/api/health", None).await;
+    assert_eq!(code, 200, "{h}");
+    assert_eq!(h["profileLastOpenedAt"], json!(true));
+    s.stop();
+}
+
 #[tokio::test]
 async fn delete_waits_for_an_in_flight_metadata_edit() {
     let s = Srv::start("del").await;

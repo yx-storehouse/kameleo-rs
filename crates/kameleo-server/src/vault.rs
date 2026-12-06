@@ -120,7 +120,9 @@ impl VaultError {
     }
 }
 
-fn no_store(mut resp: Response) -> Response {
+/// Mark a response as never cacheable (`Cache-Control: no-store`). Shared with every route that returns
+/// secrets or secret-derived data (`proxy_refresh`) and with `GET /api/profile-ids` (`trash_routes`).
+pub(crate) fn no_store(mut resp: Response) -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
