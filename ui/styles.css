@@ -1177,6 +1177,9 @@ table.ry-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
    the darker tone on light backgrounds (same pair as .field-err.is-soft) */
 .test-warn { color: #9a5700; font-weight: 500; }
 :root:is([data-theme="dim"], [data-theme="dark"]) .test-warn { color: var(--amber-text); }
+/* The route of a 刷新代理 IP result (经系统代理 host:port / 直连（…）): a muted closing part that
+   breaks anywhere (a long proxy host name never widens the drawer) */
+.test-note { color: var(--text-3); font-weight: 400; overflow-wrap: anywhere; }
 .name-text { font-size: 12px; font-weight: 500; color: var(--text-1); padding: 0 8px; overflow: hidden; text-overflow: ellipsis; cursor: default; flex: 1; min-width: 0; }
 .name-inline-input {
   flex: 1; min-width: 0; width: 100%; height: 24px; padding: 0 7px; border-radius: 4px;
@@ -1932,6 +1935,11 @@ html.kbd-modality select.input:focus { border-color: var(--brand); }
 .seg-radio:focus-visible { outline-offset: -1px; }
 .checks { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .chk { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px; color: var(--text-1); cursor: pointer; }
+/* 系统设置 › 刷新代理 IP: the system proxy line (engine text, breaks anywhere) and 重新检测 after it */
+.sys-proxy-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--text-2); }
+.sys-proxy-row > span { min-width: 0; overflow-wrap: anywhere; }
+/* a text action, not a second line of text; -strong: AA on the light card (#11a3fd is 2.7:1) */
+#btn-sys-proxy-recheck { color: var(--text-brand-strong); }
 
 /* Alerts: tinted box, 16px icon, 12/18 text-1 */
 .warn-box {
@@ -2194,6 +2202,12 @@ html.kbd-modality select.input:focus { border-color: var(--brand); }
 .toast-item .t-title {
   display: block; font-size: 14px; line-height: 22px; font-weight: 500; color: var(--text-1);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* A title that is a whole result sentence (toast opts.wrapTitle: 刷新代理 IP with its route line):
+   it wraps, at most 3 lines (a long engine error never grows the toast over the rows) */
+.toast-item .t-title.is-wrap {
+  white-space: normal; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
 }
 /* The bullet sits in the hanging indent (::before), never as a text '· ' the browser could leave
    alone on a line ahead of a long unbroken word (a Windows path): that word breaks in place. */

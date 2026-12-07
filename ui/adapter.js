@@ -930,6 +930,7 @@
       customFolders: [],
       sync: { active: false, masterId: "", selectedIds: [] },
       liveRecycleCache: [],
+      refreshRoute: "auto",
     };
   }
 
@@ -1029,6 +1030,9 @@
           return true;
         });
       })(),
+      // How 刷新代理 IP reaches the rotation URL (engines with proxyRefreshSystemProxy): "direct" only
+      // when chosen; anything else follows the system proxy, the engine's default.
+      refreshRoute: raw.refreshRoute === "direct" ? "direct" : def.refreshRoute,
     };
   }
 
@@ -1888,13 +1892,13 @@
   }
   function getMode() { return "live"; }
 
-  // Optional engine features (2.1.3+), from the flags of /api/health. The UI reads health with every
-  // list refresh, so the flags are known from the first load on and follow a reconnect to another
-  // engine build. A flag counts only when it is literally true: an older engine (flag missing or
-  // false) keeps every v2.1.2 behaviour. Never probed with requests instead (probing
-  // /api/tools/refresh-proxy would really call a provider's rotation URL).
-  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt"]);
-  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false };
+  // Optional engine features (2.1.3+; proxyRefreshSystemProxy 2.1.4+), from the flags of /api/health.
+  // The UI reads health with every list refresh, so the flags are known from the first load on and
+  // follow a reconnect to another engine build. A flag counts only when it is literally true: an
+  // older engine (flag missing or false) keeps every v2.1.2 behaviour. Never probed with requests
+  // instead (probing /api/tools/refresh-proxy would really call a provider's rotation URL).
+  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy"]);
+  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false };
   async function getHealth() {
     const res = await apiFetch("/api/health");
     // An odd answer (not the health object) keeps what the last good one said.
@@ -2666,7 +2670,9 @@
   // engine ends as err.timeout. The body carries only the known fields: the rotation URL (a vault
   // secret: sent here and nowhere else, never logged or kept), and either a proxy (the same shape as
   // test-proxy, for a pool entry or a drawer's unsaved edits) or a window id (the engine tests that
-  // window's saved proxy).
+  // window's saved proxy). An engine with proxyRefreshSystemProxy (2.1.4+) also gets the route the
+  // user chose (extras.refreshRoute: "auto" = through the system proxy when one is on, "direct");
+  // an older one always calls directly, so its requests stay exactly as they were.
   const REFRESH_PROXY_TIMEOUT_MS = 90000;
   async function refreshProxy({ refreshUrl, proxy = null, profileId = "" } = {}) {
     const body = { refreshUrl: String(refreshUrl || "").trim() };
@@ -2681,6 +2687,7 @@
     } else if (profileId) {
       body.profileId = String(profileId);
     }
+    if (engineCap("proxyRefreshSystemProxy")) body.route = extras.refreshRoute === "direct" ? "direct" : "auto";
     const ctl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REFRESH_PROXY_TIMEOUT_MS);
@@ -2696,6 +2703,13 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  // The system proxy a refresh with route "auto" follows right now (engines with
+  // proxyRefreshSystemProxy): { source: env|registry|none, enabled, server: "host:port" | null, pac,
+  // supported, bypass }, read fresh by the engine on every call.
+  async function getSystemProxy() {
+    return await apiFetch("/api/tools/system-proxy");
   }
 
   function cacheProxyGeo(profileId, geo) {
@@ -2782,6 +2796,7 @@
     searchFingerprints,
     testProxy,
     refreshProxy,
+    getSystemProxy,
     cacheProxyGeo,
     getCookies,
     setCookies,

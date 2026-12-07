@@ -1226,6 +1226,19 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
               <label class="chk"><input type="checkbox" id="set-show-notes" /> 默认展开显示备注原文</label>
             </div>
           </div>
+          <!-- 刷新代理 IP route (engines with health.proxyRefreshSystemProxy; hidden otherwise) -->
+          <div class="sec-card hidden" id="set-refresh-route-card">
+            <div class="sec-title"><span>刷新代理 IP</span></div>
+            <div class="radio-cards" id="set-refresh-route" role="group" aria-label="刷新代理 IP 的请求方式">
+              <button type="button" class="radio-card active" data-refresh-route="auto" aria-pressed="true"><span class="radio-ring"></span>跟随系统代理（默认）</button>
+              <button type="button" class="radio-card" data-refresh-route="direct" aria-pressed="false"><span class="radio-ring"></span>直连</button>
+            </div>
+            <div class="sys-proxy-row">
+              <span id="set-sys-proxy-status" aria-live="polite">正在检测系统代理…</span>
+              <button type="button" class="btn ghost" id="btn-sys-proxy-recheck">重新检测</button>
+            </div>
+            <div class="field-help">跟随系统代理：开着 Clash、v2rayN 等的系统代理时经它访问代理商的刷新链接，没开就直连。代理商要求 IP 白名单时请选「直连」。</div>
+          </div>
         </div>
         <div class="fpane" data-spane="shortcuts">
           <div class="sec-card"><div class="kv-list">

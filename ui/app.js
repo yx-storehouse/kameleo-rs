@@ -83,6 +83,8 @@
     testingProxyIds: new Set(),
     testingPoolIds: new Set(), // proxy-pool entry ids with a 测活 in flight (proxies page)
     rotatingProxy: new Set(), // rotKey()s with a 刷新代理 IP in flight: one per window / pool entry
+    sysProxySeq: 0, // 系统设置 › 刷新代理 IP status reads: only the newest one of an opening shows
+    sysProxy: { loading: false, data: null }, // its last answer (null: failed / none yet)
     legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
     legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
@@ -231,9 +233,10 @@
     return p.tags.map((t) => asStr(t).trim()).filter(Boolean);
   }
 
-  // Optional engine features (2.1.3+): profileIdSnapshot, proxyRefresh, profileLastOpenedAt, from
-  // the flags of /api/health (adapter engineCap). Off on an older engine, which keeps the v2.1.2
-  // behaviour: 复制刷新链接 only, the 最后更新 column.
+  // Optional engine features (2.1.3+): profileIdSnapshot, proxyRefresh, profileLastOpenedAt, and
+  // (2.1.4+) proxyRefreshSystemProxy, from the flags of /api/health (adapter engineCap). Off on an
+  // older engine, which keeps the v2.1.2 behaviour: 复制刷新链接 only, the 最后更新 column (and
+  // without proxyRefreshSystemProxy no 刷新代理 IP route setting or route text).
   const cap = (name) => Boolean(A.engineCap?.(name));
   // 最后打开 without a stamp: opens before 2.1.3 were never recorded (not back-filled).
   const LAST_OPENED_WHY = "v2.1.3 起开始记录，之前的打开不显示";
@@ -548,6 +551,9 @@
   // summary whose height must not grow over the rows: the 刷新代理 IP restart notice).
   // opts.rows (with oneLine): bullet i is built from rows[i] (toastRow: a window, its result), when
   // given, instead of its text (msg still holds that line as plain text).
+  // opts.wrapTitle (list only): the title is a whole sentence that must stay readable (a 刷新代理 IP
+  // result with its new exit, then its route line): it wraps instead of ending in an ellipsis, up
+  // to 3 lines (a long engine error still never grows the toast over the rows).
   // toastLast is the element shown (or refreshed) by this call.
   function toast(msg, type = "ok", opts = {}) {
     const stack = $("#toast");
@@ -573,7 +579,7 @@
     const msgEl = el.querySelector(".t-msg");
     if (list) {
       const head = document.createElement("span");
-      head.className = "t-title";
+      head.className = opts.wrapTitle ? "t-title is-wrap" : "t-title";
       head.textContent = lines[0];
       msgEl.appendChild(head);
       const rows = opts.oneLine && Array.isArray(opts.rows) ? opts.rows : [];
@@ -1811,6 +1817,8 @@
       // Health came with this refresh: an open edit-proxy drawer follows the engine's flags (a
       // reconnect to an older / newer build hides / shows 刷新代理 IP).
       if ($("#drawer-edit-proxy")?.classList.contains("open")) syncEpRotateBtn();
+      // The same for open settings: the 刷新代理 IP card follows proxyRefreshSystemProxy.
+      if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard();
       updateRefreshTips();
       if (!silent) toast("列表与引擎状态已刷新");
     } catch (e) {
@@ -3870,7 +3878,19 @@
     connect: "无法连接刷新链接",
     redirect_blocked: "刷新链接的跳转被拦截",
     provider_failed: "代理商返回失败",
+    proxy_connect: "经系统代理连接刷新链接失败（代理拒绝、需要认证或无法访问目标）",
   }));
+  // How the engine reached the rotation URL (engines with proxyRefreshSystemProxy, 2.1.4+: refresh
+  // route / proxy / routeNote, on success and failure), as one plain line (rotateRouteText).
+  const ROUTE_NOTE_ZH = Object.freeze(Object.assign(Object.create(null), {
+    no_system_proxy: "直连（未开启系统代理）",
+    system_proxy_unsupported: "直连（系统代理不是 HTTP 代理或为 PAC，暂不支持）",
+    bypassed: "直连（本机 / 局域网地址或系统代理例外，不走代理）",
+    system_proxy_refused: "直连（系统代理地址指向本程序或窗口端口，已忽略）",
+    system_proxy_unreachable: "直连（系统代理连不上，可能已关闭）",
+  }));
+  // A failure through the system proxy: the provider saw the proxy's exit, not this machine's IP.
+  const ROTATE_WHITELIST_HINT = "若代理商要求 IP 白名单，请到「系统设置 › 外观与偏好」把刷新方式改为「直连」";
   const ROTATE_API_ERR_ZH = Object.freeze(Object.assign(Object.create(null), {
     invalid_body: "请求格式不对",
     invalid_url: "刷新链接格式不对（需为 http:// 或 https:// 链接，不能含空格）",
@@ -3943,6 +3963,34 @@
     return cps.length > 120 ? `${cps.slice(0, 119).join("")}…` : t;
   }
 
+  // A proxy address the engine named (refresh.proxy, the system proxy's server) when it is a plain
+  // host:port or [v6]:port of at most 100 characters, else "": a login, a space or any other odd
+  // text is never shown.
+  const PLAIN_HOST_PORT_RE = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\]):(\d{1,5})$/;
+  function plainHostPort(s) {
+    const m = typeof s === "string" && s.length <= 100 ? PLAIN_HOST_PORT_RE.exec(s) : null;
+    return m && Number(m[1]) >= 1 && Number(m[1]) <= 65535 ? s : "";
+  }
+
+  // The route line of a refresh result (refresh = the engine's refresh object): 经系统代理 <host:port>,
+  // or 直连（why） when 跟随系统代理 went direct. "" for an older engine, for the user's own 直连 (no
+  // note: nothing to explain) and for blocked_address / redirect_blocked (refused before anything was
+  // sent, whatever route the answer names).
+  function rotateRouteText(rf) {
+    if (!cap("proxyRefreshSystemProxy") || !rf || typeof rf.route !== "string") return "";
+    const code = asStr(rf.code);
+    if (code === "blocked_address" || code === "redirect_blocked") return "";
+    if (rf.route === "system_proxy") {
+      const px = plainHostPort(rf.proxy);
+      return px ? `经系统代理 ${px}` : "经系统代理";
+    }
+    if (rf.route !== "direct" || typeof rf.routeNote !== "string" || !rf.routeNote) return "";
+    return safeGet(ROUTE_NOTE_ZH, rf.routeNote, "直连");
+  }
+
+  // A name (or a result sentence) on one line: a line break in it never adds a toast line.
+  const flat = (s) => asStr(s).replace(/\s+/g, " ").trim();
+
   // A name cut to about `max` units (a CJK / full-width character counts 2, any other 1) keeping its
   // head AND its end: windows made in a batch share a prefix and differ only at the end
   // (「TikTok-US-店铺-01」…「-06」), so a plain cut makes them alike.
@@ -3968,8 +4016,10 @@
   // toast never grows over the first row. A row too long for the toast cuts the name only, in the
   // middle (a batch's names differ at the end): the result (tag: the new exit IP …) always shows in
   // full, its detail (more) only when the whole row fits (toastRow, fitToastCuts).
-  // e: { key, pid (window id, "" for none), name, brief, tag, more, starting }; refreshOnly: only
-  // bring a notice already up that names e.key up to date (the drawer shows the result itself).
+  // e: { key, pid (window id, "" for none), name, brief, tag, more, starting, route }; refreshOnly:
+  // only bring a notice already up that names e.key up to date (the drawer shows the result itself).
+  // route (rotateRouteText, may be "") is a line of the one-window notice only: a summary row keeps
+  // its one row for the result.
   const rotRestartToast = { el: null, entries: [] };
   // A name as [head, end] for a summary row: the end stays when the row cuts the name. A longer
   // name's end is its last part after a separator (「-02」 of 「TikTok-US-店铺-02」), or its last 6
@@ -3987,10 +4037,10 @@
     const before = live ? rotRestartToast.entries : [];
     if (refreshOnly && !before.some((x) => x.key === e.key)) return;
     const entries = [...before.filter((x) => x.key !== e.key), e];
-    const flat = (s) => asStr(s).replace(/\s+/g, " ").trim(); // a line break in a name never adds a line
     if (entries.length === 1) {
       const name = flat(e.name);
-      toast(`${name ? `${clipMid(name, 28)} ` : ""}已刷新代理 IP\n· ${flat(e.brief)}\n· ${e.starting ? ROTATE_STARTING_LINE : ROTATE_RESTART_LINE}`, "warn", { list: true, replace: live });
+      const route = flat(e.route);
+      toast(`${name ? `${clipMid(name, 28)} ` : ""}已刷新代理 IP\n· ${flat(e.brief)}${route ? `\n· ${route}` : ""}\n· ${e.starting ? ROTATE_STARTING_LINE : ROTATE_RESTART_LINE}`, "warn", { list: true, replace: live });
     } else {
       const codes = buildStableProfileCodeMap(state.profiles);
       const label = (x) => {
@@ -4029,7 +4079,9 @@
   // up that names this window is only brought up to date). ctx.pid: the window refreshed (its KM
   // code in the restart notice). ctx.fixHint (string or function): where to fix a rejected rotation
   // URL. Resolves with a summary for an inline result line:
-  // { ok, type: ok|warn|err, text, geo?, same?, restart? } (text: plain, never the URL).
+  // { ok, type: ok|warn|err, text, route, routeHint?, geo?, same?, restart? } (text: plain, never
+  // the URL; route: how the URL was reached (rotateRouteText), "" when there is nothing to say;
+  // routeHint: after a failure through the system proxy, the way to 直连).
   async function runProxyRotate(ctx) {
     const who = ctx.name ? `${ctx.name} ` : "";
     const say = (msg, type, opts) => { if (!ctx.quiet?.()) toast(msg, type, opts); };
@@ -4042,7 +4094,7 @@
       if (e?.status === 409 && code === "refresh_in_progress") {
         const text = ctx.name ? `${ctx.name} 的刷新链接正在被其他窗口或页面刷新，请稍候` : ROTATE_IN_PROGRESS_MSG;
         say(text, "info");
-        return { ok: false, type: "warn", text: ROTATE_IN_PROGRESS_MSG };
+        return { ok: false, type: "warn", text: ROTATE_IN_PROGRESS_MSG, route: "" };
       }
       // A known error code has its own Chinese reason (the engine's English text is not repeated);
       // only an unknown one shows what the engine said.
@@ -4061,24 +4113,40 @@
       }
       const text = `刷新代理 IP 失败：${why}${detail && detail !== why ? `（${detail}）` : ""}`;
       say(`${who}${text}`, "err");
-      return { ok: false, type: "err", text };
+      return { ok: false, type: "err", text, route: "" };
     }
     const rf = res && typeof res === "object" && res.refresh && typeof res.refresh === "object" ? res.refresh : null;
     if (!rf) {
       say(`${who}刷新代理 IP 失败：引擎返回格式无效`, "err");
-      return { ok: false, type: "err", text: "刷新代理 IP 失败：引擎返回格式无效" };
+      return { ok: false, type: "err", text: "刷新代理 IP 失败：引擎返回格式无效", route: "" };
     }
+    const route = rotateRouteText(rf);
+    // The title of a list toast (the result, then its lines): with an engine that names the route,
+    // the name on one line and cut in its middle like the restart notice's, and a sentence that
+    // wraps (at most 3 lines, styles.css) instead of losing its end. An older engine's toasts stay
+    // exactly as they were.
+    const sys = cap("proxyRefreshSystemProxy");
+    const shownName = flat(ctx.name);
+    const whoList = !sys ? who : shownName ? `${clipMid(shownName, 28)} ` : "";
     if (rf.ok !== true) {
       const code = asStr(rf.code);
       const st = Number(rf.httpStatus);
+      // Who answered: through the system proxy a 407 (proxy_connect) is the proxy's own page, and
+      // for an http link a 502 / 503 / 504 may be too (the proxy could not reach the provider).
+      const from = code === "proxy_connect" ? "系统代理"
+        : route && rf.route === "system_proxy" && [502, 503, 504].includes(st) ? "代理商或系统代理" : "代理商";
       let why = code === "http_status"
-        ? `代理商返回 HTTP ${Number.isInteger(st) && st > 0 ? st : "错误"}`
+        ? `${from}返回 HTTP ${Number.isInteger(st) && st > 0 ? st : "错误"}`
         : safeGet(ROTATE_FAIL_ZH, code, "") || refreshEcho(rf.error, ctx.url) || "刷新失败";
       if (code === "blocked_address" && fixHint()) why += `，${fixHint()}`;
       const body = refreshEcho(rf.body, ctx.url);
-      if (body) say(`${who}刷新代理 IP 失败\n· ${why}\n· 代理商返回：${body}`, "err", { list: true });
+      const routeHint = route && rf.route === "system_proxy" ? ROTATE_WHITELIST_HINT : "";
+      // The reason first, then what the provider (or the proxy) said, then the way the request
+      // went (a toast without either is the one-line form of an older engine).
+      const more = [body ? `${from}返回：${body}` : "", route, routeHint].filter(Boolean);
+      if (more.length) say(`${whoList}刷新代理 IP 失败\n· ${why}${more.map((x) => `\n· ${x}`).join("")}`, "err", { list: true, wrapTitle: sys });
       else say(`${who}刷新代理 IP 失败：${why}`, "err");
-      return { ok: false, type: "err", text: `刷新代理 IP 失败：${why}${body ? `（代理商返回：${body}）` : ""}` };
+      return { ok: false, type: "err", text: `刷新代理 IP 失败：${why}${body ? `（${from}返回：${body}）` : ""}`, route, routeHint };
     }
     const test = res.test && typeof res.test === "object" ? res.test : null;
     try { ctx.onRefreshed?.(test, res); } catch {}
@@ -4112,11 +4180,14 @@
       const brief = `代理检测失败：${why}`;
       out = { ok: true, type: "warn", text: `已刷新代理 IP，但${brief}`, brief, tag: "代理检测失败", more: `：${why}`, testFailed: true };
     }
+    out.route = route;
     if (res.running === true || res.starting === true) {
       out.restart = true;
       // The drawer showing this window says it in its result line: no toast over the drawer's title.
       postRotateRestart({ key: ctx.key || ctx.name, pid: asStr(ctx.pid), name: ctx.name, brief: out.brief, tag: out.tag, more: out.more,
-        starting: res.running !== true }, Boolean(ctx.quiet?.()));
+        starting: res.running !== true, route }, Boolean(ctx.quiet?.()));
+    } else if (route) {
+      say(`${whoList}${flat(out.text)}\n· ${route}`, out.type, { list: true, wrapTitle: true });
     } else {
       say(`${who}${out.text}`, out.type);
     }
@@ -4165,10 +4236,13 @@
     $("#btn-ep-sync-geo").classList.toggle("hidden", !geo);
   }
 
-  // The drawer's result line for a refresh summary (runProxyRotate): escaped, never the URL.
+  // The drawer's result line for a refresh summary (runProxyRotate): escaped, never the URL. The
+  // route (and after a failure through the system proxy, the way to 直连) closes it as a muted part.
   function epRotateLineHtml(sum) {
     const g = sum.geo && asStr(sum.geo.ip).trim() ? sum.geo : null;
-    const tail = sum.restart ? ` · <span class="test-warn">窗口运行中，重启窗口后生效</span>` : "";
+    const via = [sum.route, sum.routeHint].map((s) => asStr(s)).filter(Boolean)
+      .map((s) => ` · <span class="test-note">${esc(s)}</span>`).join("");
+    const tail = `${sum.restart ? ` · <span class="test-warn">窗口运行中，重启窗口后生效</span>` : ""}${via}`;
     if (sum.ok && g) {
       const where = `IP: <strong>${esc(asStr(g.ip))}</strong> | ${esc(geoLabel(g))}${asStr(g.timezone).trim() ? ` | ${esc(asStr(g.timezone))}` : ""}`;
       return sum.same
@@ -6442,6 +6516,71 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $$("#settings-tabs .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tab));
     $$("#modal-health .fpane").forEach((p) => p.classList.toggle("active", p.dataset.spane === tab));
     openMask("#modal-health");
+    syncRefreshRouteCard(true);
+  }
+
+  // 系统设置 › 刷新代理 IP (engines with proxyRefreshSystemProxy, 2.1.4+; hidden for an older one):
+  // the route every refresh asks for (extras.refreshRoute, adapter refreshProxy) and the system
+  // proxy 跟随系统代理 would use right now, read each time the settings open and on 重新检测. The
+  // engine reads it fresh (Clash / v2rayN switch it at any time), so the line is never cached
+  // across openings. Its address is engine text (textContent, plainHostPort); pac / bypass are
+  // never shown.
+  const SYS_PROXY_LOADING = "正在检测系统代理…";
+  const SYS_PROXY_FAILED = "无法读取系统代理状态";
+  // The system proxy as one sentence, "" for an odd answer. PAC wins over 未开启 even when the
+  // manual switch is off (Clash's PAC mode): the engine then answers system_proxy_unsupported, not
+  // no_system_proxy.
+  function sysProxyText(sp) {
+    if (!sp || typeof sp !== "object" || Array.isArray(sp) || typeof sp.enabled !== "boolean") return "";
+    if (sp.enabled && sp.supported === true) {
+      const server = plainHostPort(sp.server);
+      if (!server) return "";
+      return `当前系统代理：${server}${sp.source === "env" ? "（来自环境变量 KAMELEO_SYSTEM_PROXY）" : ""}`;
+    }
+    if (sp.pac === true) return "系统代理使用 PAC 自动配置，暂不支持，刷新时将直连";
+    if (sp.enabled) return "系统代理不是 HTTP 代理（如 SOCKS），暂不支持，刷新时将直连";
+    return "未开启系统代理，刷新时直连";
+  }
+  function renderSysProxyLine() {
+    const el = $("#set-sys-proxy-status");
+    if (!el) return;
+    const sys = state.sysProxy.loading ? "" : sysProxyText(state.sysProxy.data);
+    // 直连 chosen: the line still tells what the system has, and that a usable proxy is not used
+    // (the other sentences already end in 直连: no second 直连 after them).
+    const unused = A.getExtras().refreshRoute === "direct" && sys.startsWith("当前系统代理：");
+    const text = state.sysProxy.loading ? SYS_PROXY_LOADING
+      : sys ? `${sys}${unused ? "（已选直连，不使用）" : ""}` : SYS_PROXY_FAILED;
+    // Only a change is written: the line is a live region and the 5 s poll re-syncs the card.
+    if (el.textContent !== text) el.textContent = text;
+  }
+  async function loadSysProxyStatus() {
+    const seq = ++state.sysProxySeq;
+    state.sysProxy = { loading: true, data: null };
+    renderSysProxyLine();
+    let data = null;
+    try { data = await A.getSystemProxy(); } catch {}
+    // The settings closed (or reopened) or 重新检测 ran meanwhile: a newer read owns the line.
+    if (seq !== state.sysProxySeq || !$("#modal-health")?.classList.contains("open")) return;
+    state.sysProxy = { loading: false, data };
+    renderSysProxyLine();
+  }
+  // The card follows the engine's flag (a reconnect to an older / newer build hides / shows it) and
+  // the stored choice; `load`: read the status line again (it is also read when the card appears).
+  function syncRefreshRouteCard(load = false) {
+    const card = $("#set-refresh-route-card");
+    if (!card) return;
+    const on = cap("proxyRefreshSystemProxy");
+    const shown = !card.classList.contains("hidden");
+    card.classList.toggle("hidden", !on);
+    if (!on) { state.sysProxySeq++; return; } // a read in flight is about the engine that left
+    const route = A.getExtras().refreshRoute === "direct" ? "direct" : "auto";
+    $$("#set-refresh-route [data-refresh-route]").forEach((b) => {
+      const sel = b.dataset.refreshRoute === route;
+      b.classList.toggle("active", sel);
+      b.setAttribute("aria-pressed", String(sel));
+    });
+    if (load || !shown) loadSysProxyStatus();
+    else renderSysProxyLine();
   }
 
   function openCommandPalette() {
@@ -9204,6 +9343,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $$("[data-set-theme]").forEach((b) => { b.onclick = () => { applyTheme(b.dataset.setTheme); toast(`已切换主题：${b.dataset.setTheme}`); }; });
     $("#set-confirm-del").onchange = () => { A.getExtras().skipRecycleConfirm = $("#set-confirm-del").checked; A.saveExtras(); };
     $("#set-show-notes").onchange = () => { A.getExtras().showNotes = $("#set-show-notes").checked; A.saveExtras(); renderWindowsTable(); };
+    $("#set-refresh-route").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-refresh-route]");
+      if (!b) return;
+      const route = b.dataset.refreshRoute === "direct" ? "direct" : "auto";
+      const ex = A.getExtras();
+      if (ex.refreshRoute !== route) { ex.refreshRoute = route; A.saveExtras(); }
+      syncRefreshRouteCard();
+    });
+    $("#btn-sys-proxy-recheck").onclick = () => loadSysProxyStatus();
     $("#btn-health-stop-all").onclick = async () => {
       if (!confirm("确认优雅关闭全部运行中的浏览器窗口？")) return;
       try { await A.stopAllProfiles(); toast("已优雅关闭全部运行中的浏览器窗口"); closeMask("#modal-health"); await refreshAll(true); }
