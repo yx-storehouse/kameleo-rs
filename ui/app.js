@@ -3937,7 +3937,10 @@
       } catch {}
       for (const s of Array.from(parts).sort((a, b) => b.length - a.length)) t = t.split(s).join("***");
     }
-    return t.length > 120 ? `${t.slice(0, 119)}…` : t;
+    // Cut by code points, not UTF-16 units: an emoji (or a decoded &#x1F600;) at the cut stays whole
+    // or goes, never half a surrogate pair (a U+FFFD box before the ellipsis).
+    const cps = Array.from(t);
+    return cps.length > 120 ? `${cps.slice(0, 119).join("")}…` : t;
   }
 
   // A name cut to about `max` units (a CJK / full-width character counts 2, any other 1) keeping its
@@ -5350,8 +5353,14 @@
       else if (pxVal.field === "port") $("#f-px-port")?.focus();
       return;
     }
-    // A 直连 window keeps no refresh URL, so only a proxied one's is checked.
-    const refBad = pxVal.scheme === "none" ? "" : refreshUrlProblem($("#f-px-refresh-url").value.trim());
+    // A 直连 window keeps no refresh URL, so only a proxied one's is checked. And only a URL changed in
+    // this editor (edited, or not the one saved for this window): one saved by v2.1.2, which did not
+    // check them (no scheme, a space from a bracket import), and left as it is must not block saving
+    // the name, the OS or anything else (刷新代理 IP still says what is wrong with it when used).
+    const refNow = $("#f-px-refresh-url").value.trim();
+    const refSaved = id ? asStr(safeGet(A.getExtras().proxyMeta, id, {})?.refreshUrl).trim() : "";
+    const refChanged = refreshFieldEdited($("#f-px-refresh-url")) || refNow !== refSaved;
+    const refBad = pxVal.scheme === "none" || !refChanged ? "" : refreshUrlProblem(refNow);
     if (refBad) {
       $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === "proxy"));
       $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === "proxy"));
@@ -5557,7 +5566,11 @@
         // Untouched and empty: what the record holds now (read after the awaits above) stays.
         const refUrl = refUrlKeep ? asStr(safeGet(ex.proxyMeta, saved.id, {})?.refreshUrl) : refUrlTyped;
         // Left empty while the saved one is not loaded yet: it is kept (filled in from the vault).
-        if (refUrl || ipVer === "ipv6" || (id && A.secretPending("pmeta", saved.id, "refreshUrl"))) {
+        // Untouched, a record this page has stays too even when empty: removing it would leave a
+        // tombstone whose first vault write deletes a URL saved for this window from another browser
+        // profile that this page has not read yet (the vault load fills the kept record instead).
+        const keepRec = refUrlKeep && hasOwn(ex.proxyMeta, saved.id);
+        if (refUrl || ipVer === "ipv6" || keepRec || (id && A.secretPending("pmeta", saved.id, "refreshUrl"))) {
           safeSet(ex.proxyMeta, saved.id, { ipVersion: ipVer, refreshUrl: refUrl });
         } else {
           safeDel(ex.proxyMeta, saved.id);
@@ -5730,7 +5743,12 @@
     const epId = $("#ep-profile-id")?.value;
     one("#drawer-edit-proxy", "#ep-refresh-url", () => A.secretPending("pmeta", epId, "refreshUrl"), () => safeGet(A.getExtras().proxyMeta, epId, {})?.refreshUrl, true);
     const fId = $("#f-id")?.value;
+    // A window editor with no change of the user's before this fill has none after it either: the
+    // loaded URL is not theirs, so the discard guard's baseline follows it (closing then asks nothing).
+    const edOpen = Boolean($("#drawer-editor")?.classList.contains("open"));
+    const edClean = edOpen && editorFormSignature() === state.editorFormSig;
     one("#drawer-editor", "#f-px-refresh-url", () => Boolean(fId) && A.secretPending("pmeta", fId, "refreshUrl"), () => (fId ? safeGet(A.getExtras().proxyMeta, fId, {})?.refreshUrl : ""), true);
+    if (edClean) state.editorFormSig = editorFormSignature();
     const qpSame = () => asStr($("#qp-proxy")?.value).trim() === asStr(A.getExtras().quickPrefs?.proxy).trim();
     one("#modal-quick-prefs", "#qp-proxy-refresh", () => qpSame() && A.quickRefreshPending(), () => (qpSame() ? A.getExtras().quickPrefs?.proxyRefreshUrl : ""));
   }
@@ -7413,7 +7431,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         // A [refresh URL] in the string wins over the field. (An empty field while the saved one is
         // not loaded keeps it for the same endpoint: the vault fills it in.)
         proxyRefreshUrl = sp.refreshUrl || typedRef;
-        const refBad = refreshUrlProblem(proxyRefreshUrl);
+        // Only a URL other than the saved default's is checked (see the window editor's check): an
+        // unchecked v2.1.2 one left as it is never blocks saving the OS, folder or prefix.
+        const refBad = proxyRefreshUrl === asStr(prev.proxyRefreshUrl).trim() ? "" : refreshUrlProblem(proxyRefreshUrl);
         if (refBad) return rejectRefreshField(sp.refreshUrl ? $("#qp-proxy") : $("#qp-proxy-refresh"), refBad);
         if (typedPw || sp.password) proxyPassword = typedPw || sp.password;
         else if (proxy === prevEp) proxyPassword = asStr(prev.proxyPassword);
@@ -8069,10 +8089,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         // The engine copies only a closed window (409 "Stop profile before duplicating"): a running
         // (or opening / closing) one is refused here in Chinese like the other run-locked actions, and
         // a 409 that still comes back (started meanwhile) says the same instead of the English text.
+        // The engine also answers 409 while a closed window is busy with another offline operation
+        // (a clone still copying, 导出配置包, a save in progress): that one is not "running".
         if (isRunLocked(id)) return runLockedToast([id], "克隆");
         try { const c = await A.duplicateProfile(id); flashProfile(c.id); toast(`已克隆：${asStr(c.name)}`); await refreshAll(true); }
         catch (err) {
-          if (err?.status === 409) runLockedToast([id], "克隆");
+          if (err?.status === 409 && isRunLocked(id)) runLockedToast([id], "克隆");
+          else if (err?.status === 409) toast("窗口正在进行其他操作（如导出、保存），请稍后再试", "warn");
           else toast("克隆失败: " + err.message, "err");
         }
       } else if (act === "upgrade-kernel") {
@@ -8323,7 +8346,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       const refUrlTyped = $("#ep-refresh-url").value.trim();
       // Empty and never edited in this drawer: the saved URL (if any) is kept, not cleared.
       const refUrlKeep = !refUrlTyped && !refreshFieldEdited($("#ep-refresh-url"));
-      if (v.scheme !== "none") {
+      // Only a URL changed in this drawer is checked (see the window editor's check): a saved one
+      // left as it is never blocks a port / host change.
+      const refChanged = refreshFieldEdited($("#ep-refresh-url")) || refUrlTyped !== asStr(safeGet(A.getExtras().proxyMeta, id, {})?.refreshUrl).trim();
+      if (v.scheme !== "none" && refChanged) {
         const refBad = refreshUrlProblem(refUrlTyped);
         if (refBad) return rejectRefreshField($("#ep-refresh-url"), refBad);
       }

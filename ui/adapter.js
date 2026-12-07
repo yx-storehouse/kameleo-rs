@@ -1125,6 +1125,9 @@
     version: 0,
     known: new Map(), // secret key -> value: what the vault holds as far as this page knows (= the merge base)
     everRead: false, // vault.known came from a read (a later load after an outage merges against it)
+    // A re-read found the vault older than this page knew it (reset / an older copy, vaultWentBack):
+    // no prune until this page's secrets were written into it again (then a notice says so).
+    wentBack: false,
     foreign: Object.create(null), // other top-level keys of the vault object (kept on every PUT)
     localSlots: new Set(), // slot keys of the items present here at the last sync (removal = delete)
     // Tombstones: keys of items removed on this page (or by a page sharing its localStorage) before a
@@ -1245,6 +1248,9 @@
       if (!ex.proxyMeta || typeof ex.proxyMeta !== "object" || Array.isArray(ex.proxyMeta)) ex.proxyMeta = Object.create(null);
       if (hasOwn(ex.proxyMeta, id)) continue; // this page's own record (its value, or its removal) wins
       safeSetProp(ex.proxyMeta, id, { refreshUrl: v });
+      // Held here from now on, at once (not at the next trackTombs): a removal before that (an unbind
+      // while the prune's re-read awaits the window ids) is then a tombstone, not lost.
+      if (ex === extras) vault.seen.add(k);
       n++;
     }
     return n;
@@ -1561,6 +1567,11 @@
     for (const k of tombs || []) vault.prune.delete(k);
     if (!vault.legacy) unstoreTombs(tombs);
     vault.retire.clear(); // written without them (or they were gone already)
+    if (vault.wentBack) {
+      // The vault that went back holds this page's secrets now: said once (a count, never a value).
+      vault.wentBack = false;
+      if (local && local.size) vaultEvent("warn", `加密存储已被重置或换成了旧副本，已将本页的 ${local.size} 项密码 / 2FA 密钥 / 代理刷新 URL 重新保存`);
+    }
     if (vault.legacy) {
       // Plaintext left by an older UI is dropped from localStorage key by key once the vault holds
       // the field's current value (that plaintext, a newer value typed here, or its removal).
@@ -1607,6 +1618,26 @@
     // save in between keeps the URL instead of writing an empty one over it.
     changed += adoptWindowRefreshUrls(extras);
     if (changed) vaultEvent("changed", "", { count: changed });
+  }
+
+  // Before a merge against `base` (the load after an outage, the re-read after a 409, the prune's
+  // re-read): a vault older than this page last knew it, i.e. a lower version than `prevVersion`, or
+  // version 0 and empty where this page knew entries, was not edited by another page. vault.bin was
+  // deleted or quarantined (the engine starts again at {version 0, {}}) or replaced by an older
+  // copy. A three-way merge would read every secret missing from it as "removed elsewhere" and clear
+  // it here too, though this page's memory may be its last copy. So it is a new vault, as at a first
+  // load: only this page's empty fields are filled from it (this page's values win), nothing is
+  // merged, and the next write (on its version) saves every secret of this page again; no prune runs
+  // against it before that (vault.wentBack). Returns true when the vault went back (the caller then
+  // does not merge).
+  function vaultWentBack(prevVersion, prevKnown) {
+    const back = vault.version < prevVersion || (vault.version === 0 && !vault.known.size && prevKnown.size > 0);
+    if (!back) return false;
+    vault.wentBack = true;
+    vault.syncedSig = ""; // nothing of this page is known to be in that vault: the next sync writes it all
+    const n = applySecrets(extras, vault.known);
+    if (n && vault.state === "ready") vaultEvent("changed", "", { count: n });
+    return true;
   }
 
   // After the one immediate re-try, a write that still conflicts is tried again after a growing
@@ -1746,8 +1777,16 @@
           if (e.status === 409 && attempt === 0) {
             // Another tab wrote meanwhile: read it, merge, write again.
             const base = vault.known;
+            const baseVersion = vault.version;
             try { await fetchVault(); } catch (e2) { if (!quiet) vaultUnavailable(e2); return; }
-            mergeAfterConflict(base);
+            if (vaultWentBack(baseVersion, base)) {
+              // Reset / an older copy, not another tab: no merge. The quiet write (the fallback
+              // prune's deletions) is not made against it; the regular save right after this one
+              // (vault.again) writes this page's secrets into it.
+              if (quiet) { vault.again = true; return; }
+            } else {
+              mergeAfterConflict(base);
+            }
             continue;
           }
           if (quiet) return;
@@ -1786,6 +1825,7 @@
     if (vault.loadPromise) return vault.loadPromise;
     const wasWarned = vault.warned && vault.state === "unavailable";
     const base = vault.everRead ? vault.known : null;
+    const baseVersion = vault.version;
     vault.state = "loading";
     vault.loadPromise = (async () => {
       try {
@@ -1796,7 +1836,9 @@
       }
       adoptRetired();
       // Not both: filling every empty field would put back a secret cleared here during the outage.
-      if (base) mergeAfterConflict(base);
+      // A vault that went back meanwhile (reset / an older copy) is filled like a first load instead
+      // (vaultWentBack), and the write below saves this page's secrets into it again.
+      if (base) { if (!vaultWentBack(baseVersion, base)) mergeAfterConflict(base); }
       else applySecrets(extras, vault.known);
       adoptEndpointQp();
       const qs = qpSlotOf(extras);
@@ -2089,7 +2131,9 @@
       await readAll();
       // Synchronous from here up to the write (nothing else of this page runs in between).
       for (const id of listedIds) if (!known.has(id)) return 0;
-      if (vault.state !== "ready" || vault.busy) return 0;
+      // Nor against a vault that went back meanwhile (see vaultWentBack) before this page's secrets
+      // were written into it again.
+      if (vault.state !== "ready" || vault.busy || vault.wentBack) return 0;
       const keys = [];
       const ids = new Set();
       for (const [k, [id, v]] of snap) {
@@ -2151,13 +2195,17 @@
   }
   async function pruneBySnapshot(forget) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (vault.state !== "ready" || vault.busy) return 0;
+      if (vault.state !== "ready" || vault.busy || vault.wentBack) return 0;
       if (attempt > 0) {
         // Step 1 again: read the vault (new version). This page's own unsaved edits are merged into
         // what it holds, as after any conflict, so the re-read never loses them.
         const base = vault.known;
+        const baseVersion = vault.version;
         const read = await withVaultBusy(async () => {
           try { await fetchVault(); } catch { return false; }
+          // A vault that went back (reset / an older copy) is not pruned in this pass: this page's
+          // secrets are written into it first (the regular save, right after this step).
+          if (vaultWentBack(baseVersion, base)) { vault.again = true; return false; }
           mergeAfterConflict(base);
           return true;
         });
@@ -2174,7 +2222,7 @@
       for (const x of [...res.active, ...res.trashed]) { const id = normId(x); if (id) known.add(id); }
       legacyCache().forEach((s) => { const id = s && typeof s === "object" ? normId(s.id) : ""; if (id) known.add(id); });
       // Synchronous from here up to the write (nothing else of this page runs in between).
-      if (vault.state !== "ready" || vault.busy) return 0;
+      if (vault.state !== "ready" || vault.busy || vault.wentBack) return 0;
       if (vault.version !== version) {
         // This page wrote the vault while the ids were read: same as a 409.
         if (attempt === 0) continue;
