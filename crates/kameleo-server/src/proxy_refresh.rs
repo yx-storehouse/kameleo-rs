@@ -30,10 +30,12 @@
 //!   use case) -> the proxy resolves it; every usable address LAN -> that request goes direct (where
 //!   [`GuardedResolver`] drops any loopback / refused address, as on the direct path); ANY loopback /
 //!   refused address otherwise (only such addresses, or next to a public one: the proxy resolves the name
-//!   again and may pick exactly that address) -> `blocked_address` (a hop: `redirect_blocked`) before
-//!   anything is sent through the proxy, reported as `route: "direct"`, `proxy: null` (nothing went
-//!   anywhere). When the proxy itself is refused / unreachable such a link goes direct like any other and
-//!   [`GuardedResolver`] judges it. Redirects are followed manually ([`ProxiedCall`]) with the same limits,
+//!   again and may pick exactly that address) -> refused before that request is sent through the proxy.
+//!   The ORIGINAL URL refused this way is `blocked_address`, reported as `route: "direct"`, `proxy: null`
+//!   (nothing went anywhere). A refused redirect HOP (`redirect_blocked`, also for the redirect limits
+//!   below; `blocked_address` when a LAN hop that went direct is refused by [`GuardedResolver`]) keeps
+//!   `route: "system_proxy"` + `proxy`, because the original request already went through the proxy. When the proxy itself is refused / unreachable such a link goes
+//!   direct like any other and [`GuardedResolver`] judges it. Redirects are followed manually ([`ProxiedCall`]) with the same limits,
 //!   no Referer, and the snippet redaction covers every URL of the chain. The proxy's credentials (userinfo
 //!   of the configured proxy URL, in practice the env override) are sent as `Proxy-Authorization` only,
 //!   never logged or echoed; `refresh.proxy` is `host:port` of the proxy the request was sent to.
