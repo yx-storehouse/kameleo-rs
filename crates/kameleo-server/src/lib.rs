@@ -682,6 +682,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(proxy_refresh::handle_refresh_proxy)
                 .layer(DefaultBodyLimit::max(proxy_refresh::BODY_LIMIT)),
         )
+        // v2.1.4: the system proxy `route: "auto"` follows (for the UI's settings page); normal /api auth.
+        .route("/api/tools/system-proxy", get(proxy_refresh::handle_system_proxy))
         .route(
             "/api/vault",
             get(vault::handle_vault_get)
@@ -754,6 +756,9 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "profileIdSnapshot": true,
         // v2.1.3 capability flag: `POST /api/tools/refresh-proxy` exists (the UI feature-detects with it).
         "proxyRefresh": true,
+        // v2.1.4: refresh-proxy takes `route` ("auto" follows the system proxy) and reports
+        // `refresh.route` / `proxy` / `routeNote`; `GET /api/tools/system-proxy` exists.
+        "proxyRefreshSystemProxy": true,
     }))
 }
 

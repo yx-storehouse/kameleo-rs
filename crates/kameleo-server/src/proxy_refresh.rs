@@ -8,9 +8,38 @@
 //!
 //! * Auth: `X-Kameleo-Token` is ALWAYS required (`security_guard`, like `/api/vault`): the body carries a
 //!   secret URL and the route makes an outbound request, so a tokenless local script gets 401.
-//! * Request: one direct `GET` (never the system proxy), no caller-controlled method, headers or body, at
-//!   most [`MAX_REDIRECTS`] redirects (each re-checked and at most [`MAX_URL_LEN`] bytes, never https ->
-//!   http), 5 s connect / 20 s total, at most 64 KiB of the answer read.
+//! * Request: one `GET`, no caller-controlled method, headers or body, at most [`MAX_REDIRECTS`] redirects
+//!   (each re-checked and at most [`MAX_URL_LEN`] bytes, never https -> http), 5 s connect / 20 s total, at
+//!   most 64 KiB of the answer read. `route: "direct"` sends it directly (the behaviour before v2.1.4);
+//!   `route: "auto"` (the default) follows the system proxy (see below).
+//! * System proxy (v2.1.4, `route: "auto"`; [`system_proxy`] reads it fresh per request): some providers
+//!   are only reachable through Clash / v2rayN in "系统代理" mode. Precedence of the decision ([`plan_auto`],
+//!   `refresh.routeNote`): no proxy for the link's scheme -> direct (`no_system_proxy`, e.g. switched off or
+//!   only an `http=` entry for an https link; `system_proxy_unsupported` when the configuration names one
+//!   that cannot be used: SOCKS, PAC, an unparsable entry); the link's host in `ProxyOverride`, a local /
+//!   LAN IP literal or a `localhost` name, or a name that resolves locally only to LAN addresses -> direct
+//!   (`bypassed`, decided before the proxy is touched: no probe); the proxy's own address refused
+//!   ([`proxy_addr_refused`]) -> direct (`system_proxy_refused`); no TCP connection to it within 1.5 s (a
+//!   name lookup of the proxy's host included) -> direct (`system_proxy_unreachable`, probed BEFORE the
+//!   provider is contacted, so the provider is never called twice); otherwise through the proxy. A failure
+//!   after the request went to the proxy is reported as-is (no retry, no fallback); `proxy_connect` = the
+//!   tunnel / connection through the proxy failed.
+//! * Through the proxy the link's host is resolved by the PROXY, so [`GuardedResolver`] never sees it. For
+//!   the original URL and every redirect hop: [`AddrPolicy`] as on the direct path, plus a local
+//!   pre-resolution ([`classify_pre_resolved`]): nothing resolved (local DNS poisoned / blocked, the Clash
+//!   use case) -> the proxy resolves it; every usable address LAN -> that request goes direct (where
+//!   [`GuardedResolver`] drops any loopback / refused address, as on the direct path); ANY loopback /
+//!   refused address otherwise (only such addresses, or next to a public one: the proxy resolves the name
+//!   again and may pick exactly that address) -> `blocked_address` (a hop: `redirect_blocked`) before
+//!   anything is sent through the proxy, reported as `route: "direct"`, `proxy: null` (nothing went
+//!   anywhere). When the proxy itself is refused / unreachable such a link goes direct like any other and
+//!   [`GuardedResolver`] judges it. Redirects are followed manually ([`ProxiedCall`]) with the same limits,
+//!   no Referer, and the snippet redaction covers every URL of the chain. The proxy's credentials (userinfo
+//!   of the configured proxy URL, in practice the env override) are sent as `Proxy-Authorization` only,
+//!   never logged or echoed; `refresh.proxy` is `host:port` of the proxy the request was sent to.
+//! * Residual risk: the proxy may resolve a name differently from our pre-check (DNS rebinding through the
+//!   proxy, e.g. a name that resolves to nothing locally but to 127.0.0.1 at the proxy). Mitigated by the
+//!   always-required token: only the UI (or a holder of the token) can make the engine send a request.
 //! * Address policy ([`AddrPolicy`] for every URL, [`GuardedResolver`] for every resolved name):
 //!   unspecified / multicast / broadcast / reserved / link-local / cloud-metadata addresses are refused
 //!   everywhere. Loopback only when the ORIGINAL URL names it literally, and never on the engine's port
@@ -29,7 +58,9 @@
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,7 +70,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderValue, ACCEPT};
+use reqwest::header::{HeaderValue, ACCEPT, LOCATION};
 use reqwest::{redirect, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -50,12 +81,18 @@ use kameleo_proxy::{test_proxy_connection_full, DiagnosticStep, ProxyTestResult}
 use crate::vault::no_store;
 use crate::{parse_proxy_fields, AppState, ProxyFields};
 
+/// The Windows system proxy (env override / registry), read fresh per request.
+mod system_proxy;
+use system_proxy::{ProxyEndpoint, SystemProxyConfig};
+
 /// Route-specific request body limit.
 pub(crate) const BODY_LIMIT: usize = 64 * 1024;
 const MAX_URL_LEN: usize = 2048;
 const MAX_REDIRECTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// The system proxy must accept a TCP connection within this time, else the refresh goes direct.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// At most this much of the provider's answer is read; the connection is then dropped.
 const MAX_BODY_READ: usize = 64 * 1024;
 const SNIPPET_CHARS: usize = 300;
@@ -88,6 +125,9 @@ enum RefreshCode {
     RedirectBlocked,
     HttpStatus,
     ProviderFailed,
+    /// The request went to the system proxy and the connection / tunnel through it failed (`CONNECT`
+    /// answered non-2xx or 407, the proxy closed the connection or refused it).
+    ProxyConnect,
 }
 
 impl RefreshCode {
@@ -100,6 +140,7 @@ impl RefreshCode {
             RefreshCode::RedirectBlocked => "redirect_blocked",
             RefreshCode::HttpStatus => "http_status",
             RefreshCode::ProviderFailed => "provider_failed",
+            RefreshCode::ProxyConnect => "proxy_connect",
         }
     }
 
@@ -113,6 +154,64 @@ impl RefreshCode {
             RefreshCode::RedirectBlocked => "The refresh link redirected to a refused location or redirected too often",
             RefreshCode::HttpStatus => "The provider answered with an HTTP error status",
             RefreshCode::ProviderFailed => "The provider reported that the refresh failed",
+            RefreshCode::ProxyConnect => "Could not connect through the system proxy",
+        }
+    }
+}
+
+/// How the provider was contacted (`refresh.route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Direct,
+    SystemProxy,
+}
+
+/// Why `route: "auto"` went direct (`refresh.routeNote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteNote {
+    NoSystemProxy,
+    Unsupported,
+    Bypassed,
+    Refused,
+    Unreachable,
+}
+
+impl RouteNote {
+    fn as_str(self) -> &'static str {
+        match self {
+            RouteNote::NoSystemProxy => "no_system_proxy",
+            RouteNote::Unsupported => "system_proxy_unsupported",
+            RouteNote::Bypassed => "bypassed",
+            RouteNote::Refused => "system_proxy_refused",
+            RouteNote::Unreachable => "system_proxy_unreachable",
+        }
+    }
+}
+
+/// `refresh.route` / `refresh.proxy` / `refresh.routeNote`: the route of the ORIGINAL request (a redirect hop
+/// may go direct, see [`ProxiedCall`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouteInfo {
+    route: Route,
+    /// `host:port` of the system proxy used, never its credentials.
+    proxy: Option<String>,
+    note: Option<RouteNote>,
+}
+
+impl RouteInfo {
+    fn direct(note: Option<RouteNote>) -> Self {
+        Self {
+            route: Route::Direct,
+            proxy: None,
+            note,
+        }
+    }
+
+    fn system_proxy(proxy: &ProxyEndpoint) -> Self {
+        Self {
+            route: Route::SystemProxy,
+            proxy: Some(proxy.display()),
+            note: None,
         }
     }
 }
@@ -125,6 +224,7 @@ struct RefreshOutcome {
     code: Option<RefreshCode>,
     error: Option<String>,
     body: Option<String>,
+    route: RouteInfo,
 }
 
 impl RefreshOutcome {
@@ -140,7 +240,13 @@ impl RefreshOutcome {
             code: Some(code),
             error: Some(error),
             body,
+            route: RouteInfo::direct(None),
         }
+    }
+
+    fn with_route(mut self, route: RouteInfo) -> Self {
+        self.route = route;
+        self
     }
 
     fn to_json(&self) -> Value {
@@ -151,6 +257,12 @@ impl RefreshOutcome {
             "code": self.code.map(RefreshCode::as_str),
             "error": self.error,
             "body": self.body,
+            "route": match self.route.route {
+                Route::Direct => "direct",
+                Route::SystemProxy => "system_proxy",
+            },
+            "proxy": self.route.proxy,
+            "routeNote": self.route.note.map(RouteNote::as_str),
         })
     }
 }
@@ -197,12 +309,22 @@ enum TestProxy {
     InvalidStored,
 }
 
+/// `route` of the request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteRequest {
+    /// Follow the system proxy when one is configured and usable for this link (default).
+    Auto,
+    /// Never any proxy (the behaviour before v2.1.4).
+    Direct,
+}
+
 struct RefreshRequest {
     url: Url,
     proxy: Option<ProxyFields>,
     profile_id: Option<String>,
     check_ip: bool,
     settle: Duration,
+    route: RouteRequest,
 }
 
 impl RefreshRequest {
@@ -246,12 +368,19 @@ impl RefreshRequest {
                 return Err(err(StatusCode::BAD_REQUEST, "invalid_proxy", "Invalid proxy (must be an object)"));
             }
         };
+        let route = match obj.get("route") {
+            None | Some(Value::Null) => RouteRequest::Auto,
+            Some(Value::String(s)) if s == "auto" => RouteRequest::Auto,
+            Some(Value::String(s)) if s == "direct" => RouteRequest::Direct,
+            Some(_) => return Err(bad_body("Invalid route (must be \"auto\" or \"direct\")")),
+        };
         Ok(Self {
             url,
             proxy,
             profile_id,
             check_ip,
             settle: Duration::from_millis(settle_ms),
+            route,
         })
     }
 }
@@ -492,15 +621,235 @@ impl Resolve for GuardedResolver {
 }
 
 // ------------------------------------------------------------------------------------------------
+// System proxy route decision (`route: "auto"`)
+// ------------------------------------------------------------------------------------------------
+
+/// Loopback, RFC 1918, CGNAT (100.64/10), link-local, ULA (fc00::/7): a target that is never sent through
+/// the system proxy (4G-modem controllers, local proxy managers).
+fn is_local_ip(ip: IpAddr) -> bool {
+    fn v4(ip: Ipv4Addr) -> bool {
+        let o = ip.octets();
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+    }
+    match ip {
+        IpAddr::V4(ip4) => v4(ip4),
+        IpAddr::V6(ip6) => match embedded_v4(ip6) {
+            Some(ip4) => v4(ip4),
+            None => {
+                let s0 = ip6.segments()[0];
+                ip6.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+/// The link's host itself keeps it off the proxy: it matches `ProxyOverride`, is a local / LAN IP literal
+/// or a `localhost` name.
+fn target_bypassed(sys: &SystemProxyConfig, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if system_proxy::bypass_matches(&sys.bypass, host) {
+        return true;
+    }
+    match host_kind(url) {
+        Some(HostKind::Ip(ip)) => is_local_ip(ip),
+        Some(HostKind::LocalhostName) | None => true,
+        Some(HostKind::Dns) => false,
+    }
+}
+
+/// Local pre-resolution of a name that would be sent through the proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreResolved {
+    /// Nothing resolved locally (poisoned / blocked local DNS): the proxy resolves it.
+    Unresolved,
+    /// A loopback / refused address ([`IpClass::Loopback`] / [`IpClass::Forbidden`]) and not [`Self::Lan`]:
+    /// never sent through the proxy, which resolves the name again and may pick exactly that address.
+    Refused,
+    /// Every usable address ([`filter_resolved`]) is local / LAN: that request goes direct, where
+    /// [`GuardedResolver`] drops the loopback / refused ones.
+    Lan,
+    /// Only usable addresses, at least one of them public: through the proxy.
+    Public,
+}
+
+fn classify_pre_resolved(host: &str, ips: Vec<IpAddr>) -> PreResolved {
+    let any_refused = ips.iter().any(|ip| classify_ip(*ip) != IpClass::Other);
+    let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+    match filter_resolved(host, addrs) {
+        Err(DnsRefusal::NotFound) => PreResolved::Unresolved,
+        Err(DnsRefusal::Blocked) => PreResolved::Refused,
+        Ok(kept) if kept.iter().all(|a| is_local_ip(a.ip())) => PreResolved::Lan,
+        // Dropping the refused address protects only the direct path (GuardedResolver connects to the kept
+        // ones); the proxy gets the NAME and may resolve it to 127.0.0.1 / 169.254.169.254.
+        Ok(_) if any_refused => PreResolved::Refused,
+        Ok(_) => PreResolved::Public,
+    }
+}
+
+/// The system proxy's own address is refused when it is a forbidden-class address (unspecified,
+/// multicast, link-local, cloud metadata ...) or loopback on the engine's port or a port owned by a
+/// running profile. Loopback on any other port (Clash's `127.0.0.1:7890`) is the normal case.
+fn proxy_addr_refused(ip: IpAddr, port: u16, blocked_loopback_ports: &HashSet<u16>) -> bool {
+    match classify_ip(ip) {
+        IpClass::Forbidden => true,
+        IpClass::Loopback => blocked_loopback_ports.contains(&port),
+        IpClass::Other => false,
+    }
+}
+
+type LookupFuture = Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>>;
+
+/// Plain name lookup (no filtering): the system proxy's own host name and the pre-resolution of links sent
+/// through it. Injectable so tests never depend on real DNS.
+trait Lookup: Send + Sync {
+    fn lookup(&self, host: &str) -> LookupFuture;
+}
+
+/// The system resolver, bounded by [`CONNECT_TIMEOUT`]; an error or a timeout is "nothing resolved".
+struct SystemLookup;
+
+impl Lookup for SystemLookup {
+    fn lookup(&self, host: &str) -> LookupFuture {
+        let host = host.to_string();
+        Box::pin(async move {
+            match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0))).await {
+                Ok(Ok(it)) => it.map(|a| a.ip()).collect(),
+                _ => Vec::new(),
+            }
+        })
+    }
+}
+
+/// Route decision from the configuration alone (pure): the proxy to try for the link's scheme and whether
+/// the link's host bypasses it, or direct with the note.
+#[derive(Debug, PartialEq, Eq)]
+enum StaticRoute<'a> {
+    Direct(RouteNote),
+    Candidate { proxy: &'a ProxyEndpoint, bypass: bool },
+}
+
+fn static_route<'a>(sys: &'a SystemProxyConfig, target: &Url) -> StaticRoute<'a> {
+    match sys.proxy_for(target.scheme()) {
+        Some(proxy) => StaticRoute::Candidate {
+            proxy,
+            bypass: target_bypassed(sys, target),
+        },
+        // SOCKS / PAC / an unparsable entry: the system would use a proxy the refresh cannot speak.
+        None if sys.names_unusable_proxy() => StaticRoute::Direct(RouteNote::Unsupported),
+        // Switched off, or nothing for this scheme (only `http=` for an https link): the system goes
+        // direct too.
+        None => StaticRoute::Direct(RouteNote::NoSystemProxy),
+    }
+}
+
+/// The system proxy after the refusal check and a successful TCP probe, pinned to the probed address (its
+/// name is never resolved again).
+#[derive(Debug, Clone)]
+struct PreparedProxy {
+    endpoint: ProxyEndpoint,
+    addr: SocketAddr,
+}
+
+/// Resolve the proxy's host (`localhost` names: the fixed loopback pair, IP literals: as written), refuse it
+/// when ANY address is refused ([`proxy_addr_refused`]), else connect to the addresses in turn; the first
+/// that accepts is used. One `probe_timeout` bounds the lookup and the connection attempts together.
+async fn prepare_proxy(
+    proxy: &ProxyEndpoint,
+    blocked_loopback_ports: &HashSet<u16>,
+    lookup: &dyn Lookup,
+    probe_timeout: Duration,
+) -> Result<PreparedProxy, RouteNote> {
+    let deadline = Instant::now() + probe_timeout;
+    let host = proxy.bare_host();
+    let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![ip]
+    } else if is_localhost_name(host) {
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)]
+    } else {
+        tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup.lookup(host))
+            .await
+            .unwrap_or_default()
+    };
+    if ips.iter().any(|ip| proxy_addr_refused(*ip, proxy.port, blocked_loopback_ports)) {
+        return Err(RouteNote::Refused);
+    }
+    for ip in ips {
+        let addr = SocketAddr::new(ip, proxy.port);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Ok(Ok(probe)) = tokio::time::timeout(left, tokio::net::TcpStream::connect(addr)).await {
+            drop(probe);
+            return Ok(PreparedProxy {
+                endpoint: proxy.clone(),
+                addr,
+            });
+        }
+    }
+    Err(RouteNote::Unreachable)
+}
+
+/// Pre-resolve the link's host when it is a DNS name (IP literals are judged by [`AddrPolicy`] and
+/// [`target_bypassed`]).
+async fn pre_resolve(url: &Url, lookup: &dyn Lookup) -> PreResolved {
+    match (host_kind(url), url.host_str()) {
+        (Some(HostKind::Dns), Some(host)) => classify_pre_resolved(host, lookup.lookup(host).await),
+        _ => PreResolved::Public,
+    }
+}
+
+/// What `route: "auto"` does with the original link.
+#[derive(Debug)]
+enum Plan {
+    Direct(Option<RouteNote>),
+    Proxy(PreparedProxy),
+    /// The proxy is usable, but the link's name pre-resolved to a loopback / refused address
+    /// ([`PreResolved::Refused`]): nothing is sent (`blocked_address`).
+    Blocked,
+}
+
+/// The decision for `route: "auto"`, in the precedence of the module doc. Nothing is sent to the provider
+/// or through the proxy here (the probe only opens and closes a TCP connection to the proxy). A link that
+/// bypasses the proxy is decided before the proxy is looked at, so a dead proxy (Clash closed, its flag
+/// left on) neither delays it nor changes its note.
+async fn plan_auto(
+    sys: &SystemProxyConfig,
+    url: &Url,
+    blocked_loopback_ports: &HashSet<u16>,
+    out: &Outbound,
+) -> Plan {
+    let (proxy, bypass) = match static_route(sys, url) {
+        StaticRoute::Direct(note) => return Plan::Direct(Some(note)),
+        StaticRoute::Candidate { proxy, bypass } => (proxy, bypass),
+    };
+    if bypass {
+        return Plan::Direct(Some(RouteNote::Bypassed));
+    }
+    let pre = pre_resolve(url, out.lookup.as_ref()).await;
+    if pre == PreResolved::Lan {
+        return Plan::Direct(Some(RouteNote::Bypassed));
+    }
+    let prepared = match prepare_proxy(proxy, blocked_loopback_ports, out.lookup.as_ref(), out.probe_timeout).await {
+        Ok(p) => p,
+        // Direct like any other link: `GuardedResolver` judges a refused name as on the direct path.
+        Err(note) => return Plan::Direct(Some(note)),
+    };
+    match pre {
+        PreResolved::Refused => Plan::Blocked,
+        PreResolved::Unresolved | PreResolved::Public | PreResolved::Lan => Plan::Proxy(prepared),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // The provider call
 // ------------------------------------------------------------------------------------------------
 
-/// Dedicated per-request client: AppState.http follows 10 redirects with Referer on, so it is not reused.
-/// Never call `connection_verbose` (it trace-logs raw request bytes, i.e. the URL).
-fn build_client(policy: Arc<AddrPolicy>) -> reqwest::Result<reqwest::Client> {
-    build_client_with(policy, Arc::new(GuardedResolver), CONNECT_TIMEOUT, REQUEST_TIMEOUT)
-}
-
+/// Dedicated per-request direct client (production: [`GuardedResolver`], [`CONNECT_TIMEOUT`],
+/// [`REQUEST_TIMEOUT`], see [`Outbound`]): AppState.http follows 10 redirects with Referer on, so it is not
+/// reused. Never call `connection_verbose` (it trace-logs raw request bytes, i.e. the URL).
 fn build_client_with<R: Resolve + 'static>(
     policy: Arc<AddrPolicy>,
     resolver: Arc<R>,
@@ -554,6 +903,122 @@ fn classify_error(e: &reqwest::Error) -> RefreshCode {
     RefreshCode::Connect
 }
 
+/// hyper-util's `CONNECT` tunnel error. It is not exported by name, so it is named through the `Service`
+/// impl of hyper-util's `Tunnel` connector (what reqwest uses for an https link through an HTTP proxy).
+type TunnelError = <hyper_util::client::legacy::connect::proxy::Tunnel<
+    hyper_util::client::legacy::connect::HttpConnector,
+> as tower_service::Service<axum::http::Uri>>::Error;
+
+/// The `CONNECT` to the proxy failed: TCP to the proxy, a non-2xx / 407 answer, or the proxy closed the
+/// connection before the tunnel stood.
+fn tunnel_failed(e: &(dyn StdError + 'static)) -> bool {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if err.is::<TunnelError>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
+/// A transport error of a request sent to the system proxy, mapped WITHOUT formatting it. An http link is
+/// spoken to the proxy itself (absolute-form `GET`), so every failure before an answer is the proxy's; for
+/// an https link only a failed `CONNECT` is (a TLS / connection failure after the tunnel stood is the
+/// provider's: `connect`, as on the direct path).
+fn classify_proxied_error(e: &reqwest::Error, target: &Url) -> RefreshCode {
+    if e.is_timeout() {
+        return RefreshCode::Timeout;
+    }
+    if target.scheme() == "http" || tunnel_failed(e) {
+        return RefreshCode::ProxyConnect;
+    }
+    classify_error(e)
+}
+
+/// The injectable parts of the outbound call. Production ([`Outbound::production`]): [`GuardedResolver`],
+/// [`SystemLookup`] and the fixed timeouts; tests swap the resolvers and shorten the timeouts.
+struct Outbound {
+    /// Resolver of every direct client.
+    direct_resolver: Arc<dyn Resolve>,
+    /// The proxy's own host name and the pre-resolution of links sent through it.
+    lookup: Arc<dyn Lookup>,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+    probe_timeout: Duration,
+}
+
+impl Outbound {
+    fn production() -> Self {
+        Self {
+            direct_resolver: Arc::new(GuardedResolver),
+            lookup: Arc::new(SystemLookup),
+            connect_timeout: CONNECT_TIMEOUT,
+            total_timeout: REQUEST_TIMEOUT,
+            probe_timeout: PROBE_TIMEOUT,
+        }
+    }
+
+    fn direct_resolver(&self) -> Arc<SharedResolver> {
+        Arc::new(SharedResolver(self.direct_resolver.clone()))
+    }
+}
+
+/// `Arc<dyn Resolve>` as the sized resolver `ClientBuilder::dns_resolver` takes.
+struct SharedResolver(Arc<dyn Resolve>);
+
+impl Resolve for SharedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        self.0.resolve(name)
+    }
+}
+
+/// Resolver of the proxied client: through an HTTP proxy reqwest hands the link's host to the proxy and the
+/// proxy itself is an IP literal, so nothing is ever resolved locally. Fails closed should that change.
+struct NoLocalResolver;
+
+impl Resolve for NoLocalResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        Box::pin(async { Err(Box::new(DnsRefusal::Blocked) as Box<dyn StdError + Send + Sync>) })
+    }
+}
+
+/// Client for requests through the system proxy, pinned to the probed address, the proxy's credentials as
+/// `Proxy-Authorization`. No redirects ([`ProxiedCall`] follows them), no Referer, never
+/// `connection_verbose`, no environment proxies.
+fn build_proxy_client(proxy: &PreparedProxy, out: &Outbound) -> reqwest::Result<reqwest::Client> {
+    let mut p = reqwest::Proxy::all(format!("http://{}", proxy.addr))?;
+    if let Some((user, pass)) = proxy.endpoint.credentials() {
+        p = p.basic_auth(user, pass);
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        .proxy(p)
+        .referer(false)
+        .redirect(redirect::Policy::none())
+        .connect_timeout(out.connect_timeout)
+        .timeout(out.total_timeout)
+        .pool_max_idle_per_host(0)
+        .user_agent(USER_AGENT)
+        .dns_resolver(Arc::new(NoLocalResolver))
+        .build()
+}
+
+/// Direct client for the hops of a proxied chain that bypass the proxy (LAN): [`build_client_with`] without
+/// redirects ([`ProxiedCall`] follows them).
+fn build_direct_hop_client(out: &Outbound) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .referer(false)
+        .redirect(redirect::Policy::none())
+        .connect_timeout(out.connect_timeout)
+        .timeout(out.total_timeout)
+        .pool_max_idle_per_host(0)
+        .user_agent(USER_AGENT)
+        .dns_resolver(out.direct_resolver())
+        .build()
+}
+
 fn elapsed_ms(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -561,7 +1026,7 @@ fn elapsed_ms(t0: Instant) -> u64 {
 /// One `GET` of the refresh link. Success = 2xx and the answer is not a JSON failure object.
 async fn call_refresh_url(client: &reqwest::Client, url: Url) -> RefreshOutcome {
     let t0 = Instant::now();
-    let mut resp = match client
+    let resp = match client
         .get(url.clone())
         .header(ACCEPT, HeaderValue::from_static("*/*"))
         .send()
@@ -570,8 +1035,15 @@ async fn call_refresh_url(client: &reqwest::Client, url: Url) -> RefreshOutcome 
         Ok(r) => r,
         Err(e) => return RefreshOutcome::failed(classify_error(&e), None, elapsed_ms(t0), None),
     };
-    let status = resp.status().as_u16();
     let final_url = resp.url().clone();
+    read_answer(resp, t0, &[&url, &final_url], false).await
+}
+
+/// Read at most [`MAX_BODY_READ`] of the answer and judge it. `urls` (every URL of the chain: original
+/// first, final last) feed the snippet redaction; with `via_proxy` an HTTP 407 is the proxy's own answer
+/// (`proxy_connect`).
+async fn read_answer(mut resp: reqwest::Response, t0: Instant, urls: &[&Url], via_proxy: bool) -> RefreshOutcome {
+    let status = resp.status().as_u16();
     let mut body: Vec<u8> = Vec::new();
     let mut body_timed_out = false;
     while body.len() < MAX_BODY_READ {
@@ -593,9 +1065,12 @@ async fn call_refresh_url(client: &reqwest::Client, url: Url) -> RefreshOutcome 
     // the rest of an oversized answer is never read.
     drop(resp);
     let ms = elapsed_ms(t0);
-    let snippet = redact_snippet(&body, &[&url, &final_url]);
+    let snippet = redact_snippet(&body, urls);
     if body_timed_out {
         return RefreshOutcome::failed(RefreshCode::Timeout, Some(status), ms, snippet);
+    }
+    if via_proxy && status == 407 {
+        return RefreshOutcome::failed(RefreshCode::ProxyConnect, Some(status), ms, snippet);
     }
     if !(200..300).contains(&status) {
         return RefreshOutcome::failed(RefreshCode::HttpStatus, Some(status), ms, snippet);
@@ -610,6 +1085,206 @@ async fn call_refresh_url(client: &reqwest::Client, url: Url) -> RefreshOutcome 
         code: None,
         error: None,
         body: snippet,
+        route: RouteInfo::direct(None),
+    }
+}
+
+/// The redirect target of an answer, resolved against the requested URL, like reqwest's own redirect
+/// handling: 301 / 302 / 303 / 307 / 308 with a UTF-8 `Location` that joins to a URL; anything else is the
+/// final answer.
+fn redirect_location(resp: &reqwest::Response, current: &Url) -> Option<Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let raw = resp.headers().get(LOCATION)?;
+    current.join(std::str::from_utf8(raw.as_bytes()).ok()?).ok()
+}
+
+/// Which client sends one request of a proxied chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leg {
+    /// Index into [`ProxiedCall::clients`].
+    Proxy(usize),
+    Direct,
+}
+
+/// The provider call through the system proxy. reqwest's redirect policy is synchronous and cannot
+/// pre-resolve, so redirects are followed here: at most [`MAX_REDIRECTS`], each hop checked by
+/// [`redirect_allowed`] (hop count, never https -> http, [`MAX_URL_LEN`], [`AddrPolicy`]) and routed again
+/// ([`ProxiedCall::leg_for`]: bypass rules and pre-resolution, a name resolving to a refused address
+/// ([`PreResolved::Refused`]) is `redirect_blocked` before anything is sent), no Referer, one deadline of
+/// `total_timeout` for the whole chain.
+struct ProxiedCall<'a> {
+    policy: Arc<AddrPolicy>,
+    sys: &'a SystemProxyConfig,
+    out: &'a Outbound,
+    route: RouteInfo,
+    /// Proxies looked at so far with the index of their client; `None` = refused / unreachable (a hop that
+    /// would use it goes direct).
+    proxies: Vec<(ProxyEndpoint, Option<usize>)>,
+    clients: Vec<reqwest::Client>,
+    /// Hops that bypass the proxy.
+    direct: reqwest::Client,
+}
+
+impl<'a> ProxiedCall<'a> {
+    fn new(
+        first: PreparedProxy,
+        sys: &'a SystemProxyConfig,
+        policy: Arc<AddrPolicy>,
+        out: &'a Outbound,
+    ) -> reqwest::Result<Self> {
+        let client = build_proxy_client(&first, out)?;
+        Ok(Self {
+            policy,
+            sys,
+            out,
+            route: RouteInfo::system_proxy(&first.endpoint),
+            proxies: vec![(first.endpoint, Some(0))],
+            clients: vec![client],
+            direct: build_direct_hop_client(out)?,
+        })
+    }
+
+    /// Route of a redirect hop: the same rules and the same order as [`plan_auto`], minus the notes. A hop
+    /// whose scheme has its own `ProxyServer` entry (`http=` / `https=`) prepares that proxy first.
+    async fn leg_for(&mut self, url: &Url) -> Result<Leg, RefreshCode> {
+        let sys: &'a SystemProxyConfig = self.sys;
+        let Some(endpoint) = sys.proxy_for(url.scheme()) else {
+            return Ok(Leg::Direct);
+        };
+        if target_bypassed(sys, url) {
+            return Ok(Leg::Direct);
+        }
+        let pre = pre_resolve(url, self.out.lookup.as_ref()).await;
+        if pre == PreResolved::Lan {
+            return Ok(Leg::Direct);
+        }
+        let idx = match self.proxies.iter().find(|(e, _)| e == endpoint) {
+            Some((_, idx)) => *idx,
+            None => {
+                let prepared = prepare_proxy(
+                    endpoint,
+                    &self.policy.blocked_loopback_ports,
+                    self.out.lookup.as_ref(),
+                    self.out.probe_timeout,
+                )
+                .await;
+                let idx = match prepared {
+                    Ok(p) => {
+                        let client = build_proxy_client(&p, self.out).map_err(|_| RefreshCode::Connect)?;
+                        self.clients.push(client);
+                        Some(self.clients.len() - 1)
+                    }
+                    Err(_) => None,
+                };
+                self.proxies.push((endpoint.clone(), idx));
+                idx
+            }
+        };
+        match (idx, pre) {
+            // That proxy is refused / unreachable: direct, where `GuardedResolver` judges the name.
+            (None, _) => Ok(Leg::Direct),
+            (Some(_), PreResolved::Refused) => Err(RefreshCode::RedirectBlocked),
+            (Some(i), _) => Ok(Leg::Proxy(i)),
+        }
+    }
+
+    async fn run(mut self, url: Url) -> RefreshOutcome {
+        let route = self.route.clone();
+        let t0 = Instant::now();
+        let deadline = t0 + self.out.total_timeout;
+        let failed = |code: RefreshCode| RefreshOutcome::failed(code, None, elapsed_ms(t0), None).with_route(route.clone());
+        let mut chain: Vec<Url> = vec![url];
+        let mut leg = Leg::Proxy(0);
+        loop {
+            let current = chain[chain.len() - 1].clone();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return failed(RefreshCode::Timeout);
+            }
+            let client = match leg {
+                Leg::Proxy(i) => &self.clients[i],
+                Leg::Direct => &self.direct,
+            };
+            let sent = client
+                .get(current.clone())
+                .header(ACCEPT, HeaderValue::from_static("*/*"))
+                .timeout(left)
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    return failed(match leg {
+                        Leg::Proxy(_) => classify_proxied_error(&e, &current),
+                        Leg::Direct => classify_error(&e),
+                    })
+                }
+            };
+            let Some(next) = redirect_location(&resp, &current) else {
+                let urls: Vec<&Url> = chain.iter().collect();
+                return read_answer(resp, t0, &urls, matches!(leg, Leg::Proxy(_)))
+                    .await
+                    .with_route(route.clone());
+            };
+            drop(resp);
+            if !redirect_allowed(&self.policy, &next, &chain) {
+                return failed(RefreshCode::RedirectBlocked);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            leg = match tokio::time::timeout(left, self.leg_for(&next)).await {
+                Ok(Ok(l)) => l,
+                Ok(Err(code)) => return failed(code),
+                Err(_) => return failed(RefreshCode::Timeout),
+            };
+            chain.push(next);
+        }
+    }
+}
+
+/// A refresh ready to run: route decided and clients built (a build failure is the handler's 500, before
+/// the refresh window opens). Nothing has been sent to the provider or through the proxy yet.
+enum PreparedCall<'a> {
+    /// `build_client_with`'s client: the direct path, unchanged since v2.1.3.
+    Direct { client: reqwest::Client, route: RouteInfo },
+    Proxy(ProxiedCall<'a>),
+    /// [`Plan::Blocked`]: nothing is sent anywhere, so the route is `direct` without a proxy or note.
+    Blocked,
+}
+
+impl<'a> PreparedCall<'a> {
+    /// `sys`: the system proxy for `route: "auto"`, `None` for `route: "direct"`.
+    async fn prepare(
+        sys: Option<&'a SystemProxyConfig>,
+        policy: Arc<AddrPolicy>,
+        url: &Url,
+        out: &'a Outbound,
+    ) -> reqwest::Result<PreparedCall<'a>> {
+        let direct = |policy: Arc<AddrPolicy>, note: Option<RouteNote>| {
+            build_client_with(policy, out.direct_resolver(), out.connect_timeout, out.total_timeout).map(|client| {
+                PreparedCall::Direct {
+                    client,
+                    route: RouteInfo::direct(note),
+                }
+            })
+        };
+        let Some(sys) = sys else {
+            return direct(policy, None);
+        };
+        match plan_auto(sys, url, &policy.blocked_loopback_ports, out).await {
+            Plan::Direct(note) => direct(policy, note),
+            Plan::Blocked => Ok(PreparedCall::Blocked),
+            Plan::Proxy(p) => Ok(PreparedCall::Proxy(ProxiedCall::new(p, sys, policy, out)?)),
+        }
+    }
+
+    async fn run(self, url: Url) -> RefreshOutcome {
+        match self {
+            PreparedCall::Direct { client, route } => call_refresh_url(&client, url).await.with_route(route),
+            PreparedCall::Proxy(call) => call.run(url).await,
+            PreparedCall::Blocked => RefreshOutcome::failed(RefreshCode::BlockedAddress, None, 0, None),
+        }
     }
 }
 
@@ -837,15 +1512,45 @@ async fn run_ip_test(p: &ProxyFields) -> ProxyTestResult {
     }
 }
 
-/// `POST /api/tools/refresh-proxy` `{refreshUrl, proxy?, profileId?, checkIp?, settleMs?}`.
+/// The system proxy right now, read fresh (proxy tools toggle it at any time). Unit tests pin it per
+/// engine port instead of reading the machine's env / registry.
+fn current_system_proxy(st: &AppState) -> SystemProxyConfig {
+    #[cfg(test)]
+    if let Some(cfg) = tests::pinned_system_proxy(st.config.port) {
+        return cfg;
+    }
+    let _ = st;
+    system_proxy::read_system_proxy()
+}
+
+/// [`Outbound::production`]. A unit test may pin a name table per engine port instead (so a non-local link
+/// can reach a loopback mock without real DNS or network).
+fn current_outbound(st: &AppState) -> Outbound {
+    #[cfg(test)]
+    if let Some(out) = tests::pinned_outbound(st.config.port) {
+        return out;
+    }
+    let _ = st;
+    Outbound::production()
+}
+
+/// `GET /api/tools/system-proxy` (normal `/api` auth): the system proxy `route: "auto"` follows right now,
+/// `{source, enabled, server, pac, supported, bypass}` (see [`SystemProxyConfig::status_json`]); `server` is
+/// `host:port`, never the credentials. Never cacheable.
+pub(crate) async fn handle_system_proxy(State(st): State<Arc<AppState>>) -> Response {
+    no_store(Json(current_system_proxy(&st).status_json()).into_response())
+}
+
+/// `POST /api/tools/refresh-proxy` `{refreshUrl, proxy?, profileId?, checkIp?, settleMs?, route?}`.
 ///
 /// Always 200 once the provider was called (like test-proxy), with
-/// `{ok, refresh:{ok,httpStatus,elapsedMs,code,error,body}, test, testSkipped, profileId, running, starting}`.
-/// `testSkipped` is null, `refresh_failed`, `disabled` (`checkIp:false`), `no_proxy` or
-/// `invalid_stored_proxy` (the saved proxy of `profileId` is not an object / has wrong field types).
-/// After a SUCCESSFUL provider call the handler always waits `settleMs` (also with `checkIp:false` or no
-/// proxy) before answering: that wait is part of the geo-cache refresh window, during which the provider
-/// may still be switching the exit.
+/// `{ok, refresh:{ok,httpStatus,elapsedMs,code,error,body,route,proxy,routeNote}, test, testSkipped,
+/// profileId, running, starting}`. `route` (`"auto"` default / `"direct"`) and the `refresh.route*`
+/// fields: see the module doc. `testSkipped` is null, `refresh_failed`, `disabled` (`checkIp:false`),
+/// `no_proxy` or `invalid_stored_proxy` (the saved proxy of `profileId` is not an object / has wrong field
+/// types). After a SUCCESSFUL provider call the handler always waits `settleMs` (also with `checkIp:false`
+/// or no proxy) before answering: that wait is part of the geo-cache refresh window, during which the
+/// provider may still be switching the exit.
 pub(crate) async fn handle_refresh_proxy(
     State(st): State<Arc<AppState>>,
     body: Result<Json<Value>, JsonRejection>,
@@ -887,28 +1592,38 @@ pub(crate) async fn handle_refresh_proxy(
             "A refresh with this link is already in progress",
         );
     };
-    let client = match build_client(policy) {
+    // Route decision (system proxy read fresh, probed) and clients, before the refresh window opens.
+    let out = current_outbound(&st);
+    let sys = match req.route {
+        RouteRequest::Auto => Some(current_system_proxy(&st)),
+        RouteRequest::Direct => None,
+    };
+    let call = match PreparedCall::prepare(sys.as_ref(), policy, &req.url, &out).await {
         Ok(c) => c,
         Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "HTTP client init failed"),
     };
 
     let window = GeoRefreshWindow::open(&st);
-    let outcome = call_refresh_url(&client, req.url).await;
-    drop(client);
+    let outcome = call.run(req.url).await;
     let profile_note = req
         .profile_id
         .as_deref()
         .map(|id| format!(" (profile {id})"))
         .unwrap_or_default();
+    let route_note = match (outcome.route.route, outcome.route.note) {
+        (Route::SystemProxy, _) => " via the system proxy".to_string(),
+        (Route::Direct, Some(note)) => format!(" direct ({})", note.as_str()),
+        (Route::Direct, None) => String::new(),
+    };
     // Never the URL, host or proxy credentials.
     match (outcome.ok, outcome.code) {
         (true, _) => tracing::info!(
-            "Proxy refresh ok: HTTP {} in {} ms{profile_note}",
+            "Proxy refresh ok: HTTP {} in {} ms{route_note}{profile_note}",
             outcome.http_status.unwrap_or(0),
             outcome.elapsed_ms
         ),
         (false, code) => tracing::info!(
-            "Proxy refresh failed: {} after {} ms{profile_note}",
+            "Proxy refresh failed: {} after {} ms{route_note}{profile_note}",
             code.map_or("unknown", RefreshCode::as_str),
             outcome.elapsed_ms
         ),
@@ -973,7 +1688,7 @@ mod tests {
     use kameleo_core::config::EngineConfig;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
     use uuid::Uuid;
 
     const ROUTE: &str = "/api/tools/refresh-proxy";
@@ -1343,10 +2058,41 @@ mod tests {
         json: Value,
     }
 
+    /// The system proxy per engine port (read by `current_system_proxy`): every test app is pinned to "none"
+    /// unless its test pins another one, so no test depends on the machine's env / registry.
+    static PINNED_SYSTEM_PROXY: OnceLock<Mutex<HashMap<u16, SystemProxyConfig>>> = OnceLock::new();
+
+    fn pinned() -> std::sync::MutexGuard<'static, HashMap<u16, SystemProxyConfig>> {
+        PINNED_SYSTEM_PROXY
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn pinned_system_proxy(port: u16) -> Option<SystemProxyConfig> {
+        pinned().get(&port).cloned()
+    }
+
+    /// Name tables per engine port (read by `current_outbound`): an app whose test pins one resolves names
+    /// through it and connects every direct name to loopback ([`outbound_from`]) instead of real DNS.
+    static PINNED_OUTBOUND: OnceLock<Mutex<HashMap<u16, HashMap<String, Vec<IpAddr>>>>> = OnceLock::new();
+
+    fn pinned_tables() -> std::sync::MutexGuard<'static, HashMap<u16, HashMap<String, Vec<IpAddr>>>> {
+        PINNED_OUTBOUND
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn pinned_outbound(port: u16) -> Option<Outbound> {
+        pinned_tables().get(&port).cloned().map(outbound_from)
+    }
+
     async fn spawn_app(tag: &str) -> App {
         let tmp = std::env::temp_dir().join(format!("km_refresh_{tag}_{}", Uuid::new_v4().simple()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        pinned().insert(port, SystemProxyConfig::none());
         let mut cfg = EngineConfig::discover(
             Some(tmp.clone()),
             Some(tmp.join("data")),
@@ -1412,8 +2158,20 @@ mod tests {
             self.st.runtime.proxy_geo_cache_epoch()
         }
 
+        /// What `route: "auto"` / `GET /api/tools/system-proxy` of this app see from now on.
+        fn pin_system_proxy(&self, cfg: SystemProxyConfig) {
+            pinned().insert(self.port, cfg);
+        }
+
+        /// The handler of this app resolves names through `table` from now on (see [`outbound`]).
+        fn pin_names(&self, table: &[(&str, &[&str])]) {
+            pinned_tables().insert(self.port, name_table(table));
+        }
+
         fn stop(self) {
             self.task.abort();
+            pinned().remove(&self.port);
+            pinned_tables().remove(&self.port);
             let _ = std::fs::remove_dir_all(&self.tmp);
         }
     }
@@ -1963,6 +2721,930 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(r.json["ok"], json!(true));
         assert_eq!(r.json["scheme"], json!("none"));
+        app.stop();
+    }
+
+    // ---------------------------------------------------------------- system proxy: pure decisions
+
+    fn env_proxy(v: &str) -> SystemProxyConfig {
+        SystemProxyConfig::from_env_value(v)
+    }
+
+    #[test]
+    fn local_ip_classes() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_local_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "100.63.255.255", "203.0.113.5", "2001:db8::1", "fec0::1", "::ffff:8.8.8.8"] {
+            assert!(!is_local_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn pre_resolution_classes() {
+        let ips = |v: &[&str]| v.iter().map(|s| s.parse().unwrap()).collect::<Vec<IpAddr>>();
+        assert_eq!(classify_pre_resolved("x.test", vec![]), PreResolved::Unresolved);
+        for refused in [
+            &["127.0.0.1"][..],
+            &["::1", "169.254.169.254"],
+            &["0.0.0.0"],
+            &["::ffff:127.0.0.1", "100.100.100.200"],
+            // A public address next to a loopback / refused one: the proxy resolves the name again and may
+            // pick the refused one, so it is never sent through the proxy.
+            &["127.0.0.1", "203.0.113.5"],
+            &["203.0.113.5", "169.254.169.254"],
+            &["8.8.8.8", "::1"],
+            &["2001:db8::1", "fe80::1"],
+            &["10.0.0.5", "8.8.8.8", "100.100.100.200"],
+        ] {
+            assert_eq!(classify_pre_resolved("x.test", ips(refused)), PreResolved::Refused, "{refused:?}");
+        }
+        // Every usable address LAN: direct, where GuardedResolver drops the loopback / refused ones.
+        for lan in [
+            &["10.0.0.5"][..],
+            &["192.168.1.1", "fd00::1"],
+            &["100.64.0.1"],
+            &["127.0.0.1", "10.0.0.1"],
+            &["192.168.8.1", "169.254.169.254"],
+        ] {
+            assert_eq!(classify_pre_resolved("x.test", ips(lan)), PreResolved::Lan, "{lan:?}");
+        }
+        for public in [&["8.8.8.8"][..], &["10.0.0.5", "8.8.8.8"], &["203.0.113.5", "203.0.113.6"], &["2001:db8::1"]] {
+            assert_eq!(classify_pre_resolved("x.test", ips(public)), PreResolved::Public, "{public:?}");
+        }
+        // `localhost` names get the fixed loopback pair (never the looked-up answer): local, never proxied.
+        assert_eq!(classify_pre_resolved("a.localhost", ips(&["8.8.8.8"])), PreResolved::Lan);
+    }
+
+    #[test]
+    fn route_decision_table() {
+        let none = SystemProxyConfig::none();
+        let px = env_proxy("http://127.0.0.1:7890");
+        let reg = |enable, server, bypass, pac| SystemProxyConfig::from_registry(enable, server, bypass, pac);
+        let https_only = reg(Some(1), Some("https=127.0.0.1:7890"), Some("*.corp.example;<local>"), None);
+        let off = env_proxy("off");
+        let garbage = env_proxy("socks5://127.0.0.1:7890");
+        let pac = reg(Some(0), Some("127.0.0.1:7890"), None, Some("http://127.0.0.1:33331/pac"));
+        let socks = reg(Some(1), Some("socks=127.0.0.1:7891"), None, None);
+        let flag_off = reg(Some(0), Some("127.0.0.1:7890"), None, None);
+        let http_socks = reg(Some(1), Some("http=127.0.0.1:7890;socks=127.0.0.1:7891"), None, None);
+        let https_garbage = reg(Some(1), Some("http=127.0.0.1:7890;https=garbage"), None, None);
+        let no_server = reg(Some(1), None, None, None);
+        let ftp_only = reg(Some(1), Some("ftp=127.0.0.1:21"), None, None);
+        let directs: Vec<(&SystemProxyConfig, &str, RouteNote)> = vec![
+            (&none, "https://p.example/r", RouteNote::NoSystemProxy),
+            (&none, "http://127.0.0.1:9/r", RouteNote::NoSystemProxy),
+            (&off, "https://p.example/r", RouteNote::NoSystemProxy),
+            (&flag_off, "https://p.example/r", RouteNote::NoSystemProxy),
+            (&garbage, "https://p.example/r", RouteNote::Unsupported),
+            (&pac, "https://p.example/r", RouteNote::Unsupported),
+            (&socks, "https://p.example/r", RouteNote::Unsupported),
+            // Usable for the other scheme only: the system has no proxy for this one (status: supported).
+            (&https_only, "http://p.example/r", RouteNote::NoSystemProxy),
+            (&no_server, "https://p.example/r", RouteNote::NoSystemProxy),
+            (&ftp_only, "https://p.example/r", RouteNote::NoSystemProxy),
+            // ... unless the system would send it through SOCKS or the entry for it is garbage.
+            (&http_socks, "https://p.example/r", RouteNote::Unsupported),
+            (&https_garbage, "https://p.example/r", RouteNote::Unsupported),
+        ];
+        for (sys, url, note) in directs {
+            assert_eq!(static_route(sys, &u(url)), StaticRoute::Direct(note), "{sys:?} {url}");
+        }
+        let candidate = |sys: &SystemProxyConfig, url: &str| match static_route(sys, &u(url)) {
+            StaticRoute::Candidate { proxy, bypass } => (proxy.display(), bypass),
+            other => panic!("{url}: {other:?}"),
+        };
+        for url in [
+            "https://p.example/r",
+            "http://p.example/r",
+            "http://203.0.113.5/r",
+            "http://[2001:db8::1]/r",
+            "http://172.32.0.1/r",
+            "http://11.0.0.1/r",
+            "https://modem/r",
+        ] {
+            assert_eq!(candidate(&px, url), ("127.0.0.1:7890".to_string(), false), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:9/r",
+            "http://localhost:9/r",
+            "http://LOCALHOST./r",
+            "http://a.localhost/r",
+            "http://10.1.2.3/r",
+            "http://172.16.0.1/r",
+            "http://192.168.8.1/r",
+            "http://100.64.0.1/r",
+            "http://[fd00::1]/r",
+            "http://[::1]:9/r",
+            "http://[::ffff:192.168.1.1]/r",
+        ] {
+            assert_eq!(candidate(&px, url), ("127.0.0.1:7890".to_string(), true), "{url}");
+        }
+        // ProxyOverride: globs and <local>.
+        assert_eq!(candidate(&https_only, "https://x.corp.example/r"), ("127.0.0.1:7890".to_string(), true));
+        assert_eq!(candidate(&https_only, "https://modem/r"), ("127.0.0.1:7890".to_string(), true));
+        assert_eq!(candidate(&https_only, "https://corp.example/r"), ("127.0.0.1:7890".to_string(), false));
+        assert_eq!(candidate(&http_socks, "http://p.example/r"), ("127.0.0.1:7890".to_string(), false));
+        assert_eq!(candidate(&https_garbage, "http://p.example/r"), ("127.0.0.1:7890".to_string(), false));
+    }
+
+    #[test]
+    fn proxy_address_refusal() {
+        let blocked: HashSet<u16> = [47001, 47002].into_iter().collect();
+        let refused = |ip: &str, port: u16| proxy_addr_refused(ip.parse().unwrap(), port, &blocked);
+        for (ip, port) in [
+            ("127.0.0.1", 47001),
+            ("127.0.0.9", 47002),
+            ("::1", 47002),
+            ("::ffff:127.0.0.1", 47001),
+            ("0.0.0.0", 7890),
+            ("::", 7890),
+            ("169.254.169.254", 80),
+            ("fe80::1", 7890),
+            ("224.0.0.1", 7890),
+            ("255.255.255.255", 7890),
+            ("100.100.100.200", 80),
+            ("fd00:ec2::254", 80),
+        ] {
+            assert!(refused(ip, port), "{ip}:{port}");
+        }
+        for (ip, port) in [("127.0.0.1", 7890), ("::1", 7890), ("192.168.1.2", 47001), ("10.0.0.2", 7890), ("8.8.8.8", 3128)] {
+            assert!(!refused(ip, port), "{ip}:{port}");
+        }
+    }
+
+    #[test]
+    fn route_body_field_and_outcome_json() {
+        let parse = |route: Value| {
+            let body = json!({"refreshUrl": "http://h/r", "route": route});
+            RefreshRequest::parse(&body).map(|r| r.route).map_err(|resp| resp.status().as_u16())
+        };
+        assert_eq!(RefreshRequest::parse(&json!({"refreshUrl": "http://h/r"})).ok().map(|r| r.route), Some(RouteRequest::Auto));
+        assert_eq!(parse(json!(null)), Ok(RouteRequest::Auto));
+        assert_eq!(parse(json!("auto")), Ok(RouteRequest::Auto));
+        assert_eq!(parse(json!("direct")), Ok(RouteRequest::Direct));
+        for bad in [json!("AUTO"), json!("proxy"), json!(""), json!(1), json!(true), json!([]), json!({})] {
+            assert_eq!(parse(bad.clone()), Err(400), "{bad}");
+        }
+        let mut o = RefreshOutcome::failed(RefreshCode::ProxyConnect, None, 3, None);
+        assert_eq!(o.to_json()["route"], json!("direct"));
+        o = o.with_route(RouteInfo::system_proxy(&system_proxy::parse_endpoint("http://u:SEKRITPW@127.0.0.1:7890").unwrap()));
+        let v = o.to_json();
+        assert_eq!(
+            v,
+            json!({"ok": false, "httpStatus": null, "elapsedMs": 3, "code": "proxy_connect",
+                   "error": "Could not connect through the system proxy", "body": null,
+                   "route": "system_proxy", "proxy": "127.0.0.1:7890", "routeNote": null})
+        );
+        assert!(!v.to_string().contains("SEKRITPW"));
+        for (note, s) in [
+            (RouteNote::NoSystemProxy, "no_system_proxy"),
+            (RouteNote::Unsupported, "system_proxy_unsupported"),
+            (RouteNote::Bypassed, "bypassed"),
+            (RouteNote::Refused, "system_proxy_refused"),
+            (RouteNote::Unreachable, "system_proxy_unreachable"),
+        ] {
+            let v = RefreshOutcome::failed(RefreshCode::Connect, None, 0, None)
+                .with_route(RouteInfo::direct(Some(note)))
+                .to_json();
+            assert_eq!((v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()), (json!("direct"), Value::Null, json!(s)));
+        }
+    }
+
+    #[test]
+    fn read_system_proxy_follows_the_env_override() {
+        // Only this test reads the variable (every test app is pinned), so setting it here races nothing.
+        std::env::set_var(system_proxy::ENV_VAR, " http://127.0.0.1:7890 ");
+        let on = system_proxy::read_system_proxy();
+        std::env::set_var(system_proxy::ENV_VAR, "off");
+        let off = system_proxy::read_system_proxy();
+        std::env::remove_var(system_proxy::ENV_VAR);
+        let fallback = system_proxy::read_system_proxy();
+        assert_eq!(on.status_json()["server"], json!("127.0.0.1:7890"));
+        assert_eq!(on.status_json()["source"], json!("env"));
+        assert_eq!((off.status_json()["source"].clone(), off.enabled), (json!("env"), false));
+        // Without the override: the registry (read-only) on Windows, else none.
+        let src = fallback.status_json()["source"].clone();
+        assert!(src == json!("registry") || src == json!("none"), "{src}");
+        if !cfg!(windows) {
+            assert_eq!(src, json!("none"));
+        }
+    }
+
+    // ---------------------------------------------------------------- system proxy: mock HTTP proxy
+
+    /// What the mock proxy answers to a `CONNECT`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ConnectMode {
+        Refuse502,
+        CloseAtOnce,
+        EstablishThenClose,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ProxyReq {
+        method: String,
+        target: String,
+        proxy_auth: Option<String>,
+        referer: Option<String>,
+        user_agent: Option<String>,
+    }
+
+    /// Raw tokio HTTP proxy bound to 127.0.0.1. Counts accepted connections (the reachability probe
+    /// included) and the requests received. An absolute-form `GET` is answered by the proxy itself acting
+    /// as the provider (nothing is ever forwarded), a `CONNECT` per [`ConnectMode`].
+    struct MockProxy {
+        port: u16,
+        connections: AtomicUsize,
+        requests: Mutex<Vec<ProxyReq>>,
+        connect_mode: Mutex<ConnectMode>,
+        /// A request without exactly this `Proxy-Authorization` gets 407.
+        require_auth: Mutex<Option<String>>,
+        /// Close an absolute-form `GET` without answering.
+        drop_gets: AtomicBool,
+        engine_port: AtomicU16,
+        /// Location of `/to-lan` (before `?query`).
+        lan_hop: Mutex<String>,
+    }
+
+    impl MockProxy {
+        fn requests(&self) -> Vec<ProxyReq> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        fn shown(&self) -> String {
+            format!("127.0.0.1:{}", self.port)
+        }
+
+        fn answer(&self, target: &str) -> String {
+            let url = u(target);
+            let q = url.query().unwrap_or("").to_string();
+            let key = url.query_pairs().find(|(k, _)| k == "key").map(|(_, v)| v.into_owned()).unwrap_or_default();
+            let port = url.port_or_known_default().unwrap_or(80);
+            let found = |loc: String| http_reply("302 Found", &format!("Location: {loc}\r\n"), "");
+            match url.path() {
+                "/rotate" | "/ok" => http_reply(
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    &json!({"success": true, "msg": format!("rotated, key {key}")}).to_string(),
+                ),
+                "/fail" => http_reply("500 Internal Server Error", "", &format!("internal error for key {key}")),
+                "/to-ok" => found(format!("/ok?{q}")),
+                "/loop" => found(format!("/loop?{q}")),
+                "/to-engine" => found(format!("http://127.0.0.1:{}/api/profiles", self.engine_port.load(Ordering::SeqCst))),
+                "/to-name" => found(format!("http://rebind.test:{port}/ok?{q}")),
+                "/to-lan" => found(format!("{}?{q}", self.lan_hop.lock().unwrap())),
+                "/to-long" => found(format!("/ok?pad={}&{q}", "a".repeat(MAX_URL_LEN))),
+                _ => http_reply("404 Not Found", "", ""),
+            }
+        }
+    }
+
+    fn http_reply(status: &str, extra: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}", body.len())
+    }
+
+    async fn proxy_conn(px: Arc<MockProxy>, mut sock: tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::new();
+        let mut buf = [0u8; 2048];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match sock.read(&mut buf).await {
+                // The reachability probe: connect and close, no request.
+                Ok(0) | Err(_) => return,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+            if head.len() > 64 * 1024 {
+                return;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let mut first = text.split("\r\n").next().unwrap_or("").split(' ');
+        let method = first.next().unwrap_or("").to_string();
+        let target = first.next().unwrap_or("").to_string();
+        let header = |name: &str| {
+            text.split("\r\n").skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        };
+        let req = ProxyReq {
+            method: method.clone(),
+            target: target.clone(),
+            proxy_auth: header("proxy-authorization"),
+            referer: header("referer"),
+            user_agent: header("user-agent"),
+        };
+        px.requests.lock().unwrap().push(req.clone());
+        let wanted = px.require_auth.lock().unwrap().clone();
+        let mode = *px.connect_mode.lock().unwrap();
+        let answer: Option<String> = if wanted.is_some() && wanted != req.proxy_auth {
+            Some(http_reply(
+                "407 Proxy Authentication Required",
+                "Proxy-Authenticate: Basic realm=\"mock\"\r\n",
+                "proxy auth required",
+            ))
+        } else if method == "CONNECT" {
+            match mode {
+                ConnectMode::Refuse502 => Some(http_reply("502 Bad Gateway", "", "")),
+                ConnectMode::CloseAtOnce => None,
+                ConnectMode::EstablishThenClose => Some("HTTP/1.1 200 Connection established\r\n\r\n".to_string()),
+            }
+        } else if method == "GET" && target.starts_with("http://") {
+            (!px.drop_gets.load(Ordering::SeqCst)).then(|| px.answer(&target))
+        } else {
+            Some(http_reply("400 Bad Request", "", ""))
+        };
+        if let Some(a) = answer {
+            let _ = sock.write_all(a.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+        let _ = sock.shutdown().await;
+    }
+
+    async fn spawn_proxy() -> Arc<MockProxy> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let px = Arc::new(MockProxy {
+            port,
+            connections: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+            connect_mode: Mutex::new(ConnectMode::Refuse502),
+            require_auth: Mutex::new(None),
+            drop_gets: AtomicBool::new(false),
+            engine_port: AtomicU16::new(0),
+            lan_hop: Mutex::new(String::new()),
+        });
+        let srv = px.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                srv.connections.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(proxy_conn(srv.clone(), sock));
+            }
+        });
+        px
+    }
+
+    /// Name -> addresses; unknown names resolve to nothing.
+    struct TableLookup(HashMap<String, Vec<IpAddr>>);
+
+    impl Lookup for TableLookup {
+        fn lookup(&self, host: &str) -> LookupFuture {
+            let ips = self.0.get(host).cloned().unwrap_or_default();
+            Box::pin(async move { ips })
+        }
+    }
+
+    /// Every name -> 127.0.0.1, UNFILTERED: lets a direct client reach a loopback mock under a DNS name
+    /// (production filters with `GuardedResolver`).
+    struct LoopbackResolver;
+
+    impl Resolve for LoopbackResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            Box::pin(async { Ok(Box::new(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))].into_iter()) as Addrs) })
+        }
+    }
+
+    /// [`GuardedResolver`]'s filtering over a name table instead of real DNS.
+    struct GuardedTable(HashMap<String, Vec<IpAddr>>);
+
+    impl Resolve for GuardedTable {
+        fn resolve(&self, name: Name) -> Resolving {
+            let host = name.as_str().to_string();
+            let addrs: Vec<SocketAddr> = self
+                .0
+                .get(&host)
+                .map(|ips| ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect())
+                .unwrap_or_default();
+            Box::pin(async move { resolved_or_refused(&host, addrs) })
+        }
+    }
+
+    fn name_table(table: &[(&str, &[&str])]) -> HashMap<String, Vec<IpAddr>> {
+        table
+            .iter()
+            .map(|(host, ips)| (host.to_string(), ips.iter().map(|ip| ip.parse().unwrap()).collect()))
+            .collect()
+    }
+
+    /// Lookups through `table`, every direct connection to loopback ([`LoopbackResolver`]).
+    fn outbound_from(table: HashMap<String, Vec<IpAddr>>) -> Outbound {
+        Outbound {
+            direct_resolver: Arc::new(LoopbackResolver),
+            lookup: Arc::new(TableLookup(table)),
+            connect_timeout: CONNECT_TIMEOUT,
+            total_timeout: Duration::from_secs(10),
+            probe_timeout: PROBE_TIMEOUT,
+        }
+    }
+
+    fn outbound(table: &[(&str, &[&str])]) -> Outbound {
+        outbound_from(name_table(table))
+    }
+
+    /// The handler's outbound part (`PreparedCall::prepare` + `run`) for `route: "auto"`.
+    async fn run_auto(sys: &SystemProxyConfig, url: &str, blocked: &[u16], out: &Outbound) -> RefreshOutcome {
+        let url = u(url);
+        let policy = Arc::new(AddrPolicy::new(&url, blocked.iter().copied().collect()));
+        assert_eq!(policy.check(&url, false), Ok(()), "{url}");
+        let call = PreparedCall::prepare(Some(sys), policy, &url, out).await.unwrap();
+        call.run(url).await
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = format!("{user}:{pass}");
+        let mut out = String::from("Basic ");
+        for c in raw.as_bytes().chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(c.get(1).copied().unwrap_or(0)) << 8)
+                | u32::from(c.get(2).copied().unwrap_or(0));
+            for i in 0..4 {
+                out.push(if i <= c.len() { T[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    fn gets(px: &MockProxy) -> Vec<String> {
+        px.requests().into_iter().filter(|r| r.method == "GET").map(|r| r.target).collect()
+    }
+
+    // ---------------------------------------------------------------- system proxy: outbound
+
+    #[tokio::test]
+    async fn auto_refresh_goes_through_the_system_proxy() {
+        assert_eq!(basic("Aladdin", "open sesame"), "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        let px = spawn_proxy().await;
+        let sys = env_proxy(&format!("http://kmuser:pw%3ASEKRITPW@127.0.0.1:{}", px.port));
+        let out = outbound(&[("public.test", &["203.0.113.5"])]);
+        let key = secret();
+
+        // Not resolvable locally (poisoned DNS): the proxy resolves it.
+        let o = run_auto(&sys, &format!("http://provider.test:8080/rotate?key={key}"), &[], &out).await;
+        assert_eq!((o.ok, o.code, o.http_status), (true, None, Some(200)), "{:?}", o.error);
+        assert_eq!(o.route, RouteInfo::system_proxy(&system_proxy::parse_endpoint(&px.shown()).unwrap()));
+        let v = o.to_json();
+        assert_eq!((v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()), (json!("system_proxy"), json!(px.shown()), Value::Null));
+        assert!(v["body"].as_str().unwrap().contains("***"), "{v}");
+        let text = v.to_string();
+        for s in [key.as_str(), "kmuser", "SEKRITPW"] {
+            assert!(!text.contains(s), "{s} in {text}");
+        }
+        let reqs = px.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].target, format!("http://provider.test:8080/rotate?key={key}"), "absolute-form GET");
+        assert_eq!(reqs[0].proxy_auth.as_deref(), Some(basic("kmuser", "pw:SEKRITPW").as_str()), "decoded credentials");
+        assert_eq!((reqs[0].referer.clone(), reqs[0].user_agent.as_deref()), (None, Some(USER_AGENT)));
+        assert_eq!(px.connections(), 2, "the probe, then the request");
+
+        // Resolves to a public address: through the proxy too.
+        let o = run_auto(&sys, &format!("http://public.test:8080/rotate?key={key}"), &[], &out).await;
+        assert_eq!((o.ok, o.route.route), (true, Route::SystemProxy));
+        // An IP literal: no lookup at all.
+        let o = run_auto(&sys, &format!("http://203.0.113.9:8080/fail?key={key}"), &[], &out).await;
+        assert_eq!((o.code, o.http_status, o.route.route), (Some(RefreshCode::HttpStatus), Some(500), Route::SystemProxy));
+        assert_eq!(o.body.as_deref(), Some("internal error for key ***"));
+        assert_eq!(gets(&px).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn redirects_through_the_system_proxy_are_followed_manually() {
+        let px = spawn_proxy().await;
+        px.engine_port.store(47001, Ordering::SeqCst);
+        let sys = env_proxy(&format!("127.0.0.1:{}", px.port));
+        let (mock, base) = spawn_mock(0).await;
+        let mock_port = u(&base).port().unwrap();
+        *px.lan_hop.lock().unwrap() = format!("http://modem.test:{mock_port}/ok");
+        let out = outbound(&[("rebind.test", &["127.0.0.1"]), ("modem.test", &["192.168.8.1"])]);
+        let key = secret();
+        let origin = "http://203.0.113.9:8080";
+
+        // A relative same-origin hop: requested through the proxy again, no Referer.
+        let o = run_auto(&sys, &format!("{origin}/to-ok?key={key}"), &[47001], &out).await;
+        assert_eq!((o.ok, o.http_status, o.route.route), (true, Some(200), Route::SystemProxy), "{:?}", o.error);
+        assert!(o.body.as_deref().unwrap().contains("key ***"), "{:?}", o.body);
+        assert_eq!(gets(&px), vec![format!("{origin}/to-ok?key={key}"), format!("{origin}/ok?key={key}")]);
+        assert!(px.requests().iter().all(|r| r.referer.is_none()));
+
+        let n = gets(&px).len();
+        let o = run_auto(&sys, &format!("{origin}/loop?key={key}"), &[47001], &out).await;
+        assert_eq!((o.code, o.route.route), (Some(RefreshCode::RedirectBlocked), Route::SystemProxy));
+        assert_eq!(gets(&px).len() - n, 1 + MAX_REDIRECTS, "original + 3 hops, the 4th refused");
+
+        // Refused hops are never requested: the engine's port, an over-long Location, a name that
+        // pre-resolves to loopback.
+        for path in ["/to-engine", "/to-long", "/to-name"] {
+            let n = gets(&px).len();
+            let o = run_auto(&sys, &format!("{origin}{path}?key={key}"), &[47001], &out).await;
+            assert_eq!(o.code, Some(RefreshCode::RedirectBlocked), "{path}");
+            assert_eq!(gets(&px).len() - n, 1, "{path}: only the original request");
+        }
+        // A hop to a name with a public AND a loopback address is refused too: the proxy resolves the name
+        // again and could pick 127.0.0.1. With public addresses only, the hop goes through the proxy.
+        let mixed = outbound(&[("rebind.test", &["203.0.113.5", "127.0.0.1"])]);
+        let n = gets(&px).len();
+        let o = run_auto(&sys, &format!("{origin}/to-name?key={key}"), &[47001], &mixed).await;
+        assert_eq!((o.code, o.route.route), (Some(RefreshCode::RedirectBlocked), Route::SystemProxy));
+        assert_eq!(gets(&px).len() - n, 1, "mixed: only the original request");
+        let public = outbound(&[("rebind.test", &["203.0.113.5", "203.0.113.6"])]);
+        let n = gets(&px).len();
+        let o = run_auto(&sys, &format!("{origin}/to-name?key={key}"), &[47001], &public).await;
+        assert_eq!((o.ok, o.route.route), (true, Route::SystemProxy), "{:?}", o.error);
+        assert_eq!(
+            gets(&px)[n..].to_vec(),
+            vec![format!("{origin}/to-name?key={key}"), format!("http://rebind.test:8080/ok?key={key}")]
+        );
+
+        // A hop to a name that resolves only to LAN addresses goes direct (here: to the loopback mock).
+        let n = gets(&px).len();
+        let o = run_auto(&sys, &format!("{origin}/to-lan?key={key}"), &[47001], &out).await;
+        assert_eq!((o.ok, o.route.route), (true, Route::SystemProxy), "{:?}", o.error);
+        assert_eq!(gets(&px).len() - n, 1, "the LAN hop did not use the proxy");
+        assert_eq!(mock.hits(), 1);
+        assert_eq!(mock.ok_headers.lock().unwrap()[0][0], None, "no Referer on the direct hop either");
+        assert!(o.body.as_deref().unwrap().contains("key ***"), "{:?}", o.body);
+    }
+
+    #[tokio::test]
+    async fn pre_resolution_refuses_loopback_names_before_anything_is_sent() {
+        let px = spawn_proxy().await;
+        let sys = env_proxy(&format!("http://127.0.0.1:{}", px.port));
+        let (mock, base) = spawn_mock(0).await;
+        let mock_port = u(&base).port().unwrap();
+        let out = outbound(&[
+            ("rebind.test", &["127.0.0.1", "::1"]),
+            ("meta.test", &["169.254.169.254"]),
+            // A public address next to a loopback / metadata one: the proxy could resolve it to either.
+            ("mixed.test", &["203.0.113.5", "127.0.0.1"]),
+            ("mixmeta.test", &["169.254.169.254", "203.0.113.5"]),
+            ("lan.test", &["10.0.0.5"]),
+            ("lanloop.test", &["10.0.0.5", "127.0.0.1"]),
+        ]);
+        for name in ["rebind.test", "meta.test", "mixed.test", "mixmeta.test"] {
+            let o = run_auto(&sys, &format!("http://{name}:{mock_port}/rotate?key=x"), &[], &out).await;
+            assert_eq!(o.code, Some(RefreshCode::BlockedAddress), "{name}");
+            assert_eq!(o.error.as_deref(), Some(RefreshCode::BlockedAddress.message()));
+            // Nothing went anywhere: no proxy is reported.
+            assert_eq!(o.route, RouteInfo::direct(None), "{name}");
+            let v = o.to_json();
+            assert_eq!((v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()), (json!("direct"), Value::Null, Value::Null));
+        }
+        assert!(px.requests().is_empty(), "nothing was sent to the proxy: {:?}", px.requests());
+        assert_eq!(mock.hits(), 0);
+        // Only LAN addresses (a loopback one beside them is GuardedResolver's to drop): direct (`bypassed`),
+        // the proxy is neither used nor probed.
+        let conns = px.connections();
+        for name in ["lan.test", "lanloop.test"] {
+            let o = run_auto(&sys, &format!("http://{name}:{mock_port}/rotate?key=x"), &[], &out).await;
+            assert_eq!((o.ok, o.route.clone()), (true, RouteInfo::direct(Some(RouteNote::Bypassed))), "{name}: {:?}", o.error);
+        }
+        assert_eq!((mock.hits(), px.requests().len(), px.connections()), (2, 0, conns));
+
+        // With the proxy unreachable such a name goes direct like any other link, where the guarded resolver
+        // refuses it (nothing is sent either).
+        let dead = env_proxy(&format!("127.0.0.1:{}", closed_port()));
+        let table: &[(&str, &[&str])] = &[("rebind.test", &["127.0.0.1"])];
+        let mut guarded = outbound(table);
+        guarded.direct_resolver = Arc::new(GuardedTable(name_table(table)));
+        let o = run_auto(&dead, &format!("http://rebind.test:{mock_port}/rotate?key=x"), &[], &guarded).await;
+        assert_eq!((o.code, o.route), (Some(RefreshCode::BlockedAddress), RouteInfo::direct(Some(RouteNote::Unreachable))));
+        assert_eq!(mock.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn bypassed_links_never_wait_for_the_system_proxy() {
+        let (mock, base) = spawn_mock(0).await;
+        let mock_port = u(&base).port().unwrap();
+        let out = outbound(&[("lan.test", &["192.168.8.1"])]);
+        let links = [
+            format!("{base}/rotate?key=x"),
+            format!("http://localhost:{mock_port}/rotate?key=x"),
+            format!("http://lan.test:{mock_port}/rotate?key=x"),
+        ];
+        let px = spawn_proxy().await;
+        // Clash closed with its flag left on (a closed loopback port takes ~2 s to refuse on Windows), a proxy
+        // on a running profile's port, a live proxy: the link never waits for, or reports on, any of them.
+        let dead = env_proxy(&format!("127.0.0.1:{}", closed_port()));
+        let live = env_proxy(&px.shown());
+        for (sys, blocked) in [(&dead, &[][..]), (&live, &[px.port][..]), (&live, &[][..])] {
+            for link in &links {
+                let t0 = Instant::now();
+                let o = run_auto(sys, link, blocked, &out).await;
+                assert_eq!((o.ok, o.route.clone()), (true, RouteInfo::direct(Some(RouteNote::Bypassed))), "{link}: {:?}", o.error);
+                assert!(t0.elapsed() < PROBE_TIMEOUT, "{link}: {:?}", t0.elapsed());
+            }
+        }
+        assert_eq!((px.connections(), mock.hits()), (0, 9), "the proxy was never probed");
+    }
+
+    /// Answers after the delay (`None`: never).
+    struct SlowLookup(Option<Duration>, Vec<IpAddr>);
+
+    impl Lookup for SlowLookup {
+        fn lookup(&self, _host: &str) -> LookupFuture {
+            let (delay, ips) = (self.0, self.1.clone());
+            Box::pin(async move {
+                match delay {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+                ips
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_probe_budget_covers_the_proxy_name_lookup() {
+        let budget = Duration::from_millis(800);
+        let slack = Duration::from_millis(400);
+        let none = HashSet::new();
+        let localhost = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let dead = system_proxy::parse_endpoint(&format!("proxy.test:{}", closed_port())).unwrap();
+        // The lookup never answers: unreachable once the budget is spent.
+        let t0 = Instant::now();
+        let r = prepare_proxy(&dead, &none, &SlowLookup(None, vec![]), budget).await;
+        assert!(matches!(r, Err(RouteNote::Unreachable)), "{r:?}");
+        assert!(t0.elapsed() < budget + slack, "{:?}", t0.elapsed());
+        // A slow lookup, then a dead address: the connection attempt only gets what is left of the budget
+        // (before: a fresh budget after the lookup, up to twice as long).
+        let t0 = Instant::now();
+        let r = prepare_proxy(&dead, &none, &SlowLookup(Some(Duration::from_millis(600)), localhost.clone()), budget).await;
+        assert!(matches!(r, Err(RouteNote::Unreachable)), "{r:?}");
+        assert!(t0.elapsed() < budget + slack, "{:?}", t0.elapsed());
+        // A slow lookup, then a live proxy within the budget: used, pinned to the probed address.
+        let px = spawn_proxy().await;
+        let live = system_proxy::parse_endpoint(&format!("proxy.test:{}", px.port)).unwrap();
+        let r = prepare_proxy(&live, &none, &SlowLookup(Some(Duration::from_millis(300)), localhost), budget).await;
+        assert_eq!(r.map(|p| p.addr).ok(), Some(SocketAddr::from((Ipv4Addr::LOCALHOST, px.port))));
+    }
+
+    #[tokio::test]
+    async fn unreachable_system_proxy_falls_back_to_direct_once() {
+        let (mock, base) = spawn_mock(0).await;
+        let mock_port = u(&base).port().unwrap();
+        let sys = env_proxy(&format!("http://127.0.0.1:{}", closed_port()));
+        // A name resolving to a public address (the direct client reaches the loopback mock, see `outbound`).
+        let out = outbound(&[("public.test", &["203.0.113.5"])]);
+        let t0 = Instant::now();
+        let o = run_auto(&sys, &format!("http://public.test:{mock_port}/rotate?key=x"), &[], &out).await;
+        assert_eq!((o.ok, o.route.clone()), (true, RouteInfo::direct(Some(RouteNote::Unreachable))), "{:?}", o.error);
+        assert_eq!(mock.hits(), 1, "the provider is called exactly once");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        // Not resolvable locally: the same.
+        let o = run_auto(&sys, &format!("http://provider.test:{mock_port}/rotate?key=x"), &[], &out).await;
+        assert_eq!((o.ok, o.route.note), (true, Some(RouteNote::Unreachable)), "{:?}", o.error);
+        assert_eq!(mock.hits(), 2);
+        // A refused proxy (on a running profile's port): direct as well, never probed.
+        let px = spawn_proxy().await;
+        let o = run_auto(&env_proxy(&px.shown()), &format!("http://public.test:{mock_port}/rotate?key=x"), &[px.port], &out).await;
+        assert_eq!((o.ok, o.route.clone()), (true, RouteInfo::direct(Some(RouteNote::Refused))), "{:?}", o.error);
+        assert_eq!((mock.hits(), px.connections()), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn refused_system_proxy_addresses_are_never_contacted() {
+        let px = spawn_proxy().await;
+        let url = u("https://provider.example/rotate");
+        let plan = |sys: SystemProxyConfig, blocked: &[u16], table: &[(&str, &[&str])]| {
+            let blocked: HashSet<u16> = blocked.iter().copied().collect();
+            let url = url.clone();
+            let out = outbound(table);
+            async move { plan_auto(&sys, &url, &blocked, &out).await }
+        };
+        let is = |p: Plan, note: RouteNote| matches!(p, Plan::Direct(Some(n)) if n == note);
+        // The engine's port / a running profile's port on loopback.
+        assert!(is(plan(env_proxy(&px.shown()), &[px.port], &[]).await, RouteNote::Refused));
+        assert!(is(plan(env_proxy(&format!("localhost:{}", px.port)), &[px.port], &[]).await, RouteNote::Refused));
+        assert_eq!(px.connections(), 0, "a refused proxy is not even probed");
+        for bad in ["0.0.0.0:7890", "169.254.169.254:80", "[fe80::1]:7890", "224.0.0.1:7890", "100.100.100.200:80"] {
+            assert!(is(plan(env_proxy(bad), &[], &[]).await, RouteNote::Refused), "{bad}");
+        }
+        // A named proxy: refused when ANY of its addresses is, unreachable when it resolves to nothing.
+        let named = env_proxy(&format!("proxy.test:{}", px.port));
+        assert!(is(plan(named.clone(), &[], &[("proxy.test", &["169.254.169.254", "127.0.0.1"])]).await, RouteNote::Refused));
+        assert!(is(plan(named.clone(), &[], &[]).await, RouteNote::Unreachable));
+        match plan(named, &[], &[("proxy.test", &["127.0.0.1"])]).await {
+            Plan::Proxy(p) => assert_eq!(p.addr, SocketAddr::from((Ipv4Addr::LOCALHOST, px.port))),
+            other => panic!("{other:?}"),
+        }
+        match plan(env_proxy(&format!("localhost:{}", px.port)), &[], &[]).await {
+            Plan::Proxy(p) => assert_eq!(p.endpoint.display(), format!("localhost:{}", px.port)),
+            other => panic!("{other:?}"),
+        }
+        assert!(px.requests().is_empty(), "plans never send a request");
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_is_told_apart_from_connect() {
+        let px = spawn_proxy().await;
+        let sys = env_proxy(&format!("http://127.0.0.1:{}", px.port));
+        let out = outbound(&[]);
+        let https = "https://203.0.113.9:8443/rotate?key=x";
+        for (mode, code) in [
+            (ConnectMode::Refuse502, RefreshCode::ProxyConnect),
+            (ConnectMode::CloseAtOnce, RefreshCode::ProxyConnect),
+            // The tunnel stood; the TLS handshake with the "provider" failed: as on the direct path.
+            (ConnectMode::EstablishThenClose, RefreshCode::Connect),
+        ] {
+            *px.connect_mode.lock().unwrap() = mode;
+            let o = run_auto(&sys, https, &[], &out).await;
+            assert_eq!((o.code, o.http_status, o.route.route), (Some(code), None, Route::SystemProxy), "{mode:?}");
+            assert_eq!(o.error.as_deref(), Some(code.message()), "{mode:?}");
+        }
+        let connects: Vec<String> = px.requests().into_iter().filter(|r| r.method == "CONNECT").map(|r| r.target).collect();
+        assert_eq!(connects, vec!["203.0.113.9:8443".to_string(); 3]);
+        // An http link: the proxy closes the connection without answering.
+        px.drop_gets.store(true, Ordering::SeqCst);
+        let o = run_auto(&sys, "http://203.0.113.9:8080/rotate?key=x", &[], &out).await;
+        assert_eq!((o.code, o.http_status), (Some(RefreshCode::ProxyConnect), None));
+        px.drop_gets.store(false, Ordering::SeqCst);
+        // The proxy wants other credentials: 407 for http (absolute-form) and https (CONNECT) links.
+        *px.require_auth.lock().unwrap() = Some(basic("right", "creds"));
+        let wrong = env_proxy(&format!("http://wrong:creds@127.0.0.1:{}", px.port));
+        let o = run_auto(&wrong, "http://203.0.113.9:8080/rotate?key=x", &[], &out).await;
+        assert_eq!((o.code, o.http_status), (Some(RefreshCode::ProxyConnect), Some(407)));
+        let o = run_auto(&wrong, https, &[], &out).await;
+        assert_eq!((o.code, o.http_status), (Some(RefreshCode::ProxyConnect), None));
+        let right = env_proxy(&format!("http://right:creds@127.0.0.1:{}", px.port));
+        let o = run_auto(&right, "http://203.0.113.9:8080/rotate?key=x", &[], &out).await;
+        assert_eq!((o.ok, o.http_status), (true, Some(200)), "{:?}", o.error);
+    }
+
+    // ---------------------------------------------------------------- system proxy: HTTP
+
+    #[tokio::test]
+    async fn refresh_reports_the_route_on_success_and_failure() {
+        let app = spawn_app("sysproxy").await;
+        let px = spawn_proxy().await;
+        let (mock, base) = spawn_mock(app.port).await;
+        let key = secret();
+        let rot = format!("{base}/rotate?key={key}");
+        let refresh_keys = |v: &Value| {
+            let mut k: Vec<String> = v["refresh"].as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let want_keys = ["body", "code", "elapsedMs", "error", "httpStatus", "ok", "proxy", "route", "routeNote"];
+
+        // Pinned "none": auto goes direct with a note; explicit direct without one.
+        let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0})).await;
+        assert_eq!(refresh_keys(&r.json), want_keys, "{}", r.text);
+        assert_eq!(
+            (r.json["refresh"]["route"].clone(), r.json["refresh"]["proxy"].clone(), r.json["refresh"]["routeNote"].clone()),
+            (json!("direct"), Value::Null, json!("no_system_proxy"))
+        );
+        let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0, "route": "direct"})).await;
+        assert_eq!((r.json["refresh"]["route"].clone(), r.json["refresh"]["routeNote"].clone()), (json!("direct"), Value::Null));
+
+        app.pin_system_proxy(env_proxy(&format!("http://kmuser:SEKRITPW@127.0.0.1:{}", px.port)));
+        // Invalid route values: 400 before anything happens.
+        for bad in [json!("AUTO"), json!("proxy"), json!(1), json!(true), json!({})] {
+            let r = app.refresh(json!({"refreshUrl": rot, "route": bad})).await;
+            assert_eq!((r.status, r.json["code"].clone()), (400, json!("invalid_body")), "{bad}: {}", r.text);
+            assert_eq!(r.json["error"], json!("Invalid route (must be \"auto\" or \"direct\")"));
+            assert_eq!(r.cache_control.as_deref(), Some("no-store"));
+        }
+        assert_eq!(px.connections(), 0);
+        // `route: "direct"`: the proxy is not even probed.
+        let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0, "route": "direct"})).await;
+        assert_eq!((r.json["refresh"]["ok"].clone(), r.json["refresh"]["route"].clone()), (json!(true), json!("direct")));
+        assert_eq!((r.json["refresh"]["proxy"].clone(), r.json["refresh"]["routeNote"].clone()), (Value::Null, Value::Null));
+        assert_eq!(px.connections(), 0);
+        // A loopback link with auto: bypassed before the proxy is even probed.
+        let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0, "route": null})).await;
+        assert_eq!((r.json["refresh"]["route"].clone(), r.json["refresh"]["routeNote"].clone()), (json!("direct"), json!("bypassed")));
+        assert_eq!((px.connections(), px.requests().len(), mock.hits()), (0, 0, 4));
+
+        // Through the proxy: success ...
+        let e0 = app.epoch();
+        let r = app
+            .refresh(json!({"refreshUrl": format!("http://203.0.113.9:8080/rotate?key={key}"), "checkIp": false, "settleMs": 0}))
+            .await;
+        let v = &r.json["refresh"];
+        assert_eq!((r.status, v["ok"].clone(), v["httpStatus"].clone()), (200, json!(true), json!(200)), "{}", r.text);
+        assert_eq!((v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()), (json!("system_proxy"), json!(px.shown()), Value::Null));
+        assert_eq!(refresh_keys(&r.json), want_keys);
+        assert_eq!(app.epoch(), e0 + 2, "the refresh window opens and closes as on the direct path");
+        no_secret(&r, &key);
+        assert!(!r.text.contains("SEKRITPW") && !r.text.contains("kmuser"), "{}", r.text);
+        // ... and failure (same fields).
+        let r = app.refresh(json!({"refreshUrl": format!("http://203.0.113.9:8080/fail?key={key}"), "settleMs": 0})).await;
+        let v = &r.json["refresh"];
+        assert_eq!((v["code"].clone(), v["httpStatus"].clone(), v["body"].clone()), (json!("http_status"), json!(500), json!("internal error for key ***")));
+        assert_eq!((v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()), (json!("system_proxy"), json!(px.shown()), Value::Null));
+        assert_eq!(r.json["testSkipped"], json!("refresh_failed"));
+        no_secret(&r, &key);
+        *px.connect_mode.lock().unwrap() = ConnectMode::Refuse502;
+        let r = app.refresh(json!({"refreshUrl": format!("https://203.0.113.9:8443/rotate?key={key}"), "settleMs": 0})).await;
+        let v = &r.json["refresh"];
+        assert_eq!((v["code"].clone(), v["error"].clone()), (json!("proxy_connect"), json!("Could not connect through the system proxy")));
+        assert_eq!((v["route"].clone(), v["httpStatus"].clone()), (json!("system_proxy"), Value::Null));
+        assert_eq!(gets(&px).len(), 2);
+
+        // A name with a loopback address next to a public one, the proxy usable: refused before anything is
+        // sent, and no proxy is reported (nothing went anywhere). The pinned name table stands in for DNS
+        // and lets a direct call to a name reach the loopback mock.
+        let mock_port = u(&base).port().unwrap();
+        app.pin_names(&[("provider.test", &["203.0.113.5"]), ("mixed.test", &["203.0.113.5", "127.0.0.1"])]);
+        let n = px.requests().len();
+        let r = app.refresh(json!({"refreshUrl": format!("http://mixed.test:{mock_port}/rotate?key={key}"), "settleMs": 0})).await;
+        let v = &r.json["refresh"];
+        assert_eq!(
+            (v["code"].clone(), v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()),
+            (json!("blocked_address"), json!("direct"), Value::Null, Value::Null),
+            "{}",
+            r.text
+        );
+        assert_eq!(refresh_keys(&r.json), want_keys);
+        assert_eq!(px.requests().len(), n);
+        no_secret(&r, &key);
+
+        // Proxy unreachable / refused: a link that would use it goes direct with the note; a loopback link
+        // is bypassed (no probe, no proxy note).
+        let named = format!("http://provider.test:{mock_port}/rotate?key={key}");
+        let hits = mock.hits();
+        for (proxy, note) in [
+            (format!("127.0.0.1:{}", closed_port()), "system_proxy_unreachable"),
+            (format!("127.0.0.1:{}", app.port), "system_proxy_refused"),
+        ] {
+            app.pin_system_proxy(env_proxy(&proxy));
+            let r = app.refresh(json!({"refreshUrl": named, "checkIp": false, "settleMs": 0})).await;
+            let v = &r.json["refresh"];
+            assert_eq!(
+                (v["ok"].clone(), v["route"].clone(), v["proxy"].clone(), v["routeNote"].clone()),
+                (json!(true), json!("direct"), Value::Null, json!(note)),
+                "{}",
+                r.text
+            );
+            let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0})).await;
+            assert_eq!(r.json["refresh"]["routeNote"], json!("bypassed"), "{note}");
+        }
+        assert_eq!(mock.hits(), hits + 4, "every refresh called the provider exactly once");
+        app.pin_system_proxy(env_proxy("socks5://127.0.0.1:1080"));
+        let r = app.refresh(json!({"refreshUrl": rot, "checkIp": false, "settleMs": 0})).await;
+        assert_eq!(r.json["refresh"]["routeNote"], json!("system_proxy_unsupported"));
+        app.stop();
+    }
+
+    #[tokio::test]
+    async fn system_proxy_status_endpoint() {
+        const PATH: &str = "/api/tools/system-proxy";
+        let app = spawn_app("spstatus").await;
+        // Normal /api auth: a tokenless same-user script may read it (unlike refresh-proxy).
+        let r = app.send(M::GET, PATH, false, &[], None).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        assert_eq!(
+            r.json,
+            json!({"source": "none", "enabled": false, "server": null, "pac": false, "supported": false, "bypass": []})
+        );
+        assert_eq!(r.cache_control.as_deref(), Some("no-store"));
+        let r = app.send(M::GET, PATH, true, &[("Origin", "http://evil.example")], None).await;
+        assert_eq!(r.status, 403, "{}", r.text);
+        let r = app.send(M::POST, PATH, true, &[], None).await;
+        assert_eq!(r.status, 405);
+
+        app.pin_system_proxy(env_proxy("http://kmuser:SEKRITPW@127.0.0.1:7890"));
+        let r = app.send(M::GET, PATH, true, &[], None).await;
+        assert_eq!(
+            r.json,
+            json!({"source": "env", "enabled": true, "server": "127.0.0.1:7890", "pac": false, "supported": true, "bypass": []})
+        );
+        assert!(!r.text.contains("SEKRITPW") && !r.text.contains("kmuser"), "{}", r.text);
+        app.pin_system_proxy(SystemProxyConfig::from_registry(
+            Some(0),
+            Some("127.0.0.1:7890"),
+            Some("localhost;<local>"),
+            Some("http://127.0.0.1:33331/pac"),
+        ));
+        let r = app.send(M::GET, PATH, true, &[], None).await;
+        assert_eq!(
+            r.json,
+            json!({"source": "registry", "enabled": false, "server": null, "pac": true, "supported": false,
+                   "bypass": ["localhost", "<local>"]})
+        );
+        let r = app.send(M::GET, "/api/health", true, &[], None).await;
+        assert_eq!((r.json["proxyRefresh"].clone(), r.json["proxyRefreshSystemProxy"].clone()), (json!(true), json!(true)));
         app.stop();
     }
 }

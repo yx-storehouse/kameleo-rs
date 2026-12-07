@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-core"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-desktop"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-proxy"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2510,11 +2510,12 @@ dependencies = [
 
 [[package]]
 name = "kameleo-server"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "hyper-util",
  "kameleo-core",
  "kameleo-proxy",
  "mime_guess",
@@ -2526,6 +2527,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",

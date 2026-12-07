@@ -11,6 +11,11 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 futures-util.workspace = true
+# Only to name hyper-util's CONNECT-tunnel error (`proxy_refresh::TunnelError`), so a refresh through the
+# system proxy can tell a failed tunnel (`proxy_connect`) from a failed TLS connection to the provider.
+# The very versions and features reqwest already builds: no new crate is compiled.
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
+tower-service = "0.3"
 mime_guess.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
@@ -27,7 +32,9 @@ kameleo-core = { path = "../kameleo-core" }
 kameleo-proxy = { path = "../kameleo-proxy" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+# Win32_System_Registry: read-only HKCU `Internet Settings` (the system proxy, proxy_refresh/system_proxy.rs);
+# already compiled for kameleo-core.
+windows-sys = { workspace = true, features = ["Win32_System_Registry"] }
 
 [dev-dependencies]
 # Tests seed legacy rows (e.g. a pre-reservation profile id "trash") directly in the store DB.
