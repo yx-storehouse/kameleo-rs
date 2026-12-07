@@ -3883,7 +3883,9 @@
   // How the engine reached the rotation URL (engines with proxyRefreshSystemProxy, 2.1.4+: refresh
   // route / proxy / routeNote, on success and failure), as one plain line (rotateRouteText).
   const ROUTE_NOTE_ZH = Object.freeze(Object.assign(Object.create(null), {
-    no_system_proxy: "直连（未开启系统代理）",
+    // also: a system proxy is on but has no entry for the link's scheme (only http=, an https link).
+    // At most 24 characters: one line in a list toast (the most common refresh result).
+    no_system_proxy: "直连（系统代理未开启，或没有适用于此链接的条目）",
     system_proxy_unsupported: "直连（系统代理不是 HTTP 代理或为 PAC，暂不支持）",
     bypassed: "直连（本机 / 局域网地址或系统代理例外，不走代理）",
     system_proxy_refused: "直连（系统代理地址指向本程序或窗口端口，已忽略）",
@@ -3973,13 +3975,13 @@
   }
 
   // The route line of a refresh result (refresh = the engine's refresh object): 经系统代理 <host:port>,
-  // or 直连（why） when 跟随系统代理 went direct. "" for an older engine, for the user's own 直连 (no
-  // note: nothing to explain) and for blocked_address / redirect_blocked (refused before anything was
-  // sent, whatever route the answer names).
+  // or 直连（why） when 跟随系统代理 went direct. "" for an older engine and for an answer with route
+  // direct and no note: the user's own 直连 (nothing to explain), or a link refused by the engine's
+  // local pre-check before anything was sent (blocked_address). A hop refused AFTER the request went
+  // through the system proxy (redirect_blocked / blocked_address with route system_proxy) does name
+  // the proxy, and the failure then gets the 直连 hint (runProxyRotate).
   function rotateRouteText(rf) {
     if (!cap("proxyRefreshSystemProxy") || !rf || typeof rf.route !== "string") return "";
-    const code = asStr(rf.code);
-    if (code === "blocked_address" || code === "redirect_blocked") return "";
     if (rf.route === "system_proxy") {
       const px = plainHostPort(rf.proxy);
       return px ? `经系统代理 ${px}` : "经系统代理";
@@ -6538,7 +6540,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       return `当前系统代理：${server}${sp.source === "env" ? "（来自环境变量 KAMELEO_SYSTEM_PROXY）" : ""}`;
     }
     if (sp.pac === true) return "系统代理使用 PAC 自动配置，暂不支持，刷新时将直连";
-    if (sp.enabled) return "系统代理不是 HTTP 代理（如 SOCKS），暂不支持，刷新时将直连";
+    if (sp.enabled) return "系统代理没有可用的 HTTP 代理条目（例如只配置了 SOCKS），刷新时将直连";
     return "未开启系统代理，刷新时直连";
   }
   function renderSysProxyLine() {
