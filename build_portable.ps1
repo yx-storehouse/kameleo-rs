@@ -35,9 +35,15 @@ function Sync-UsageReadme {
         [string]$DstPath,
         [string]$Version
     )
-    if (-not (Test-Path $SrcPath)) { return }
+    if (-not (Test-Path -LiteralPath $SrcPath)) { return }
+    $srcFull = (Resolve-Path -LiteralPath $SrcPath).ProviderPath
+    $dstFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DstPath)
+    $rawBytes = [System.IO.File]::ReadAllBytes($srcFull)
+    $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+    $hasSingleBom = $hasBom -and -not ($rawBytes.Length -ge 6 -and $rawBytes[3] -eq 0xEF -and $rawBytes[4] -eq 0xBB -and $rawBytes[5] -eq 0xBF)
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    $text = [System.IO.File]::ReadAllText($SrcPath, $utf8NoBom)
+    $utf8Bom = [System.Text.UTF8Encoding]::new($true)
+    $text = $utf8NoBom.GetString($rawBytes).TrimStart([char]0xFEFF)
     $primaryPat = '(?m)(Kameleo[^\r\n]*?离线便携版\s+)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
     $fallbackPat = '(?m)^(\s*Kameleo[^\r\n]*?\s)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
     if ([regex]::IsMatch($text, $primaryPat)) {
@@ -46,8 +52,10 @@ function Sync-UsageReadme {
         # Use the instance Replace(input, replacement, count) overload (static Replace's 4th arg is RegexOptions!).
         $stamped = ([regex]$fallbackPat).Replace($text, "`${1}v$Version", 1)
     }
-    $dstFull = [System.IO.Path]::GetFullPath($DstPath)
-    [System.IO.File]::WriteAllText($dstFull, $stamped, $utf8NoBom)
+    $samePath = $srcFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $samePath -or -not (Test-Path $dstFull) -or $stamped -ne $text -or -not $hasSingleBom) {
+        [System.IO.File]::WriteAllText($dstFull, $stamped, $utf8Bom)
+    }
 }
 
 Write-Host "=== [1/3] 编译纯 Rust Release 工作区 v$workspaceVersion（静态 CRT，零 VCRUNTIME140.dll 依赖）===" -ForegroundColor Cyan
