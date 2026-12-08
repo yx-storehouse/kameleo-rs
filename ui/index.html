@@ -149,6 +149,7 @@
           <button class="nav-item" id="btn-nav-settings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             <span class="nav-label">系统设置</span>
+            <span class="upd-nav-dot hidden" id="nav-update-dot" aria-hidden="true"></span>
           </button>
           <button class="nav-item" id="btn-nav-shortcuts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
@@ -1238,6 +1239,100 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
               <button type="button" class="btn ghost" id="btn-sys-proxy-recheck">重新检测</button>
             </div>
             <div class="field-help">跟随系统代理：开着 Clash、v2rayN 等的系统代理时经它访问代理商的刷新链接，没开就直连。代理商要求 IP 白名单时请选「直连」。</div>
+          </div>
+          <!-- 在线更新 (Modular Online Updater, engine 2.2.0+, health.updater; graceful degrade on older engines) -->
+          <div class="sec-card" id="set-updater-card">
+            <div class="sec-title">
+              <span>在线更新</span>
+              <span class="chip muted hidden" id="upd-sig-badge"></span>
+            </div>
+            <div class="warn-box info hidden" id="upd-degraded-msg" role="status">
+              <svg class="wb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              <span class="wb-txt">当前引擎版本不支持在线更新</span>
+            </div>
+            <div class="warn-box info upd-restart-banner hidden" id="upd-restart-banner" role="status">
+              <svg class="wb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <div class="wb-txt">
+                <div class="upd-restart-title" id="upd-restart-title">主程序 / 引擎已更新就绪，重启后生效</div>
+                <div class="upd-restart-sub hidden" id="upd-restart-sub"></div>
+              </div>
+              <button type="button" class="btn primary xs" id="btn-upd-restart">立即重启</button>
+            </div>
+            <div class="upd-controls" id="upd-controls-wrap">
+              <div class="field">
+                <label for="upd-manifest-url">更新源 URL</label>
+                <input type="url" id="upd-manifest-url" class="input mono" autocomplete="off" spellcheck="false" placeholder="https://example.com/feed/manifest.json（清空即保持完全离线）" />
+              </div>
+              <div class="f-grid-2 upd-grid-2">
+                <div class="field">
+                  <label for="upd-token">访问令牌（Bearer Token）</label>
+                  <div class="upd-token-row">
+                    <input type="password" id="upd-token" class="input mono" autocomplete="off" spellcheck="false" placeholder="可选，用于私有更新源认证" />
+                    <button type="button" class="btn sm hidden" id="btn-upd-clear-token">清除令牌</button>
+                  </div>
+                  <div class="field-help" id="upd-token-hint">未配置访问令牌（仅私有更新源需要）</div>
+                </div>
+                <div class="field">
+                  <label for="upd-pubkey">Ed25519 公钥（可选）</label>
+                  <input type="text" id="upd-pubkey" class="input mono" autocomplete="off" spellcheck="false" placeholder="64 位十六进制或 Base64" />
+                  <div class="field-help">填写后会强制校验 manifest.json.sig 签名</div>
+                </div>
+              </div>
+              <div class="field">
+                <label>下载路线</label>
+                <div class="radio-cards" id="upd-route" role="group" aria-label="在线更新下载路线">
+                  <button type="button" class="radio-card active" data-upd-route="auto" aria-pressed="true"><span class="radio-ring"></span>跟随系统代理</button>
+                  <button type="button" class="radio-card" data-upd-route="direct" aria-pressed="false"><span class="radio-ring"></span>直连</button>
+                </div>
+              </div>
+              <div class="checks upd-checks">
+                <label class="chk"><input type="checkbox" id="upd-allow-http" /> 允许 HTTP 明文源</label>
+                <label class="chk"><input type="checkbox" id="upd-auto-check" /> 启动时自动检查更新</label>
+              </div>
+              <div class="warn-box hidden" id="upd-http-warn" role="alert">
+                <svg class="wb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <span class="wb-txt">非 HTTPS 连接可能被窃听或篡改，建议仅用于本机 / 局域网并配合 Ed25519 公钥。</span>
+              </div>
+              <div class="upd-actions-row">
+                <button type="button" class="btn sm" id="btn-upd-save">保存配置</button>
+                <button type="button" class="btn primary sm" id="btn-upd-check">检查更新</button>
+                <span class="upd-route-info" id="upd-route-info" aria-live="polite"></span>
+              </div>
+            </div>
+            <div class="upd-progress-box hidden" id="upd-progress-box" aria-live="polite">
+              <div class="upd-prog-head">
+                <div class="upd-prog-title">
+                  <strong id="upd-prog-comp">—</strong>
+                  <span class="chip upd-chip-brand" id="upd-prog-phase">准备中</span>
+                </div>
+                <button type="button" class="btn xs danger" id="btn-upd-cancel">取消</button>
+              </div>
+              <div class="upd-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="upd-prog-bar">
+                <div class="upd-prog-fill" id="upd-prog-fill"></div>
+              </div>
+              <div class="upd-prog-meta">
+                <span id="upd-prog-bytes">0 MB / —</span>
+                <span id="upd-prog-pct">0%</span>
+              </div>
+              <div class="field-help hidden" id="upd-prog-route"></div>
+            </div>
+            <div class="warn-box err hidden" id="upd-err-box" role="alert">
+              <svg class="wb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+              <span class="wb-txt" id="upd-err-text"></span>
+            </div>
+            <div class="upd-summary hidden" id="upd-summary"></div>
+            <div class="upd-rollback-strip hidden" id="upd-rollback-strip"></div>
+            <div class="upd-comp-wrap hidden" id="upd-comp-wrap">
+              <div class="upd-comp-head" aria-hidden="true">
+                <span>组件</span>
+                <span>当前 / 最新</span>
+                <span class="upd-col-size">大小</span>
+                <span>状态</span>
+                <span class="upd-col-act">操作</span>
+              </div>
+              <div class="upd-comp-list" id="upd-comp-list"></div>
+            </div>
+            <div class="field-help" id="upd-idle-hint">默认未配置更新源，保持完全离线；自动检查仅在已配置更新源时生效。</div>
           </div>
         </div>
         <div class="fpane" data-spane="shortcuts">

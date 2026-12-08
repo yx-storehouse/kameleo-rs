@@ -85,6 +85,32 @@
     rotatingProxy: new Set(), // rotKey()s with a 刷新代理 IP in flight: one per window / pool entry
     sysProxySeq: 0, // 系统设置 › 刷新代理 IP status reads: only the newest one of an opening shows
     sysProxy: { loading: false, data: null }, // its last answer (null: failed / none yet)
+    updater: {
+      config: null, // masked GET/PUT /api/update/config answer (NEVER holds Bearer token)
+      configDirty: false,
+      configSeq: 0,
+      wasSupported: false,
+      saving: false,
+      checking: false,
+      clearingToken: false,
+      check: null, // last successful POST /api/update/check response
+      checkAt: 0,
+      error: "",
+      lastErrRoute: "",
+      status: null, // last GET /api/update/status response
+      statusAt: 0,
+      pollTimer: 0,
+      pollInFlight: false,
+      lastDoneJobId: "",
+      restarting: false,
+      restartTimer: 0,
+      autoChecked: false,
+      hasAvailable: false,
+      selectedRoute: "auto",
+      applyingComp: "",
+      rollingBackComp: "",
+    },
+    deletingKernelIds: new Set(),
     legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
     legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
@@ -931,6 +957,13 @@
       } else if (el.id === "modal-quick-prefs") {
         // No typed password / refresh URL (or a full string holding them) stays in a closed dialog.
         $$("#qp-proxy-pw, #qp-proxy-refresh, #qp-proxy").forEach((f) => { f.value = ""; });
+      } else if (el.id === "modal-health") {
+        // Never leave a typed updater Bearer token inside a closed settings dialog.
+        const tok = $("#upd-token");
+        if (tok) { tok.value = ""; tok.type = "password"; }
+        state.updater.configDirty = false;
+        state.updater.configSeq++;
+        if (!state.updater.status?.active) stopUpdaterPoll();
       }
     }
   }
@@ -1818,8 +1851,12 @@
       // Health came with this refresh: an open edit-proxy drawer follows the engine's flags (a
       // reconnect to an older / newer build hides / shows 刷新代理 IP).
       if ($("#drawer-edit-proxy")?.classList.contains("open")) syncEpRotateBtn();
-      // The same for open settings: the 刷新代理 IP card follows proxyRefreshSystemProxy.
-      if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard();
+      // The same for open settings: the 刷新代理 IP and 在线更新 cards follow engine flags.
+      if ($("#modal-health")?.classList.contains("open")) {
+        syncRefreshRouteCard();
+        syncUpdaterCard(false);
+      }
+      if (cap("updater") && !state.updater.autoChecked) maybeAutoCheckUpdates();
       updateRefreshTips();
       if (!silent) toast("列表与引擎状态已刷新");
     } catch (e) {
@@ -6377,10 +6414,65 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     }
   }
 
+  function normKernelPath(p) {
+    return asStr(p).trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+/g, "/").toLowerCase();
+  }
+
+  function kernelIdFromPath(normPath) {
+    if (!normPath) return "";
+    const parts = normPath.split("/").filter(Boolean);
+    if (parts.length >= 3 && parts[parts.length - 2] === "browser") return parts[parts.length - 3];
+    const ki = parts.lastIndexOf("kernels");
+    if (ki >= 0 && ki + 1 < parts.length) return parts[ki + 1];
+    return "";
+  }
+
   function renderKernelsView() {
+    const canDelete = cap("updater");
+    const engCounts = Object.create(null);
+    const inUseIds = new Set();
+    const inUsePaths = new Set();
+    if (canDelete) {
+      state.kernels.forEach((k) => {
+        const eng = asLow(k?.engine) === "junglefox" ? "junglefox" : "chroma";
+        engCounts[eng] = (engCounts[eng] || 0) + 1;
+      });
+      state.profiles.forEach((p) => {
+        const st = asLow(p?.status?.state);
+        if (st === "running" || st === "starting" || st === "stopping") {
+          const usedId = asLow(p.status.kernelId);
+          if (usedId) inUseIds.add(usedId);
+          const kp = normKernelPath(p.status.kernelPath);
+          if (kp) {
+            inUsePaths.add(kp);
+            const derived = kernelIdFromPath(kp);
+            if (derived) inUseIds.add(derived);
+          }
+        }
+      });
+    }
     $("#kernels-grid").innerHTML = state.kernels.map((k) => {
       const jf = asLow(k.engine) === "junglefox";
+      const eng = jf ? "junglefox" : "chroma";
       const label = jf ? "Junglefox" : "Chroma";
+      const kid = asStr(k.id).trim();
+      const kExeNorm = normKernelPath(k.exePath);
+      let footHtml = "";
+      if (canDelete && kid) {
+        const isSole = (engCounts[eng] || 0) <= 1;
+        const isInUse = inUseIds.has(kid.toLowerCase()) || (Boolean(kExeNorm) && inUsePaths.has(kExeNorm));
+        const isBusy = state.deletingKernelIds.has(kid);
+        const disabled = isSole || isInUse || isBusy;
+        const tip = isBusy ? "正在删除内核…"
+          : isSole ? "至少保留一个同类型内核"
+          : isInUse ? "有运行中窗口正在使用此内核"
+          : "删除此旧内核目录以释放磁盘空间";
+        footHtml = `
+          <div class="card-actions kern-actions">
+            <span class="kern-id mono truncate" title="${esc(kid)}">${esc(kid)}</span>
+            <button type="button" class="btn xs danger" data-del-kernel="${esc(kid)}"${disabled ? " disabled" : ""} title="${esc(tip)}" aria-label="删除内核 ${esc(kid)}">${isBusy ? "删除中…" : "删除"}</button>
+          </div>`;
+      }
       return `
         <div class="s-card">
           <div class="card-head">
@@ -6388,7 +6480,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
             <span class="chip ok">${esc(asStr(k.sizeMb, "0"))} MB</span>
           </div>
           <div class="card-desc">完整版本：${esc(asStr(k.fullVersion, "-"))} · 引擎：${jf ? "Firefox (Juggler)" : "Chromium (CDP)"}</div>
-          <div class="card-mono kern-path">${esc(asStr(k.exePath)).replace(/([\\/])/g, "$1<wbr>")}</div>
+          <div class="card-mono kern-path">${esc(asStr(k.exePath)).replace(/([\\/])/g, "$1<wbr>")}</div>${footHtml}
         </div>`;
     }).join("") || `<div class="empty-state page-empty">未扫描到 Chroma / Junglefox 内核，请确认程序同级 kernels/ 目录完整或导入 .7z 安装包。</div>`;
   }
@@ -6520,9 +6612,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $$("#modal-health .fpane").forEach((p) => p.classList.toggle("active", p.dataset.spane === tab));
     openMask("#modal-health");
     syncRefreshRouteCard(true);
+    syncUpdaterCard(true);
     // The flags are otherwise as fresh as the last list refresh (up to 5 s): an engine swapped since
-    // shows / hides the 刷新代理 IP card by its own answer. A failed read keeps the card as it is.
-    A.getHealth().then(() => { if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard(); }).catch(() => {});
+    // shows / hides / degrades the 刷新代理 IP & 在线更新 cards by its own answer.
+    A.getHealth().then(() => {
+      if ($("#modal-health")?.classList.contains("open")) {
+        syncRefreshRouteCard();
+        syncUpdaterCard(false);
+      }
+    }).catch(() => {});
   }
 
   // 系统设置 › 刷新代理 IP (engines with proxyRefreshSystemProxy, 2.1.4+; hidden for an older one):
@@ -6606,6 +6704,1132 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     });
     if (load || !shown) loadSysProxyStatus();
     else renderSysProxyLine();
+  }
+
+  // ---- 系统设置 › 在线更新 (Modular Online Updater, engine 2.2.0+, health.updater) ----
+  const UPDATER_COMPONENTS = Object.freeze([
+    Object.freeze({ key: "app", label: "Kameleo 桌面程序", code: "app", canRollback: true }),
+    Object.freeze({ key: "engine", label: "独立无头引擎", code: "engine", canRollback: true }),
+    Object.freeze({ key: "cdb", label: "c.db 指纹硬件库", code: "cdb", canRollback: true }),
+    Object.freeze({ key: "chroma", label: "Chroma 内核", code: "chroma", canRollback: false }),
+    Object.freeze({ key: "junglefox", label: "Junglefox 内核", code: "junglefox", canRollback: false }),
+  ]);
+  const UPDATER_COMP_MAP = Object.freeze(
+    UPDATER_COMPONENTS.reduce((acc, item) => { acc[item.key] = item; return acc; }, Object.create(null))
+  );
+  const UPDATER_STATUS_ZH = Object.freeze(Object.assign(Object.create(null), {
+    up_to_date: Object.freeze({ text: "已是最新", cls: "ok" }),
+    update_available: Object.freeze({ text: "有新版本", cls: "upd-chip-brand" }),
+    not_installed: Object.freeze({ text: "未安装", cls: "muted" }),
+    requires_newer_app: Object.freeze({ text: "需先升级主程序", cls: "upd-chip-warn" }),
+    not_in_manifest: Object.freeze({ text: "源中未提供", cls: "muted" }),
+  }));
+  const UPDATER_PHASE_ZH = Object.freeze(Object.assign(Object.create(null), {
+    starting: "准备中",
+    checking: "校验清单",
+    downloading: "下载中",
+    verifying: "校验 SHA-256",
+    extracting: "解压中",
+    applying: "替换中",
+    done: "完成",
+    cancelled: "已取消",
+    failed: "失败",
+  }));
+  const UPDATER_ACTIVE_PHASES = new Set(["starting", "checking", "downloading", "verifying", "extracting", "applying"]);
+  const UPDATER_CHANNEL_ZH = Object.freeze(Object.assign(Object.create(null), {
+    stable: "稳定版",
+    beta: "测试版",
+    nightly: "每日构建",
+    canary: "预览版",
+  }));
+  const UPDATER_ERR_ZH = Object.freeze(Object.assign(Object.create(null), {
+    not_configured: "尚未配置更新源 URL，请先填写并保存",
+    manifest_url_empty: "尚未配置更新源 URL，请先填写并保存",
+    missing_manifest_url: "尚未配置更新源 URL，请先填写并保存",
+    invalid_url: "更新源 URL 格式无效（需为 https:// 或启用允许明文后的 http://，且不能包含用户名或密码）",
+    invalid_body: "请求参数格式无效",
+    invalid_route: "下载路线参数无效",
+    invalid_pubkey: "Ed25519 公钥格式无效（需为 64 位十六进制或 32 字节 Base64）",
+    invalid_public_key: "Ed25519 公钥格式无效（需为 64 位十六进制或 32 字节 Base64）",
+    invalid_component: "未知的更新组件",
+    invalid_sha256: "SHA-256 校验值格式无效",
+    sha256_mismatch: "文件 SHA-256 校验失败，已自动中止并丢弃下载内容",
+    checksum_mismatch: "文件 SHA-256 校验失败，已自动中止并丢弃下载内容",
+    hash_mismatch: "文件 SHA-256 校验失败，已自动中止并丢弃下载内容",
+    expected_sha256_mismatch: "远端清单中的文件校验值已变更，请重新点击「检查更新」后再试",
+    manifest_changed: "远端清单已更新，请重新点击「检查更新」后再试",
+    size_mismatch: "下载文件大小与清单声明不一致，已自动中止",
+    size_exceeded: "文件体积超出安全上限，已自动中止",
+    payload_too_large: "文件体积超出安全上限，已自动中止",
+    manifest_too_large: "更新清单超过 1 MiB 上限，已拒绝读取",
+    http_not_allowed: "未勾选「允许 HTTP 明文源」，已拒绝非 HTTPS 连接",
+    https_downgrade: "检测到 HTTPS 降级为 HTTP 的不安全重定向，已拦截",
+    redirect_downgrade: "检测到 HTTPS 降级为 HTTP 的不安全重定向，已拦截",
+    redirect_blocked: "更新链接的重定向不安全或被拦截",
+    too_many_redirects: "更新链接重定向次数过多，已中止",
+    sig_missing: "未找到 manifest.json.sig 签名文件",
+    signature_missing: "未找到 manifest.json.sig 签名文件",
+    sig_fetch_failed: "无法下载 manifest.json.sig 签名文件",
+    sig_invalid: "Ed25519 签名校验未通过，清单可能已被篡改或公钥不匹配",
+    signature_invalid: "Ed25519 签名校验未通过，清单可能已被篡改或公钥不匹配",
+    signature_mismatch: "Ed25519 签名校验未通过，清单可能已被篡改或公钥不匹配",
+    bad_signature: "Ed25519 签名校验未通过，清单可能已被篡改或公钥不匹配",
+    sig_parse_error: "manifest.json.sig 签名格式无效",
+    manifest_invalid: "更新清单 manifest.json 格式无效",
+    invalid_manifest: "更新清单 manifest.json 格式无效",
+    parse_error: "更新清单 JSON 解析失败",
+    unsupported_schema: "更新清单 schema 版本不受支持",
+    unauthorized: "更新源认证失败（401/403），请检查访问令牌",
+    forbidden: "更新源拒绝访问（403），请检查访问令牌权限",
+    auth_failed: "更新源认证失败，请检查访问令牌",
+    not_found: "更新源中未找到请求的清单或组件文件（404）",
+    component_not_found: "更新清单中未包含该组件",
+    not_in_manifest: "更新清单中未包含该组件",
+    fetch_failed: "无法从更新源获取数据，请检查网络、地址或下载路线",
+    http_error: "更新源返回 HTTP 错误",
+    download_failed: "下载组件文件失败，请稍后重试",
+    network_error: "网络连接失败，请检查网络或下载路线",
+    connect: "无法连接更新源，请检查网络、地址或下载路线",
+    proxy_connect: "经系统代理连接更新源失败（代理拒绝、需要认证或无法访问目标）",
+    timeout: "连接更新源超时，请稍后重试",
+    update_busy: "已有更新任务正在进行中，请等待完成或先取消",
+    busy: "已有更新任务正在进行中，请等待完成或先取消",
+    profiles_running: "仍有浏览器窗口正在运行，请先关闭全部窗口后再操作",
+    requires_newer_app: "该内核需要更高版本的 Kameleo 主程序，请先升级主程序",
+    not_writable: "目标目录不可写，请检查文件夹权限",
+    permission_denied: "目标目录权限不足，无法写入更新文件",
+    extract_failed: "归档解压失败，现有文件未受影响",
+    archive_invalid: "归档文件损坏或格式不受支持",
+    zip_slip: "检测到不安全的归档路径，已拦截",
+    unsafe_archive: "归档安全校验未通过，已拦截",
+    validation_failed: "下载文件完整性校验未通过，未替换现有文件",
+    invalid_binary: "下载文件不是有效的 Windows 可执行文件",
+    invalid_pe: "下载文件不是有效的 Windows 可执行文件",
+    invalid_cdb: "下载文件不是有效的 c.db 指纹硬件库",
+    rollback_unavailable: "未找到该组件的可回退备份文件",
+    no_backup: "未找到该组件的可回退备份文件",
+    backup_not_found: "未找到该组件的可回退备份文件",
+    rollback_failed: "回退失败，请检查文件是否被占用",
+    apply_failed: "替换文件失败，请检查文件是否被占用",
+    io_error: "读写更新文件时发生磁盘错误",
+    cancelled: "更新任务已取消",
+    restart_unavailable: "当前环境不支持自动重启，请手动重新打开程序",
+    restart_failed: "触发重启失败，请手动重新打开程序",
+    kernel_in_use: "该内核正被运行中的窗口使用，请先关闭相关窗口后再删除",
+    last_kernel: "至少保留一个同类型内核，无法删除最后一个",
+    invalid_kernel_id: "内核目录标识无效，已拒绝删除",
+    untrusted_path: "内核目录路径不受信任，已拒绝删除",
+    kernel_untrusted: "内核目录为符号链接或不受信任路径，已拒绝删除",
+    kernel_not_found: "未找到该内核目录（可能已被删除）",
+    kernel_delete_failed: "删除内核目录失败，请确认无进程占用且目录可写",
+    blocked_address: "更新地址指向被拦截的网络地址",
+    dns: "无法解析更新源域名（DNS 查询失败），请检查网络或下载路线",
+    http_status: "更新源返回 HTTP 错误",
+    invalid_query: "请求查询参数无效",
+    invalid_token: "访问令牌格式无效（不能包含换行或控制字符）",
+    token_decrypt_failed: "无法解密已保存的访问令牌，请重新输入并保存",
+    token_io: "保存或读取访问令牌文件失败，请检查数据目录权限",
+    config_io: "读写在线更新配置文件失败，请检查数据目录权限",
+    internal_error: "引擎内部错误，请稍后重试",
+    internal: "引擎内部错误，请稍后重试",
+  }));
+
+  const UPDATER_POLL_MS = 500;
+
+  function fmtUpdaterMb(bytes, allowZero = false) {
+    if (bytes === null || bytes === undefined || bytes === "") return "—";
+    const v = Number(bytes);
+    if (!Number.isFinite(v) || v < 0) return "—";
+    if (v === 0) return allowZero ? "0 MB" : "—";
+    const mb = v / 1048576;
+    if (mb < 0.01) return "< 0.01 MB";
+    if (mb < 1) return `${mb.toFixed(2)} MB`;
+    if (mb >= 100) return `${Math.round(mb)} MB`;
+    return `${mb.toFixed(1).replace(/\.0$/, "")} MB`;
+  }
+
+  function scrubUpdaterSecret(text, secretHint = "") {
+    let s = asStr(text);
+    if (secretHint && secretHint.length >= 4 && s.includes(secretHint)) {
+      s = s.split(secretHint).join("[已隐藏]");
+    }
+    return s.replace(/Bearer\s+\S+/gi, "Bearer [已隐藏]");
+  }
+
+  function updaterErrorText(code, rawError, status = 0, secretHint = "") {
+    const c = asLow(code);
+    if (c === "http_status") {
+      const m = /\bHTTP\s+(\d{3})\b/i.exec(asStr(rawError));
+      const up = m ? Number(m[1]) : 0;
+      if (up === 401) return "更新源认证失败（HTTP 401），请检查访问令牌";
+      if (up === 403) return "更新源拒绝访问（HTTP 403），请检查访问令牌权限";
+      if (up === 404) return "更新源中未找到请求的清单或组件文件（HTTP 404）";
+      if (up === 429) return "更新源请求过于频繁（HTTP 429），请稍后重试";
+      if (up >= 500 && up <= 599) return `更新源服务器异常（HTTP ${up}），请稍后重试`;
+      if (up >= 100 && up <= 599) return `更新源返回 HTTP ${up} 错误`;
+      return UPDATER_ERR_ZH.http_status;
+    }
+    if (c) {
+      const mapped = safeGet(UPDATER_ERR_ZH, c, "");
+      if (mapped) return mapped;
+    }
+    if (status === 401) return UPDATER_ERR_ZH.unauthorized;
+    if (status === 403) return UPDATER_ERR_ZH.forbidden;
+    if (status === 404) return UPDATER_ERR_ZH.not_found;
+    if (status === 409) return "当前状态冲突（可能有更新任务进行中或仍有运行中窗口）";
+    const cleaned = scrubUpdaterSecret(htmlToText(asStr(rawError)), secretHint)
+      .split(/\r?\n/)[0]
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return status >= 500 ? "更新服务暂不可用，请稍后重试" : "操作失败，请稍后重试";
+    return cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned;
+  }
+
+  function updaterRouteText(obj) {
+    if (!obj || typeof obj !== "object" || typeof obj.route !== "string") return "";
+    if (obj.route === "system_proxy") {
+      const px = plainHostPort(obj.proxy);
+      return px ? `经系统代理 ${px}` : "经系统代理";
+    }
+    if (obj.route === "direct") {
+      if (typeof obj.routeNote === "string" && obj.routeNote) {
+        return safeGet(ROUTE_NOTE_ZH, obj.routeNote, "直连");
+      }
+      return "直连";
+    }
+    return "";
+  }
+
+  function updaterChannelLabel(ch) {
+    const raw = asStr(ch).trim();
+    if (!raw) return "";
+    return safeGet(UPDATER_CHANNEL_ZH, raw.toLowerCase(), raw);
+  }
+
+  function isUpdaterHttpUrl(raw) {
+    return /^http:\/\//i.test(asStr(raw).trim());
+  }
+
+  function updaterCompLabel(key) {
+    const meta = safeGet(UPDATER_COMP_MAP, asLow(key), null);
+    return meta ? meta.label : asStr(key, "未知组件");
+  }
+
+  function getUpdaterRunningProfiles() {
+    const st = state.updater.status;
+    const healthCount = Number(state.health?.runningCount);
+    const hasHealth = state.loaded && Number.isFinite(healthCount) && healthCount >= 0;
+    const stCount = Number(st?.runningProfiles);
+    const hasSt = st && typeof st.runningProfiles === "number" && Number.isFinite(stCount) && stCount >= 0;
+    if (hasSt && (!hasHealth || state.updater.statusAt >= state.lastRefreshAt)) return stCount;
+    if (hasHealth) return healthCount;
+    const ckCount = Number(state.updater.check?.runningProfiles);
+    return Number.isFinite(ckCount) && ckCount >= 0 ? ckCount : 0;
+  }
+
+  function getUpdaterRollbackMap() {
+    const out = { app: false, engine: false, cdb: false };
+    const ck = state.updater.check?.rollback;
+    const st = state.updater.status?.rollback;
+    const hasSt = Boolean(st && typeof st === "object");
+    const hasCk = Boolean(ck && typeof ck === "object");
+    const src = hasSt && (!hasCk || state.updater.statusAt >= state.updater.checkAt)
+      ? st
+      : (hasCk ? ck : null);
+    if (src) {
+      out.app = src.app === true;
+      out.engine = src.engine === true;
+      out.cdb = src.cdb === true;
+    }
+    return out;
+  }
+
+  function computeHasAvailableUpdates(checkObj) {
+    const comps = checkObj && typeof checkObj.components === "object" ? checkObj.components : null;
+    if (!comps) return false;
+    return UPDATER_COMPONENTS.some((m) => comps[m.key]?.status === "update_available");
+  }
+
+  function renderUpdaterNavDot() {
+    const dot = $("#nav-update-dot");
+    if (!dot) return;
+    const on = cap("updater") && (state.updater.hasAvailable || state.updater.status?.pendingRestart === true);
+    dot.classList.toggle("hidden", !on);
+    const navBtn = $("#btn-nav-settings");
+    if (navBtn) {
+      if (state.updater.status?.pendingRestart === true) navBtn.title = "系统设置（有更新待重启生效）";
+      else if (state.updater.hasAvailable) navBtn.title = "系统设置（发现可用更新）";
+      else navBtn.removeAttribute("title");
+    }
+  }
+
+  function renderUpdaterHttpWarn() {
+    const box = $("#upd-http-warn");
+    if (!box) return;
+    if (!cap("updater")) { box.classList.add("hidden"); return; }
+    const allowHttp = Boolean($("#upd-allow-http")?.checked);
+    const url = asStr($("#upd-manifest-url")?.value);
+    box.classList.toggle("hidden", !(allowHttp || isUpdaterHttpUrl(url)));
+  }
+
+  function renderUpdaterTokenHint() {
+    const hint = $("#upd-token-hint");
+    const clearBtn = $("#btn-upd-clear-token");
+    if (!hint || !clearBtn) return;
+    const cfg = state.updater.config;
+    const hasToken = cfg?.hasToken === true;
+    const src = asLow(cfg?.tokenSource);
+    const supported = cap("updater");
+    if (!supported) {
+      hint.textContent = "未配置访问令牌（仅私有更新源需要）";
+      clearBtn.classList.add("hidden");
+      clearBtn.disabled = true;
+      return;
+    }
+    if (hasToken && src === "env") {
+      hint.textContent = "已配置（来自环境变量 KAMELEO_UPDATER_TOKEN，留空保持不变）";
+      clearBtn.classList.remove("hidden");
+      clearBtn.disabled = true;
+      clearBtn.title = "当前令牌来自环境变量 KAMELEO_UPDATER_TOKEN，无法在界面中清除";
+    } else if (hasToken) {
+      hint.textContent = "已加密保存（留空保持不变）";
+      clearBtn.classList.remove("hidden");
+      clearBtn.disabled = state.updater.clearingToken || state.updater.saving || state.updater.restarting;
+      clearBtn.title = "清除已加密保存的访问令牌";
+    } else {
+      hint.textContent = "未配置访问令牌（仅私有更新源需要）";
+      clearBtn.classList.add("hidden");
+      clearBtn.disabled = true;
+      clearBtn.removeAttribute("title");
+    }
+  }
+
+  function renderUpdaterSigBadge() {
+    const badge = $("#upd-sig-badge");
+    if (!badge) return;
+    const ck = state.updater.check;
+    if (!cap("updater") || !ck || typeof ck !== "object") {
+      badge.classList.add("hidden");
+      badge.textContent = "";
+      badge.className = "chip muted hidden";
+      return;
+    }
+    if (ck.signatureStatus === "verified") {
+      badge.className = "chip ok";
+      badge.textContent = "已通过 Ed25519 验签";
+    } else {
+      badge.className = "chip upd-chip-warn";
+      badge.textContent = "仅 SHA-256 校验（未配置公钥）";
+    }
+  }
+
+  function renderUpdaterRestartBanner() {
+    const banner = $("#upd-restart-banner");
+    if (!banner) return;
+    const st = state.updater.status;
+    const show = cap("updater") && st?.pendingRestart === true;
+    banner.classList.toggle("hidden", !show);
+    if (!show) return;
+    const list = Array.isArray(st.pendingRestartComponents)
+      ? st.pendingRestartComponents.map((k) => updaterCompLabel(k)).filter(Boolean)
+      : [];
+    const titleEl = $("#upd-restart-title");
+    if (titleEl) {
+      titleEl.textContent = list.length
+        ? `${list.join("、")} 已更新就绪，重启后生效`
+        : "主程序 / 引擎已更新就绪，重启后生效";
+    }
+    const running = getUpdaterRunningProfiles();
+    const active = st.active === true;
+    const subEl = $("#upd-restart-sub");
+    const btn = $("#btn-upd-restart");
+    if (state.updater.restarting) {
+      if (subEl) {
+        subEl.textContent = "正在重启服务，恢复后将自动刷新页面…";
+        subEl.classList.remove("hidden");
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "正在重启…"; btn.title = "正在重启服务"; }
+    } else if (active) {
+      if (subEl) {
+        subEl.textContent = "请等待当前更新任务结束后再重启。";
+        subEl.classList.remove("hidden");
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "立即重启"; btn.title = "有更新任务正在进行中"; }
+    } else if (running > 0) {
+      if (subEl) {
+        subEl.textContent = `当前有 ${running} 个运行中的窗口，请先关闭全部窗口后再重启。`;
+        subEl.classList.remove("hidden");
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "立即重启"; btn.title = "请先关闭运行中的窗口"; }
+    } else {
+      if (subEl) { subEl.textContent = ""; subEl.classList.add("hidden"); }
+      if (btn) { btn.disabled = false; btn.textContent = "立即重启"; btn.title = "重启以启用新版本"; }
+    }
+  }
+
+  function renderUpdaterProgress() {
+    const box = $("#upd-progress-box");
+    if (!box) return;
+    const st = state.updater.status;
+    const job = st && st.job && typeof st.job === "object" ? st.job : null;
+    const isActive = Boolean(st?.active === true || (job && UPDATER_ACTIVE_PHASES.has(asLow(job.phase))));
+    if (!cap("updater") || !job || !isActive) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const phaseKey = asLow(job.phase, "starting");
+    const phaseText = safeGet(UPDATER_PHASE_ZH, phaseKey, "处理中");
+    const compEl = $("#upd-prog-comp");
+    const phaseEl = $("#upd-prog-phase");
+    const fillEl = $("#upd-prog-fill");
+    const barEl = $("#upd-prog-bar");
+    const bytesEl = $("#upd-prog-bytes");
+    const pctEl = $("#upd-prog-pct");
+    const routeEl = $("#upd-prog-route");
+    const cancelBtn = $("#btn-upd-cancel");
+
+    const verHint = asStr(job.latestVersion || job.latestId).trim();
+    if (compEl) compEl.textContent = verHint ? `${updaterCompLabel(job.component)} (${verHint})` : updaterCompLabel(job.component);
+    if (phaseEl) {
+      phaseEl.textContent = phaseText;
+      phaseEl.className = "chip upd-chip-brand";
+    }
+    const dl = Math.max(0, Number(job.downloadedBytes) || 0);
+    const total = Math.max(0, Number(job.totalBytes) || 0);
+    const rawPct = Number.isFinite(Number(job.percent))
+      ? Number(job.percent)
+      : (total > 0 ? (dl * 100) / total : 0);
+    const pct = Math.max(0, Math.min(100, Math.round(rawPct)));
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    if (barEl) barEl.setAttribute("aria-valuenow", String(pct));
+    if (bytesEl) bytesEl.textContent = total > 0 ? `${fmtUpdaterMb(dl, true)} / ${fmtUpdaterMb(total, true)}` : `${fmtUpdaterMb(dl, true)} / —`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    const rText = updaterRouteText(job);
+    if (routeEl) {
+      if (rText) { routeEl.textContent = `下载路线：${rText}`; routeEl.classList.remove("hidden"); }
+      else { routeEl.textContent = ""; routeEl.classList.add("hidden"); }
+    }
+    if (cancelBtn) cancelBtn.disabled = phaseKey === "applying";
+  }
+
+  function renderUpdaterSummary() {
+    const el = $("#upd-summary");
+    if (!el) return;
+    const ck = state.updater.check;
+    if (!cap("updater") || !ck || typeof ck !== "object") {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const parts = [];
+    const chLabel = updaterChannelLabel(ck.channel);
+    if (chLabel) parts.push(`<span class="chip">${esc(chLabel)}</span>`);
+    if (ck.publishedAt) parts.push(`<span>发布时间：${esc(fmtTime(ck.publishedAt))}</span>`);
+    if (ck.checkedAt) parts.push(`<span>检查于：${esc(fmtTime(ck.checkedAt))}</span>`);
+    const rt = updaterRouteText(ck);
+    if (rt) parts.push(`<span>路线：${esc(rt)}</span>`);
+    const notes = asStr(ck.notes).trim();
+    const notesHtml = notes ? `<div class="upd-summary-notes">${esc(notes)}</div>` : "";
+    el.innerHTML = `<div class="upd-summary-meta">${parts.join("")}</div>${notesHtml}`;
+    el.classList.remove("hidden");
+  }
+
+  function renderUpdaterComponents() {
+    const wrap = $("#upd-comp-wrap");
+    const listEl = $("#upd-comp-list");
+    const stripEl = $("#upd-rollback-strip");
+    const idleEl = $("#upd-idle-hint");
+    if (!wrap || !listEl || !stripEl || !idleEl) return;
+
+    if (!cap("updater")) {
+      wrap.classList.add("hidden");
+      listEl.innerHTML = "";
+      stripEl.classList.add("hidden");
+      stripEl.innerHTML = "";
+      idleEl.classList.add("hidden");
+      return;
+    }
+
+    const ck = state.updater.check;
+    const rollback = getUpdaterRollbackMap();
+    const running = getUpdaterRunningProfiles();
+    const jobActive = Boolean(state.updater.status?.active === true);
+    const busyAny = jobActive || Boolean(state.updater.applyingComp) || Boolean(state.updater.rollingBackComp) || state.updater.restarting;
+
+    if (!ck || typeof ck !== "object") {
+      wrap.classList.add("hidden");
+      listEl.innerHTML = "";
+      const rbKeys = ["app", "engine", "cdb"].filter((k) => rollback[k]);
+      if (rbKeys.length) {
+        const rbDis = busyAny || running > 0;
+        const rbTip = running > 0 ? "请先关闭运行中的窗口后再回退" : busyAny ? "有更新任务正在进行中" : "回退至上一版本备份";
+        stripEl.innerHTML = `<span>检测到可回退备份：</span>` + rbKeys.map((k) => (
+          `<button type="button" class="btn xs" data-upd-rollback="${esc(k)}"${rbDis ? " disabled" : ""} title="${esc(rbTip)}">回退 ${esc(updaterCompLabel(k))}</button>`
+        )).join("");
+        stripEl.classList.remove("hidden");
+      } else {
+        stripEl.classList.add("hidden");
+        stripEl.innerHTML = "";
+      }
+      const hasUrl = Boolean(asStr(state.updater.config?.manifestUrl).trim());
+      idleEl.textContent = hasUrl
+        ? "点击「检查更新」获取各组件最新版本与 SHA-256 校验信息。"
+        : "默认未配置更新源，保持完全离线；自动检查仅在已配置更新源时生效。";
+      idleEl.classList.remove("hidden");
+      return;
+    }
+
+    stripEl.classList.add("hidden");
+    stripEl.innerHTML = "";
+    idleEl.classList.add("hidden");
+
+    const comps = ck.components && typeof ck.components === "object" ? ck.components : Object.create(null);
+    listEl.innerHTML = UPDATER_COMPONENTS.map((meta) => {
+      const c = comps[meta.key] && typeof comps[meta.key] === "object"
+        ? comps[meta.key]
+        : { component: meta.key, status: "not_in_manifest", writable: true };
+      const stKey = asLow(c.status, "not_in_manifest");
+      const stInfo = safeGet(UPDATER_STATUS_ZH, stKey, UPDATER_STATUS_ZH.not_in_manifest);
+
+      const curVer = asStr(c.currentVersion).trim();
+      const curId = asStr(c.currentId).trim();
+      const curDisp = curVer || curId || (stKey === "not_installed" ? "未安装" : "—");
+      const curTitle = curId && curVer && curId !== curVer ? `${curVer} (${curId})` : curDisp;
+
+      const latVer = asStr(c.latestVersion).trim();
+      const latId = asStr(c.latestId).trim();
+      const latDisp = latVer || latId || "—";
+      const latTitle = latId && latVer && latId !== latVer ? `${latVer} (${latId})` : latDisp;
+
+      const noteStr = asStr(c.notes).trim();
+      const sizeStr = fmtUpdaterMb(c.size);
+
+      const actions = [];
+      if (stKey === "update_available" || stKey === "not_installed" || stKey === "requires_newer_app") {
+        const isInstall = stKey === "not_installed";
+        const isThisApplying = state.updater.applyingComp === meta.key;
+        let btnLabel = isThisApplying ? "提交中…" : (isInstall ? "下载安装" : "更新");
+        let disabled = false;
+        let tip = isInstall ? `下载并安装 ${meta.label}` : `更新 ${meta.label}`;
+        if (stKey === "requires_newer_app") {
+          disabled = true;
+          const minApp = asStr(c.minAppVersion).trim();
+          tip = minApp ? `需先将主程序升级至 v${minApp} 或更高版本` : "需先升级主程序";
+        } else if (c.writable === false) {
+          disabled = true;
+          tip = "目标目录不可写，请检查文件夹权限";
+        } else if (busyAny) {
+          disabled = true;
+          tip = "当前有更新任务正在进行中";
+        } else if (c.requiresIdleProfiles === true && running > 0) {
+          disabled = true;
+          tip = `请先关闭 ${running} 个运行中的窗口后再更新`;
+        }
+        const sha = asStr(c.latestSha256).trim().toLowerCase();
+        const btnCls = stKey === "update_available" ? "btn xs primary" : "btn xs soft";
+        actions.push(
+          `<button type="button" class="${btnCls}" data-upd-apply="${esc(meta.key)}" data-upd-sha="${esc(sha)}"${disabled ? " disabled" : ""} title="${esc(tip)}">${esc(btnLabel)}</button>`
+        );
+      }
+      if (meta.canRollback && rollback[meta.key] === true) {
+        const isThisRb = state.updater.rollingBackComp === meta.key;
+        let rbDis = false;
+        let rbTip = `将 ${meta.label} 回退至上一版本备份`;
+        if (busyAny) {
+          rbDis = true;
+          rbTip = "当前有更新任务正在进行中";
+        } else if (running > 0) {
+          rbDis = true;
+          rbTip = `请先关闭 ${running} 个运行中的窗口后再回退`;
+        }
+        actions.push(
+          `<button type="button" class="btn xs" data-upd-rollback="${esc(meta.key)}"${rbDis ? " disabled" : ""} title="${esc(rbTip)}">${isThisRb ? "回退中…" : "回退"}</button>`
+        );
+      }
+      const actHtml = actions.length ? actions.join("") : `<span class="field-help">—</span>`;
+
+      const verLines = stKey === "not_in_manifest"
+        ? `<span class="upd-ver-line" title="${esc(curTitle)}">${esc(curDisp)}</span>`
+        : `<span class="upd-ver-line" title="当前：${esc(curTitle)}">当前 ${esc(curDisp)}</span><span class="upd-ver-line${stKey === "update_available" ? " upd-ver-new" : ""}" title="最新：${esc(latTitle)}">最新 ${esc(latDisp)}</span>`;
+
+      return `
+        <div class="upd-comp-row" data-upd-row="${esc(meta.key)}">
+          <div class="upd-comp-name">
+            <div class="upd-comp-title">
+              <span class="truncate">${esc(meta.label)}</span>
+              <span class="upd-comp-code">(${esc(meta.code)})</span>
+            </div>
+            ${noteStr ? `<div class="upd-comp-note" title="${esc(noteStr)}">${esc(noteStr)}</div>` : ""}
+          </div>
+          <div class="upd-comp-ver">${verLines}</div>
+          <div class="upd-col-size">${esc(sizeStr)}</div>
+          <div class="upd-comp-status"><span class="chip ${esc(stInfo.cls)}">${esc(stInfo.text)}</span></div>
+          <div class="upd-col-act">${actHtml}</div>
+        </div>`;
+    }).join("");
+    wrap.classList.remove("hidden");
+  }
+
+  function renderUpdaterRouteButtons() {
+    const route = state.updater.selectedRoute === "direct" ? "direct" : "auto";
+    const dis = !cap("updater") || state.updater.saving || state.updater.restarting;
+    $$("#upd-route [data-upd-route]").forEach((b) => {
+      const sel = b.dataset.updRoute === route;
+      b.classList.toggle("active", sel);
+      b.setAttribute("aria-pressed", String(sel));
+      b.disabled = dis;
+    });
+  }
+
+  function renderUpdaterCard() {
+    const card = $("#set-updater-card");
+    if (!card) return;
+    const supported = cap("updater");
+    $("#upd-degraded-msg")?.classList.toggle("hidden", supported);
+    const wrap = $("#upd-controls-wrap");
+    if (wrap) wrap.classList.toggle("is-disabled", !supported);
+
+    const disableInputs = !supported || state.updater.saving || state.updater.restarting;
+    ["#upd-manifest-url", "#upd-token", "#upd-pubkey", "#upd-allow-http", "#upd-auto-check"].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.disabled = disableInputs;
+    });
+    renderUpdaterRouteButtons();
+
+    const saveBtn = $("#btn-upd-save");
+    if (saveBtn) {
+      saveBtn.disabled = !supported || state.updater.saving || state.updater.restarting;
+      saveBtn.textContent = state.updater.saving ? "保存中…" : "保存配置";
+    }
+    const checkBtn = $("#btn-upd-check");
+    if (checkBtn) {
+      const jobActive = Boolean(state.updater.status?.active === true);
+      checkBtn.disabled = !supported || state.updater.checking || state.updater.saving || jobActive || state.updater.restarting;
+      checkBtn.textContent = state.updater.checking ? "检查中…" : "检查更新";
+    }
+
+    const errBox = $("#upd-err-box");
+    const errText = $("#upd-err-text");
+    if (errBox && errText) {
+      const showErr = supported && Boolean(state.updater.error);
+      errBox.classList.toggle("hidden", !showErr);
+      if (showErr) errText.textContent = state.updater.error;
+      else errText.textContent = "";
+    }
+
+    const routeInfo = $("#upd-route-info");
+    if (routeInfo) {
+      if (!supported) {
+        routeInfo.textContent = "";
+      } else if (state.updater.check) {
+        const rt = updaterRouteText(state.updater.check);
+        routeInfo.textContent = rt ? `上次检查路线：${rt}` : "";
+      } else if (state.updater.lastErrRoute) {
+        routeInfo.textContent = `上次请求路线：${state.updater.lastErrRoute}`;
+      } else {
+        routeInfo.textContent = "";
+      }
+    }
+
+    renderUpdaterTokenHint();
+    renderUpdaterHttpWarn();
+    renderUpdaterSigBadge();
+    renderUpdaterRestartBanner();
+    renderUpdaterProgress();
+    renderUpdaterSummary();
+    renderUpdaterComponents();
+    renderUpdaterNavDot();
+  }
+
+  function applyUpdaterConfigToForm(cfg) {
+    if (!cfg || typeof cfg !== "object") return;
+    const urlEl = $("#upd-manifest-url");
+    const pubEl = $("#upd-pubkey");
+    const httpEl = $("#upd-allow-http");
+    const autoEl = $("#upd-auto-check");
+    if (urlEl) urlEl.value = asStr(cfg.manifestUrl);
+    if (pubEl) pubEl.value = asStr(cfg.publicKey);
+    if (httpEl) httpEl.checked = cfg.allowHttp === true;
+    if (autoEl) autoEl.checked = cfg.autoCheck === true;
+    state.updater.selectedRoute = cfg.route === "direct" ? "direct" : "auto";
+    state.updater.configDirty = false;
+  }
+
+  function stopUpdaterPoll() {
+    if (state.updater.pollTimer) {
+      clearTimeout(state.updater.pollTimer);
+      state.updater.pollTimer = 0;
+    }
+  }
+
+  function stopUpdaterRestartPoll() {
+    if (state.updater.restartTimer) {
+      clearTimeout(state.updater.restartTimer);
+      state.updater.restartTimer = 0;
+    }
+  }
+
+  function scheduleUpdaterPoll(delayMs = UPDATER_POLL_MS) {
+    stopUpdaterPoll();
+    if (!cap("updater")) return;
+    state.updater.pollTimer = setTimeout(() => {
+      state.updater.pollTimer = 0;
+      pollUpdaterStatusOnce();
+    }, delayMs);
+  }
+
+  async function handleUpdaterJobTerminal(job) {
+    if (!job || typeof job !== "object") return;
+    const jid = asStr(job.jobId || `${job.component}:${job.finishedAt || job.startedAt}`);
+    if (jid && state.updater.lastDoneJobId === jid) return;
+    if (jid) state.updater.lastDoneJobId = jid;
+    const phase = asLow(job.phase);
+    const label = updaterCompLabel(job.component);
+    if (phase === "done") {
+      state.updater.error = "";
+      const ver = asStr(job.latestVersion || job.latestId).trim();
+      const verSuffix = ver ? ` (${ver})` : "";
+      const restartSuffix = job.restartRequired ? "，重启后生效" : "";
+      toast(`${label}${verSuffix} 已更新完成${restartSuffix}`);
+      await refreshAll(true, false).catch(() => {});
+      renderKernelsView();
+      if (asStr(state.updater.config?.manifestUrl).trim()) {
+        runUpdateCheck({ silent: true, autoSaveDirty: false }).catch(() => {});
+      } else {
+        renderUpdaterCard();
+      }
+    } else if (phase === "cancelled") {
+      toast(`已取消 ${label} 更新`, "warn");
+      renderUpdaterCard();
+    } else if (phase === "failed") {
+      const msg = updaterErrorText(job.errorCode, job.error, 0, "");
+      state.updater.error = msg;
+      state.updater.lastErrRoute = updaterRouteText(job);
+      toast(`${label} 更新失败：${msg}`, "err");
+      renderUpdaterCard();
+    }
+  }
+
+  async function pollUpdaterStatusOnce() {
+    if (state.updater.pollInFlight || !cap("updater")) return;
+    state.updater.pollInFlight = true;
+    try {
+      const prevActive = Boolean(state.updater.status?.active === true);
+      const st = await A.getUpdateStatus();
+      if (st && typeof st === "object") {
+        state.updater.status = st;
+        state.updater.statusAt = Date.now();
+        renderUpdaterCard();
+        if (st.active === true) {
+          scheduleUpdaterPoll(UPDATER_POLL_MS);
+        } else {
+          stopUpdaterPoll();
+          if (prevActive && st.job && !UPDATER_ACTIVE_PHASES.has(asLow(st.job.phase))) {
+            await handleUpdaterJobTerminal(st.job);
+          }
+        }
+      }
+    } catch {
+      // Transient poll blip while an active job runs: retry slightly slower unless engine says no updater.
+      if (cap("updater") && state.updater.status?.active === true) {
+        scheduleUpdaterPoll(1200);
+      } else {
+        stopUpdaterPoll();
+      }
+    } finally {
+      state.updater.pollInFlight = false;
+    }
+  }
+
+  async function loadUpdaterState(forceForm = false) {
+    if (!cap("updater")) return;
+    const seq = ++state.updater.configSeq;
+    const [cfgRes, stRes] = await Promise.allSettled([A.getUpdateConfig(), A.getUpdateStatus()]);
+    if (seq !== state.updater.configSeq || !cap("updater")) return;
+    if (cfgRes.status === "fulfilled" && cfgRes.value && typeof cfgRes.value === "object") {
+      state.updater.config = cfgRes.value;
+      if (forceForm || !state.updater.configDirty) applyUpdaterConfigToForm(cfgRes.value);
+    }
+    if (stRes.status === "fulfilled" && stRes.value && typeof stRes.value === "object") {
+      const st = stRes.value;
+      state.updater.status = st;
+      state.updater.statusAt = Date.now();
+      if (st.active === true) scheduleUpdaterPoll(UPDATER_POLL_MS);
+      else {
+        stopUpdaterPoll();
+        // Record any already-finished historical job ID so opening settings doesn't replay old toasts.
+        if (st.job?.jobId && !UPDATER_ACTIVE_PHASES.has(asLow(st.job.phase))) {
+          state.updater.lastDoneJobId = asStr(st.job.jobId);
+        }
+      }
+    }
+    renderUpdaterCard();
+  }
+
+  function syncUpdaterCard(load = false) {
+    const supported = cap("updater");
+    const becameSupported = supported && !state.updater.wasSupported;
+    state.updater.wasSupported = supported;
+    if (!supported) {
+      state.updater.configSeq++;
+      stopUpdaterPoll();
+      renderUpdaterCard();
+      return;
+    }
+    renderUpdaterCard();
+    if (load || becameSupported) {
+      loadUpdaterState(load && !state.updater.configDirty).catch(() => {});
+    }
+  }
+
+  async function saveUpdaterConfigFromForm({ silentOk = false } = {}) {
+    if (!cap("updater") || state.updater.saving) return false;
+    const manifestUrl = asStr($("#upd-manifest-url")?.value).trim();
+    const publicKey = asStr($("#upd-pubkey")?.value).trim();
+    const tokEl = $("#upd-token");
+    let tokenRaw = tokEl ? asStr(tokEl.value) : "";
+    const allowHttp = Boolean($("#upd-allow-http")?.checked);
+    const autoCheck = Boolean($("#upd-auto-check")?.checked);
+    const route = state.updater.selectedRoute === "direct" ? "direct" : "auto";
+
+    const patch = { manifestUrl, route, publicKey, allowHttp, autoCheck };
+    let tokenTrimmed = tokenRaw.trim();
+    if (tokenTrimmed.length > 0) patch.token = tokenTrimmed;
+
+    state.updater.saving = true;
+    state.updater.error = "";
+    renderUpdaterCard();
+    try {
+      const saved = await A.saveUpdateConfig(patch);
+      if (tokEl) { tokEl.value = ""; tokEl.type = "password"; }
+      if (saved && typeof saved === "object") {
+        state.updater.config = saved;
+        applyUpdaterConfigToForm(saved);
+      } else {
+        state.updater.configDirty = false;
+      }
+      if (!manifestUrl) {
+        state.updater.check = null;
+        state.updater.hasAvailable = false;
+        state.updater.lastErrRoute = "";
+      }
+      if (!silentOk) {
+        toast(manifestUrl ? "在线更新配置已保存" : "已保存配置（更新源已清空，保持完全离线）");
+      }
+      return true;
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, tokenTrimmed || tokenRaw);
+      state.updater.error = msg;
+      toast("保存配置失败：" + msg, "err");
+      return false;
+    } finally {
+      if (Object.prototype.hasOwnProperty.call(patch, "token")) patch.token = "";
+      tokenTrimmed = "";
+      tokenRaw = "";
+      state.updater.saving = false;
+      renderUpdaterCard();
+    }
+  }
+
+  async function clearUpdaterToken() {
+    if (!cap("updater") || state.updater.clearingToken) return;
+    const { ok } = await confirmDialog({
+      title: "清除访问令牌",
+      message: "确认清除已加密保存的 Bearer 访问令牌？清除后访问私有更新源需重新输入。",
+      okText: "清除令牌",
+      cancelText: "取消",
+      danger: true,
+      enterConfirms: false,
+    });
+    if (!ok) return;
+    state.updater.clearingToken = true;
+    renderUpdaterCard();
+    try {
+      const saved = await A.saveUpdateConfig({ token: "" });
+      const tokEl = $("#upd-token");
+      if (tokEl) { tokEl.value = ""; tokEl.type = "password"; }
+      if (saved && typeof saved === "object") {
+        if (state.updater.configDirty && state.updater.config) {
+          state.updater.config = { ...state.updater.config, hasToken: saved.hasToken === true, tokenSource: asStr(saved.tokenSource, "none") };
+        } else {
+          state.updater.config = saved;
+          applyUpdaterConfigToForm(saved);
+        }
+      }
+      toast("已清除访问令牌");
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      state.updater.error = msg;
+      toast("清除令牌失败：" + msg, "err");
+    } finally {
+      state.updater.clearingToken = false;
+      renderUpdaterCard();
+    }
+  }
+
+  async function runUpdateCheck({ silent = false, autoSaveDirty = true } = {}) {
+    if (!cap("updater") || state.updater.checking) return null;
+    const hasPendingToken = Boolean(asStr($("#upd-token")?.value).trim());
+    if (autoSaveDirty && (state.updater.configDirty || hasPendingToken)) {
+      const savedOk = await saveUpdaterConfigFromForm({ silentOk: true });
+      if (!savedOk) return null;
+    }
+    const configuredUrl = asStr(state.updater.config?.manifestUrl).trim();
+    if (!configuredUrl) {
+      if (!silent) {
+        const msg = UPDATER_ERR_ZH.not_configured;
+        state.updater.error = msg;
+        renderUpdaterCard();
+        toast(msg, "warn");
+      }
+      return null;
+    }
+    state.updater.checking = true;
+    if (!silent) state.updater.error = "";
+    renderUpdaterCard();
+    try {
+      const opts = state.updater.config?.route ? { route: state.updater.config.route } : {};
+      const res = await A.checkUpdates(opts);
+      state.updater.check = res;
+      state.updater.checkAt = Date.now();
+      state.updater.error = "";
+      state.updater.lastErrRoute = "";
+      state.updater.hasAvailable = computeHasAvailableUpdates(res);
+      if (!silent) {
+        const comps = res && typeof res.components === "object" ? res.components : {};
+        const availCnt = UPDATER_COMPONENTS.filter((m) => comps[m.key]?.status === "update_available").length;
+        toast(availCnt > 0 ? `检查完成：发现 ${availCnt} 个组件有新版本` : "检查完成，当前组件均已是最新");
+      }
+      return res;
+    } catch (e) {
+      if (!silent) {
+        const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+        state.updater.error = msg;
+        state.updater.lastErrRoute = updaterRouteText(e?.data);
+        toast("检查更新失败：" + msg, "err");
+      }
+      return null;
+    } finally {
+      state.updater.checking = false;
+      renderUpdaterCard();
+    }
+  }
+
+  async function runApplyUpdate(comp, fallbackSha = "") {
+    if (!cap("updater") || state.updater.applyingComp || state.updater.status?.active) return;
+    const key = asLow(comp);
+    if (!safeGet(UPDATER_COMP_MAP, key, null)) return;
+    const checkComp = state.updater.check?.components?.[key];
+    const sha = asStr(checkComp?.latestSha256 || fallbackSha).trim().toLowerCase();
+    state.updater.applyingComp = key;
+    state.updater.error = "";
+    renderUpdaterCard();
+    try {
+      const route = state.updater.selectedRoute === "direct" ? "direct" : "auto";
+      const res = await A.applyUpdate(key, sha || undefined, { route });
+      const jid = asStr(res?.jobId);
+      state.updater.status = {
+        ...(state.updater.status && typeof state.updater.status === "object" ? state.updater.status : {}),
+        active: true,
+        job: {
+          jobId: jid,
+          component: key,
+          phase: asStr(res?.phase, "starting"),
+          downloadedBytes: 0,
+          totalBytes: Number(checkComp?.size) || 0,
+          percent: 0,
+          latestVersion: checkComp?.latestVersion || null,
+          latestId: checkComp?.latestId || null,
+          latestSha256: sha || null,
+          restartRequired: Boolean(checkComp?.requiresRestart),
+        },
+      };
+      state.updater.statusAt = Date.now();
+      renderUpdaterCard();
+      scheduleUpdaterPoll(250);
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      state.updater.error = msg;
+      toast(`启动 ${updaterCompLabel(key)} 更新失败：${msg}`, "err");
+    } finally {
+      state.updater.applyingComp = "";
+      renderUpdaterCard();
+    }
+  }
+
+  async function runCancelUpdate() {
+    if (!cap("updater")) return;
+    const jid = asStr(state.updater.status?.job?.jobId).trim();
+    try {
+      await A.cancelUpdate(jid || undefined);
+      pollUpdaterStatusOnce();
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      toast("取消失败：" + msg, "err");
+    }
+  }
+
+  async function runRollbackUpdate(comp) {
+    if (!cap("updater") || state.updater.rollingBackComp || state.updater.status?.active) return;
+    const key = asLow(comp);
+    const meta = safeGet(UPDATER_COMP_MAP, key, null);
+    if (!meta || !meta.canRollback) return;
+    const { ok } = await confirmDialog({
+      title: "确认回退组件",
+      message: `确认将「${meta.label}」回退到上一版本备份？${key === "cdb" ? "回退将立即生效。" : "回退完成后需重启程序生效。"}`,
+      okText: "确认回退",
+      cancelText: "取消",
+      danger: true,
+      enterConfirms: false,
+    });
+    if (!ok) return;
+    state.updater.rollingBackComp = key;
+    state.updater.error = "";
+    renderUpdaterCard();
+    try {
+      const res = await A.rollbackUpdate(key);
+      const needRestart = res?.restartRequired === true;
+      toast(`已回退 ${meta.label}${needRestart ? "，请重启程序生效" : ""}`);
+      await loadUpdaterState(false).catch(() => {});
+      await refreshAll(true, false).catch(() => {});
+      if (asStr(state.updater.config?.manifestUrl).trim() && state.updater.check) {
+        runUpdateCheck({ silent: true, autoSaveDirty: false }).catch(() => {});
+      }
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      state.updater.error = msg;
+      toast(`回退 ${meta.label} 失败：${msg}`, "err");
+    } finally {
+      state.updater.rollingBackComp = "";
+      renderUpdaterCard();
+    }
+  }
+
+  async function runRestartForUpdate() {
+    if (!cap("updater") || state.updater.restarting) return;
+    const running = getUpdaterRunningProfiles();
+    if (running > 0) {
+      toast(`当前有 ${running} 个运行中的窗口，请先关闭全部窗口后再重启`, "warn");
+      return;
+    }
+    const { ok } = await confirmDialog({
+      title: "立即重启 Kameleo",
+      message: "即将重启本地服务 / 主程序以应用已安装的更新，重启期间页面将短暂断开并在恢复后自动刷新。",
+      okText: "立即重启",
+      cancelText: "取消",
+      danger: false,
+      enterConfirms: false,
+    });
+    if (!ok) return;
+    state.updater.restarting = true;
+    state.updater.error = "";
+    stopUpdaterPoll();
+    renderUpdaterCard();
+    try {
+      await A.restartForUpdate();
+      toast("正在重启，等待服务恢复后自动刷新页面…");
+      const startedAt = Date.now();
+      const deadline = startedAt + 60000;
+      let sawDown = false;
+      const pollBack = async () => {
+        if (!state.updater.restarting) return;
+        if (Date.now() > deadline) {
+          state.updater.restarting = false;
+          state.updater.error = "等待服务重启超时，请手动刷新页面或重新打开 Kameleo。";
+          renderUpdaterCard();
+          toast("等待重启超时，请手动刷新页面", "warn");
+          return;
+        }
+        try {
+          await A.getHealth();
+          // Reload once the restarted instance responds (prefer after brief drop or 2.5s elapsed).
+          if (sawDown || Date.now() - startedAt >= 2500) {
+            window.location.reload();
+            return;
+          }
+        } catch (err) {
+          // A newly restarted engine rotates its random API token when KAMELEO_API_TOKEN is unset:
+          // HTTP 401 proves the restarted instance is live and ready for a fresh page load.
+          if (Number(err?.status) === 401) {
+            window.location.reload();
+            return;
+          }
+          sawDown = true;
+        }
+        state.updater.restartTimer = setTimeout(pollBack, 1000);
+      };
+      state.updater.restartTimer = setTimeout(pollBack, 1200);
+    } catch (e) {
+      state.updater.restarting = false;
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      state.updater.error = msg;
+      toast("重启失败：" + msg, "err");
+      renderUpdaterCard();
+    }
+  }
+
+  async function maybeAutoCheckUpdates() {
+    if (state.updater.autoChecked || !cap("updater")) return;
+    state.updater.autoChecked = true;
+    try {
+      const [cfgRes, stRes] = await Promise.allSettled([A.getUpdateConfig(), A.getUpdateStatus()]);
+      if (!cap("updater")) return;
+      const cfg = cfgRes.status === "fulfilled" && cfgRes.value && typeof cfgRes.value === "object" ? cfgRes.value : null;
+      if (cfg) state.updater.config = cfg;
+      if (stRes.status === "fulfilled" && stRes.value && typeof stRes.value === "object") {
+        state.updater.status = stRes.value;
+        state.updater.statusAt = Date.now();
+        if (stRes.value.active === true) scheduleUpdaterPoll(UPDATER_POLL_MS);
+        else if (stRes.value.job?.jobId && !UPDATER_ACTIVE_PHASES.has(asLow(stRes.value.job.phase))) {
+          state.updater.lastDoneJobId = asStr(stRes.value.job.jobId);
+        }
+      }
+      renderUpdaterNavDot();
+      if (cfg && cfg.autoCheck === true && asStr(cfg.manifestUrl).trim() !== "") {
+        const res = await A.checkUpdates({});
+        if (res && typeof res === "object") {
+          state.updater.check = res;
+          state.updater.checkAt = Date.now();
+          state.updater.hasAvailable = computeHasAvailableUpdates(res);
+          renderUpdaterNavDot();
+          if ($("#modal-health")?.classList.contains("open")) renderUpdaterCard();
+        }
+      }
+    } catch {
+      // Strictly silent on boot: never prompt errors when offline or feed unreachable.
+    }
+  }
+
+  async function deleteInstalledKernel(kid) {
+    const cleanId = asStr(kid).trim();
+    if (!cleanId || !cap("updater") || state.deletingKernelIds.has(cleanId)) return;
+    const item = state.kernels.find((k) => asStr(k?.id).trim() === cleanId);
+    const verDesc = item ? `${asLow(item.engine) === "junglefox" ? "Junglefox" : "Chroma"} ${asStr(item.fullVersion || item.majorVersion)} (${cleanId})` : cleanId;
+    const { ok } = await confirmDialog({
+      title: "删除旧内核",
+      message: `确认永久删除内核目录「${verDesc}」？此操作不可撤销。`,
+      okText: "确认删除",
+      cancelText: "取消",
+      danger: true,
+      enterConfirms: false,
+    });
+    if (!ok) return;
+    state.deletingKernelIds.add(cleanId);
+    renderKernelsView();
+    try {
+      const res = await A.deleteKernel(cleanId, false);
+      const freed = Number(res?.freedBytes);
+      const freedText = Number.isFinite(freed) && freed > 0 ? `，已释放 ${fmtUpdaterMb(freed)}` : "";
+      toast(`已删除内核 ${cleanId}${freedText}`);
+      await refreshAll(true, false).catch(() => {});
+    } catch (e) {
+      const msg = updaterErrorText(e?.data?.code, e?.message, Number(e?.status) || 0, "");
+      toast("删除内核失败：" + msg, "err");
+    } finally {
+      state.deletingKernelIds.delete(cleanId);
+      renderKernelsView();
+    }
   }
 
   function openCommandPalette() {
@@ -9248,6 +10472,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         renderKernelsView();
       } catch (e) { toast("安装失败: " + e.message, "err"); }
     };
+    $("#kernels-grid").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-del-kernel]");
+      if (!b || b.disabled) return;
+      deleteInstalledKernel(b.dataset.delKernel);
+    });
 
     $("#btn-ck-save").onclick = async () => {
       const id = state.cookieProfileId;
@@ -9386,6 +10615,46 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       syncRefreshRouteCard();
     });
     $("#btn-sys-proxy-recheck").onclick = () => loadSysProxyStatus();
+    // Online Updater card (Settings modal)
+    const markUpdaterDirty = () => { state.updater.configDirty = true; };
+    $("#upd-manifest-url")?.addEventListener("input", () => { markUpdaterDirty(); renderUpdaterHttpWarn(); });
+    $("#upd-pubkey")?.addEventListener("input", markUpdaterDirty);
+    $("#upd-allow-http")?.addEventListener("change", () => { markUpdaterDirty(); renderUpdaterHttpWarn(); });
+    $("#upd-auto-check")?.addEventListener("change", markUpdaterDirty);
+    $("#upd-route")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-upd-route]");
+      if (!b || b.disabled) return;
+      const route = b.dataset.updRoute === "direct" ? "direct" : "auto";
+      if (state.updater.selectedRoute !== route) {
+        state.updater.selectedRoute = route;
+        markUpdaterDirty();
+        renderUpdaterRouteButtons();
+      }
+    });
+    $("#btn-upd-save")?.addEventListener("click", () => { saveUpdaterConfigFromForm(); });
+    $("#btn-upd-check")?.addEventListener("click", () => { runUpdateCheck({ silent: false, autoSaveDirty: true }); });
+    $("#btn-upd-clear-token")?.addEventListener("click", () => { clearUpdaterToken(); });
+    $("#btn-upd-cancel")?.addEventListener("click", () => { runCancelUpdate(); });
+    $("#btn-upd-restart")?.addEventListener("click", () => { runRestartForUpdate(); });
+    const onUpdaterCompClick = (e) => {
+      const applyBtn = e.target.closest("[data-upd-apply]");
+      if (applyBtn && !applyBtn.disabled) {
+        runApplyUpdate(applyBtn.dataset.updApply, applyBtn.dataset.updSha || "");
+        return;
+      }
+      const rbBtn = e.target.closest("[data-upd-rollback]");
+      if (rbBtn && !rbBtn.disabled) {
+        runRollbackUpdate(rbBtn.dataset.updRollback);
+      }
+    };
+    $("#upd-comp-list")?.addEventListener("click", onUpdaterCompClick);
+    $("#upd-rollback-strip")?.addEventListener("click", onUpdaterCompClick);
+    window.addEventListener("pagehide", () => {
+      stopUpdaterPoll();
+      stopUpdaterRestartPoll();
+      const tok = $("#upd-token");
+      if (tok) tok.value = "";
+    });
     $("#btn-health-stop-all").onclick = async () => {
       if (!confirm("确认优雅关闭全部运行中的浏览器窗口？")) return;
       try { await A.stopAllProfiles(); toast("已优雅关闭全部运行中的浏览器窗口"); closeMask("#modal-health"); await refreshAll(true); }

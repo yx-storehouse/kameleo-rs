@@ -2450,8 +2450,9 @@
   // older engine (flag missing or false) keeps every v2.1.2 behaviour. Never probed with requests
   // instead (probing /api/tools/refresh-proxy would really call a provider's rotation URL).
   // vaultRev (2.1.5+): the vault answers carry rev / epoch (see noteVaultRev).
-  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy", "vaultRev"]);
-  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false, vaultRev: false };
+  // updater (2.2.0+): modular online updater (/api/update/*) and DELETE /api/kernels/{id}.
+  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy", "vaultRev", "updater"]);
+  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false, vaultRev: false, updater: false };
   async function getHealth() {
     const res = await apiFetch("/api/health");
     // An odd answer (not the health object) keeps what the last good one said.
@@ -2474,6 +2475,13 @@
 
   async function installKernel(archivePath) {
     return await apiFetch("/api/kernels/install", { method: "POST", json: { archivePath } });
+  }
+
+  async function deleteKernel(id, force = false) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("缺少内核 ID");
+    const qs = force === true ? "?force=true" : "";
+    return await apiFetch(`/api/kernels/${encodeURIComponent(cleanId)}${qs}`, { method: "DELETE" });
   }
 
   // --------------------------------------------------------------------------
@@ -3280,6 +3288,114 @@
     return await apiFetch("/api/tools/system-proxy");
   }
 
+  // Modular Online Updater (engine 2.2.0+, health.updater): talks to /api/update/* directly.
+  // The optional Bearer token is strictly transient inside saveUpdateConfig: never cached in
+  // memory, never written to localStorage, never logged, and scrubbed if an error echoes it.
+  const UPDATE_CHECK_TIMEOUT_MS = 45000;
+  function scrubUpdateSecret(text, secret) {
+    let s = typeof text === "string" ? text : String(text || "");
+    if (secret && typeof secret === "string" && secret.length >= 4 && s.includes(secret)) {
+      s = s.split(secret).join("[REDACTED]");
+    }
+    return s.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]");
+  }
+  function sanitizeUpdateConfigResp(res) {
+    if (!res || typeof res !== "object" || Array.isArray(res)) return res;
+    if (!hasOwn(res, "token")) return res;
+    const clean = { ...res };
+    delete clean.token;
+    return clean;
+  }
+  async function getUpdateConfig() {
+    return sanitizeUpdateConfigResp(await apiFetch("/api/update/config"));
+  }
+  async function saveUpdateConfig(patch = {}) {
+    const p = patch && typeof patch === "object" ? patch : {};
+    const body = {};
+    let sentToken = "";
+    if (hasOwn(p, "manifestUrl")) body.manifestUrl = String(p.manifestUrl ?? "").trim();
+    if (hasOwn(p, "route")) body.route = p.route === "direct" ? "direct" : "auto";
+    if (hasOwn(p, "publicKey")) body.publicKey = String(p.publicKey ?? "").trim();
+    if (hasOwn(p, "allowHttp")) body.allowHttp = Boolean(p.allowHttp);
+    if (hasOwn(p, "autoCheck")) body.autoCheck = Boolean(p.autoCheck);
+    if (hasOwn(p, "token") && p.token !== undefined) {
+      if (p.token === null) {
+        body.token = null;
+      } else {
+        sentToken = String(p.token);
+        body.token = sentToken;
+      }
+    }
+    try {
+      return sanitizeUpdateConfigResp(await apiFetch("/api/update/config", { method: "PUT", json: body }));
+    } catch (e) {
+      if (e && typeof e === "object") {
+        if (typeof e.message === "string") e.message = scrubUpdateSecret(e.message, sentToken);
+        if (e.data && typeof e.data === "object" && !Array.isArray(e.data)) {
+          const cleanData = { ...e.data };
+          delete cleanData.token;
+          if (typeof cleanData.error === "string") cleanData.error = scrubUpdateSecret(cleanData.error, sentToken);
+          e.data = cleanData;
+        } else if (typeof e.data === "string") {
+          e.data = scrubUpdateSecret(e.data, sentToken);
+        }
+      }
+      throw e;
+    } finally {
+      if (hasOwn(body, "token")) body.token = "";
+      sentToken = "";
+    }
+  }
+  async function checkUpdates(opts = {}) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const body = {};
+    if (o.route === "auto" || o.route === "direct") body.route = o.route;
+    if (o.signal) {
+      return await apiFetch("/api/update/check", { method: "POST", json: body, signal: o.signal });
+    }
+    const timeoutMs = Number(o.timeoutMs) > 0 ? Number(o.timeoutMs) : UPDATE_CHECK_TIMEOUT_MS;
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+    try {
+      return await apiFetch("/api/update/check", { method: "POST", json: body, signal: ctl.signal });
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error(`检查更新超时（${Math.round(timeoutMs / 1000)} 秒内无响应）`);
+        err.timeout = true;
+        err.data = { ok: false, code: "timeout", error: err.message };
+        throw err;
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function applyUpdate(component, expectedSha256, opts = {}) {
+    const body = { component: String(component || "").trim() };
+    if (typeof expectedSha256 === "string" && expectedSha256.trim()) {
+      body.expectedSha256 = expectedSha256.trim().toLowerCase();
+    }
+    if (opts && typeof opts === "object" && (opts.route === "auto" || opts.route === "direct")) {
+      body.route = opts.route;
+    }
+    return await apiFetch("/api/update/apply", { method: "POST", json: body });
+  }
+  async function getUpdateStatus(opts = {}) {
+    const fetchOpts = opts && Number(opts.timeoutMs) > 0 ? { timeoutMs: Number(opts.timeoutMs) } : {};
+    return await apiFetch("/api/update/status", fetchOpts);
+  }
+  async function cancelUpdate(jobId) {
+    const body = typeof jobId === "string" && jobId.trim() ? { jobId: jobId.trim() } : {};
+    return await apiFetch("/api/update/cancel", { method: "POST", json: body });
+  }
+  async function rollbackUpdate(component) {
+    return await apiFetch("/api/update/rollback", { method: "POST", json: { component: String(component || "").trim() } });
+  }
+  async function restartForUpdate() {
+    return await apiFetch("/api/update/restart", { method: "POST", json: {} });
+  }
+
   function cacheProxyGeo(profileId, geo) {
     if (!extras.proxyGeoCache || typeof extras.proxyGeoCache !== "object") {
       extras.proxyGeoCache = Object.create(null);
@@ -3330,6 +3446,7 @@
     engineCap,
     listKernels,
     installKernel,
+    deleteKernel,
     listProfiles,
     getProfile,
     createProfile,
@@ -3365,6 +3482,14 @@
     testProxy,
     refreshProxy,
     getSystemProxy,
+    getUpdateConfig,
+    saveUpdateConfig,
+    checkUpdates,
+    applyUpdate,
+    getUpdateStatus,
+    cancelUpdate,
+    rollbackUpdate,
+    restartForUpdate,
     cacheProxyGeo,
     getCookies,
     setCookies,
