@@ -48,6 +48,7 @@ pub struct RunningInstance {
     pub automation_protocol: String,
     pub kernel_path: String,
     pub started_at: f64,
+    pub headless: bool,
     pub proxy_tunnel: Option<ProxyTunnelHandle>,
     pub webrtc_blackhole_tunnel: Option<ProxyTunnelHandle>,
     pub temp_kpp_dir: Option<PathBuf>,
@@ -680,6 +681,8 @@ pub struct RunningStatusSnapshot {
     pub automation_protocol: String,
     pub kernel_path: String,
     pub started_at: f64,
+    pub pid: Option<u32>,
+    pub headless: bool,
     pub resolved_geo: Option<ProxyGeoInfo>,
     pub effective_webrtc: Value,
     pub effective_timezone: Option<String>,
@@ -4190,6 +4193,90 @@ fn jf_process_creation_time(pid: u32) -> Option<u64> {
 }
 
 #[cfg(windows)]
+fn toolhelp_parent_pid_map() -> HashMap<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut map = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut pe) != 0;
+        while more {
+            map.insert(pe.th32ProcessID, pe.th32ParentProcessID);
+            more = Process32NextW(snap, &mut pe) != 0;
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+#[cfg(any(windows, test))]
+fn ancestor_matches_root_pid_with_times<F>(
+    pid: u32,
+    root_pid: u32,
+    parents: &HashMap<u32, u32>,
+    mut creation_time: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u64>,
+{
+    if pid == 0 || root_pid == 0 {
+        return false;
+    }
+    if pid == root_pid {
+        return true;
+    }
+    let mut cur = pid;
+    let mut cur_ct = creation_time(cur);
+    let mut seen = [0u32; 16];
+    for i in 0..seen.len() {
+        seen[i] = cur;
+        let Some(&ppid) = parents.get(&cur) else {
+            return false;
+        };
+        if ppid == 0 || ppid == cur {
+            return false;
+        }
+        // Defend against intermediate PID reuse: a genuine child cannot predate its parent.
+        let parent_ct = creation_time(ppid);
+        if let (Some(c), Some(p)) = (cur_ct, parent_ct) {
+            if c < p {
+                return false;
+            }
+        }
+        if ppid == root_pid {
+            return true;
+        }
+        if seen[..=i].contains(&ppid) {
+            return false;
+        }
+        cur = ppid;
+        cur_ct = parent_ct;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ancestor_matches_root_pid(pid: u32, root_pid: u32, parents: &HashMap<u32, u32>) -> bool {
+    let mut cache: HashMap<u32, Option<u64>> = HashMap::new();
+    ancestor_matches_root_pid_with_times(pid, root_pid, parents, |p| {
+        *cache.entry(p).or_insert_with(|| jf_process_creation_time(p))
+    })
+}
+
+#[cfg(all(not(windows), test))]
+fn ancestor_matches_root_pid(pid: u32, root_pid: u32, parents: &HashMap<u32, u32>) -> bool {
+    ancestor_matches_root_pid_with_times(pid, root_pid, parents, |_| None)
+}
+
+#[cfg(windows)]
 fn jf_parent_pid(pid: u32) -> Option<u32> {
     #[repr(C)]
     struct ProcessEntry32W {
@@ -5529,29 +5616,159 @@ impl BrowserRuntimeManager {
         paths
     }
 
+    fn snapshot_from_instance(inst: &RunningInstance) -> RunningStatusSnapshot {
+        RunningStatusSnapshot {
+            profile_id: inst.profile_id.clone(),
+            cdp_port: inst.cdp_port,
+            cdp_http_url: inst.cdp_http_url(),
+            cdp_ws_url: inst.cdp_ws_url.clone(),
+            automation_protocol: inst.automation_protocol.clone(),
+            kernel_path: inst.kernel_path.clone(),
+            started_at: inst.started_at,
+            pid: inst.child.id(),
+            headless: inst.headless,
+            resolved_geo: inst.resolved_geo.clone(),
+            effective_webrtc: inst.effective_webrtc.clone(),
+            effective_timezone: inst.effective_timezone.clone(),
+            warnings: inst.warnings.clone(),
+        }
+    }
+
     pub fn get_running_snapshot(&self, profile_id: &str) -> Option<RunningStatusSnapshot> {
         let (snap, dead) = {
             let mut map = self.running.lock().unwrap();
             let dead = Self::drain_dead_locked(&mut map);
-            let snap = map.get(profile_id).map(|inst| RunningStatusSnapshot {
-                profile_id: inst.profile_id.clone(),
-                cdp_port: inst.cdp_port,
-                cdp_http_url: inst.cdp_http_url(),
-                cdp_ws_url: inst.cdp_ws_url.clone(),
-                automation_protocol: inst.automation_protocol.clone(),
-                kernel_path: inst.kernel_path.clone(),
-                started_at: inst.started_at,
-                resolved_geo: inst.resolved_geo.clone(),
-                effective_webrtc: inst.effective_webrtc.clone(),
-                effective_timezone: inst.effective_timezone.clone(),
-                warnings: inst.warnings.clone(),
-            });
+            let snap = map.get(profile_id).map(Self::snapshot_from_instance);
             (snap, dead)
         };
         if !dead.is_empty() {
             Self::cleanup_dead_instances(dead);
         }
         snap
+    }
+
+    /// Snapshot all currently live running browser instances (draining exited ones first),
+    /// deterministically ordered by `(started_at, profile_id)`.
+    pub fn list_running_snapshots(&self) -> Vec<RunningStatusSnapshot> {
+        let (mut snaps, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            let snaps: Vec<RunningStatusSnapshot> =
+                map.values().map(Self::snapshot_from_instance).collect();
+            (snaps, dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        snaps.sort_by(|a, b| {
+            a.started_at
+                .total_cmp(&b.started_at)
+                .then_with(|| a.profile_id.cmp(&b.profile_id))
+        });
+        snaps
+    }
+
+    /// Return `true` when `pid` belongs to the live running browser process tree of `profile_id`
+    /// (direct root PID, Windows `KillOnCloseJob` membership, or ToolHelp parent-PID walk fallback
+    /// when no Job Object is attached). Releases the `running` lock before any ToolHelp snapshot.
+    pub fn owns_process_pid(&self, profile_id: &str, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let fallback_root: Option<u32> = {
+            let map = self.running.lock().unwrap();
+            let Some(inst) = map.get(profile_id) else {
+                return false;
+            };
+            if inst.child.id() == Some(pid) {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                if let Some(ref job) = inst.instance_job {
+                    return job.contains_pid(pid);
+                }
+            }
+            inst.child.id()
+        };
+        #[cfg(windows)]
+        if let Some(root_pid) = fallback_root {
+            let parents = toolhelp_parent_pid_map();
+            return ancestor_matches_root_pid(pid, root_pid, &parents);
+        }
+        #[cfg(not(windows))]
+        let _ = fallback_root;
+        false
+    }
+
+    /// Map each candidate OS process ID in `candidate_pids` to the owning live `profile_id`
+    /// using a single brief `running` lock acquisition (reusing each instance's `KillOnCloseJob`
+    /// on Windows, with a single lock-free ToolHelp parent-PID snapshot fallback for any jobless
+    /// instance).
+    pub fn match_pids_to_profiles(&self, candidate_pids: &[u32]) -> HashMap<u32, String> {
+        let mut unique: Vec<u32> = Vec::with_capacity(candidate_pids.len());
+        let mut seen = HashSet::with_capacity(candidate_pids.len());
+        for &pid in candidate_pids {
+            if pid != 0 && seen.insert(pid) {
+                unique.push(pid);
+            }
+        }
+        if unique.is_empty() {
+            return HashMap::new();
+        }
+        let mut matched: HashMap<u32, String> = HashMap::new();
+        let mut jobless_roots: Vec<(u32, String)> = Vec::new();
+        let dead = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            for &pid in &unique {
+                for inst in map.values() {
+                    if inst.child.id() == Some(pid) {
+                        matched.insert(pid, inst.profile_id.clone());
+                        break;
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref job) = inst.instance_job {
+                        if job.contains_pid(pid) {
+                            matched.insert(pid, inst.profile_id.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                for inst in map.values() {
+                    if inst.instance_job.is_none() {
+                        if let Some(root_pid) = inst.child.id() {
+                            jobless_roots.push((root_pid, inst.profile_id.clone()));
+                        }
+                    }
+                }
+            }
+            dead
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        #[cfg(windows)]
+        if !jobless_roots.is_empty() && matched.len() < unique.len() {
+            let parents = toolhelp_parent_pid_map();
+            for &pid in &unique {
+                if matched.contains_key(&pid) {
+                    continue;
+                }
+                for (root_pid, prof_id) in &jobless_roots {
+                    if ancestor_matches_root_pid(pid, *root_pid, &parents) {
+                        matched.insert(pid, prof_id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = jobless_roots;
+        matched
     }
 
     pub fn list_status_map(&self) -> HashMap<String, Value> {
@@ -5569,6 +5786,7 @@ impl BrowserRuntimeManager {
                             "automationProtocol": inst.automation_protocol,
                             "kernelPath": inst.kernel_path,
                             "startedAt": inst.started_at,
+                            "headless": inst.headless,
                             "resolvedGeo": inst.resolved_geo,
                             "effectiveWebRtc": inst.effective_webrtc,
                             "effectiveTimezone": inst.effective_timezone,
@@ -5615,19 +5833,7 @@ impl BrowserRuntimeManager {
             let dead = Self::drain_dead_locked(&mut r);
             if let Some(inst) = r.get(profile_id) {
                 (
-                    Some(RunningStatusSnapshot {
-                        profile_id: inst.profile_id.clone(),
-                        cdp_port: inst.cdp_port,
-                        cdp_http_url: inst.cdp_http_url(),
-                        cdp_ws_url: inst.cdp_ws_url.clone(),
-                        automation_protocol: inst.automation_protocol.clone(),
-                        kernel_path: inst.kernel_path.clone(),
-                        started_at: inst.started_at,
-                        resolved_geo: inst.resolved_geo.clone(),
-                        effective_webrtc: inst.effective_webrtc.clone(),
-                        effective_timezone: inst.effective_timezone.clone(),
-                        warnings: inst.warnings.clone(),
-                    }),
+                    Some(Self::snapshot_from_instance(inst)),
                     dead,
                     None,
                 )
@@ -6177,6 +6383,14 @@ impl BrowserRuntimeManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
+        let chroma_headless = prof
+            .pointer("/browserSettings/headless")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || args.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                low == "--headless" || low.starts_with("--headless=")
+            });
         let snap = RunningStatusSnapshot {
             profile_id: profile_id.to_string(),
             cdp_port,
@@ -6185,6 +6399,8 @@ impl BrowserRuntimeManager {
             automation_protocol: "cdp".into(),
             kernel_path: chrome_exe.to_string_lossy().into_owned(),
             started_at,
+            pid: cleanup.child.as_ref().and_then(Child::id),
+            headless: chroma_headless,
             resolved_geo: resolved_geo.clone(),
             effective_webrtc: effective_webrtc.clone(),
             effective_timezone: effective_timezone.clone(),
@@ -6249,6 +6465,7 @@ impl BrowserRuntimeManager {
                 automation_protocol: "cdp".into(),
                 kernel_path: snap.kernel_path.clone(),
                 started_at,
+                headless: chroma_headless,
                 proxy_tunnel: cleanup.proxy_tunnel.take(),
                 webrtc_blackhole_tunnel: cleanup.webrtc_blackhole_tunnel.take(),
                 temp_kpp_dir: cleanup.temp_kpp_dir.take(),
@@ -7243,6 +7460,8 @@ impl BrowserRuntimeManager {
             automation_protocol: "juggler".into(),
             kernel_path: firefox_exe.to_string_lossy().into_owned(),
             started_at,
+            pid: cleanup.child.as_ref().and_then(Child::id),
+            headless: jf_headless,
             resolved_geo: resolved_geo.clone(),
             effective_webrtc: wr_opt.clone(),
             effective_timezone: tz_val.clone(),
@@ -7267,6 +7486,7 @@ impl BrowserRuntimeManager {
                 automation_protocol: "juggler".into(),
                 kernel_path: snap.kernel_path.clone(),
                 started_at,
+                headless: jf_headless,
                 proxy_tunnel: cleanup.proxy_tunnel.take(),
                 webrtc_blackhole_tunnel: None,
                 temp_kpp_dir: cleanup.temp_kpp_dir.take(),
@@ -9343,6 +9563,7 @@ mod geo_cache_tests {
             automation_protocol: "cdp".into(),
             kernel_path: String::new(),
             started_at: 0.0,
+            headless: false,
             proxy_tunnel: Some(relay),
             webrtc_blackhole_tunnel: Some(sink),
             temp_kpp_dir: None,
@@ -11683,6 +11904,8 @@ mod integration_fix_tests {
             automation_protocol: "cdp".into(),
             kernel_path: String::new(),
             started_at: 0.0,
+            pid: None,
+            headless: false,
             resolved_geo: None,
             effective_webrtc: Value::Null,
             effective_timezone: None,
@@ -12248,6 +12471,8 @@ mod r3_tests {
             automation_protocol: "cdp".into(),
             kernel_path: String::new(),
             started_at: 0.0,
+            pid: None,
+            headless: false,
             resolved_geo: None,
             effective_webrtc: Value::Null,
             effective_timezone: None,
@@ -12426,6 +12651,169 @@ mod r3_tests {
                 assert_eq!(purge_junglefox_session_restore(&bdir), 1);
                 assert!(fs::symlink_metadata(&backups).is_err(), "the junction itself is removed");
                 assert!(outside.join("recovery.jsonlz4").exists(), "the junction target is never followed");
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ancestor_matches_root_pid_walks_tree_and_guards_cycles() {
+        let mut parents = HashMap::new();
+        parents.insert(200, 100);
+        parents.insert(300, 200);
+        parents.insert(400, 300);
+        let no_times = |_: u32| -> Option<u64> { None };
+        // Direct match and multi-hop descendant
+        assert!(ancestor_matches_root_pid_with_times(100, 100, &parents, no_times));
+        assert!(ancestor_matches_root_pid_with_times(200, 100, &parents, no_times));
+        assert!(ancestor_matches_root_pid_with_times(400, 100, &parents, no_times));
+        // Unrelated & zero
+        assert!(!ancestor_matches_root_pid_with_times(0, 100, &parents, no_times));
+        assert!(!ancestor_matches_root_pid_with_times(100, 0, &parents, no_times));
+        assert!(!ancestor_matches_root_pid_with_times(999, 100, &parents, no_times));
+        assert!(!ancestor_matches_root_pid_with_times(100, 400, &parents, no_times));
+        // Cycle guard (must terminate without looping)
+        parents.insert(501, 502);
+        parents.insert(502, 501);
+        assert!(!ancestor_matches_root_pid_with_times(501, 100, &parents, no_times));
+        // Self-parent guard
+        parents.insert(600, 600);
+        assert!(!ancestor_matches_root_pid_with_times(600, 100, &parents, no_times));
+        // Depth > 16 guard
+        for p in 1001..=1025 {
+            parents.insert(p, p - 1);
+        }
+        assert!(ancestor_matches_root_pid_with_times(1016, 1000, &parents, no_times));
+        assert!(!ancestor_matches_root_pid_with_times(1017, 1000, &parents, no_times));
+
+        // Creation-time PID-reuse guard: child (t=50) cannot predate intermediate parent (t=100).
+        let times_valid = |p: u32| match p {
+            100 => Some(10),
+            200 => Some(20),
+            300 => Some(30),
+            _ => None,
+        };
+        assert!(ancestor_matches_root_pid_with_times(300, 100, &parents, times_valid));
+        let times_reused = |p: u32| match p {
+            100 => Some(10),
+            200 => Some(100), // recycled PID created AFTER child 300!
+            300 => Some(50),
+            _ => None,
+        };
+        assert!(!ancestor_matches_root_pid_with_times(300, 100, &parents, times_reused));
+    }
+
+    #[tokio::test]
+    async fn running_snapshots_and_pid_ownership_include_headless_and_sort_order() {
+        let tmp = std::env::temp_dir().join(format!("km_rt_snap_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let m = BrowserRuntimeManager::new(cfg, store);
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+                c.creation_flags(0x0800_0000);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = Command::new("sleep");
+                c.arg("30");
+                c
+            };
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let c_a = spawn_sleeper();
+        let c_b = spawn_sleeper();
+        let pid_a = c_a.id().expect("child a pid");
+        let pid_b = c_b.id().expect("child b pid");
+
+        {
+            let mut map = m.running.lock().unwrap();
+            map.insert(
+                "prof-b".into(),
+                RunningInstance {
+                    profile_id: "prof-b".into(),
+                    profile_dir: tmp.join("prof-b"),
+                    child: c_b,
+                    cdp_port: 41002,
+                    cdp_ws_url: "ws://127.0.0.1:41002/b".into(),
+                    automation_protocol: "juggler".into(),
+                    kernel_path: String::new(),
+                    started_at: 20.0,
+                    headless: true,
+                    proxy_tunnel: None,
+                    webrtc_blackhole_tunnel: None,
+                    temp_kpp_dir: None,
+                    resolved_geo: None,
+                    effective_webrtc: Value::Null,
+                    effective_timezone: None,
+                    emulation_shutdown: None,
+                    warnings: Vec::new(),
+                    #[cfg(windows)]
+                    instance_job: None,
+                },
+            );
+            map.insert(
+                "prof-a".into(),
+                RunningInstance {
+                    profile_id: "prof-a".into(),
+                    profile_dir: tmp.join("prof-a"),
+                    child: c_a,
+                    cdp_port: 41001,
+                    cdp_ws_url: "ws://127.0.0.1:41001/a".into(),
+                    automation_protocol: "cdp".into(),
+                    kernel_path: String::new(),
+                    started_at: 10.0,
+                    headless: false,
+                    proxy_tunnel: None,
+                    webrtc_blackhole_tunnel: None,
+                    temp_kpp_dir: None,
+                    resolved_geo: None,
+                    effective_webrtc: Value::Null,
+                    effective_timezone: None,
+                    emulation_shutdown: None,
+                    warnings: Vec::new(),
+                    #[cfg(windows)]
+                    instance_job: None,
+                },
+            );
+        }
+
+        let snaps = m.list_running_snapshots();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].profile_id, "prof-a");
+        assert_eq!(snaps[0].pid, Some(pid_a));
+        assert!(!snaps[0].headless);
+        assert_eq!(snaps[1].profile_id, "prof-b");
+        assert_eq!(snaps[1].pid, Some(pid_b));
+        assert!(snaps[1].headless);
+
+        let status_map = m.list_status_map();
+        assert_eq!(status_map["prof-a"]["headless"], json!(false));
+        assert_eq!(status_map["prof-b"]["headless"], json!(true));
+
+        assert!(m.owns_process_pid("prof-a", pid_a));
+        assert!(!m.owns_process_pid("prof-a", pid_b));
+        assert!(!m.owns_process_pid("prof-a", 0));
+        assert!(!m.owns_process_pid("missing", pid_a));
+
+        let matched = m.match_pids_to_profiles(&[0, pid_b, pid_a, pid_a, u32::MAX - 1]);
+        assert_eq!(matched.get(&pid_a).map(String::as_str), Some("prof-a"));
+        assert_eq!(matched.get(&pid_b).map(String::as_str), Some("prof-b"));
+        assert!(!matched.contains_key(&0));
+
+        for id in ["prof-a", "prof-b"] {
+            if let Some(mut inst) = m.running.lock().unwrap().remove(id) {
+                let _ = inst.child.start_kill();
+                let _ = inst.child.wait().await;
             }
         }
         let _ = fs::remove_dir_all(&tmp);

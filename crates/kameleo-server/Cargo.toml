@@ -20,6 +20,7 @@ futures-util.workspace = true
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "client", "client-legacy", "client-proxy", "tokio"] }
 tower-service = "0.3"
 mime_guess.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
 semver.workspace = true
@@ -37,9 +38,18 @@ kameleo-core = { path = "../kameleo-core" }
 kameleo-proxy = { path = "../kameleo-proxy" }
 
 [target.'cfg(windows)'.dependencies]
-# Win32_System_Registry: read-only HKCU `Internet Settings` (the system proxy, proxy_refresh/system_proxy.rs);
-# already compiled for kameleo-core.
-windows-sys = { workspace = true, features = ["Win32_System_Registry"] }
+# Win32_System_Registry: read-only HKCU `Internet Settings` (proxy_refresh/system_proxy.rs).
+# Gdi / Dwm / HiDpi / KeyboardAndMouse / LibraryLoader / ToolHelp: v2.3.0 Win32 window arrangement
+# (windows_mgr.rs) and low-level input capture hooks (window_sync.rs). All already in Cargo.lock.
+windows-sys = { workspace = true, features = [
+    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
 
 [dev-dependencies]
 # Tests seed legacy rows (e.g. a pre-reservation profile id "trash") directly in the store DB.

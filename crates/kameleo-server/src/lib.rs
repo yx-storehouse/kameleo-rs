@@ -47,6 +47,12 @@ pub mod updater;
 pub mod vault;
 /// Recoverable recycle bin API (`/api/profiles/{id}/trash`, `/api/trash/...`).
 pub mod trash_routes;
+/// Non-secret SQLite UI state persistence (`/api/ui-state`, v2.3.0).
+pub mod ui_state_routes;
+/// Pure-Rust Win32 window arrangement & focus (`/api/windows/*`, v2.3.0).
+pub mod windows_mgr;
+/// Hybrid anti-bot-safe multi-window input synchronizer (`/api/sync/*`, v2.3.0).
+pub mod window_sync;
 
 pub use peer_guard::ApiPeer;
 
@@ -164,6 +170,8 @@ pub struct AppState {
     pub strict_token_all: bool,
     /// Modular online updater state (v2.2.0).
     pub updater: Arc<updater::UpdaterState>,
+    /// Multi-window mouse/keyboard/navigation synchronizer (v2.3.0).
+    pub sync: Arc<window_sync::SyncManager>,
 }
 
 impl AppState {
@@ -219,6 +227,7 @@ impl AppState {
             });
         }
         let updater = updater::UpdaterState::new(self_mode, restart_hook);
+        let sync = window_sync::SyncManager::new();
         Ok(Arc::new(Self {
             config,
             store,
@@ -227,6 +236,7 @@ impl AppState {
             api_token,
             strict_token_all,
             updater,
+            sync,
         }))
     }
 }
@@ -591,7 +601,10 @@ async fn security_guard(
         let lower = path.to_ascii_lowercase();
         let token_always_required = lower.starts_with("/api/vault")
             || lower.starts_with("/api/tools/refresh-proxy")
-            || lower.starts_with("/api/update");
+            || lower.starts_with("/api/update")
+            || lower.starts_with("/api/ui-state")
+            || lower.starts_with("/api/windows")
+            || lower.starts_with("/api/sync");
 
         if is_browser_req || st.strict_token_all || token_always_required {
             let provided = extract_request_token(&req);
@@ -693,6 +706,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .merge(trash_routes::router())
         .merge(updater::router())
+        .merge(ui_state_routes::router())
+        .merge(windows_mgr::router())
+        .merge(window_sync::router())
         .route("/api/tools/test-proxy", post(handle_test_proxy))
         .route(
             "/api/tools/refresh-proxy",
@@ -727,9 +743,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = st.config.clone();
-    let kernels = tokio::task::spawn_blocking(move || list_installed_kernels_fast(&cfg, false))
-        .await
-        .unwrap_or_default();
+    let store_for_ver = st.store.clone();
+    let (kernels, ui_state_version) = tokio::task::spawn_blocking(move || {
+        (
+            list_installed_kernels_fast(&cfg, false),
+            store_for_ver.get_ui_state_version(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let chroma_count = kernels.iter().filter(|k| k.engine == "chroma").count();
     let junglefox_count = kernels.iter().filter(|k| k.engine == "junglefox").count();
     let active_chroma_ver = kernels
@@ -782,11 +804,20 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "vaultRev": true,
         // v2.2.0: modular online updater (`/api/update/*`, `DELETE /api/kernels/{id}`).
         "updater": true,
+        // v2.3.0 Stage 1: SQLite non-secret UI state, Win32 window tiling, and hybrid input sync.
+        "uiState": true,
+        "uiStateVersion": ui_state_version,
+        "windowArrange": cfg!(windows),
+        "windowSync": true,
+        "syncActive": st.sync.is_active(),
     }))
 }
 
 async fn handle_stop_all(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    st.sync.stop("stop_all").await;
     st.runtime.stop_all().await;
+    // W2-B6: Re-stop after runtime teardown to close any race with a concurrent `POST /api/sync/start`.
+    st.sync.stop("stop_all").await;
     Json(json!({ "stopped": true }))
 }
 
@@ -1272,7 +1303,10 @@ async fn handle_stop_profile(
 ) -> impl IntoResponse {
     // Stop is idempotent; a valid id is canonicalised so "/stop" on a case alias stops the real profile.
     let id = canon_route_id(&id).unwrap_or(id);
+    st.sync.on_profile_stopped(&id).await;
     st.runtime.stop_profile(&id).await;
+    // W2-B6: Re-run detach/stop after runtime teardown to close any race with a concurrent `POST /api/sync/start`.
+    st.sync.on_profile_stopped(&id).await;
     Json(json!({ "id": id, "state": "Terminated", "lifetimeState": "terminated" }))
 }
 
@@ -2510,9 +2544,25 @@ mod integration_fix_tests {
         assert_eq!(code, 401);
         let (code, cfg_v) = app.call(M::GET, "/api/update/config", true, None).await;
         assert_eq!(code, 200, "{cfg_v}");
+        // v2.3.0 Stage 1 routes also fail closed (token_always_required).
+        for path in ["/api/ui-state", "/api/windows/monitors", "/api/windows", "/api/sync/status"] {
+            let (code, _) = app.call(M::GET, path, false, None).await;
+            assert_eq!(code, 401, "expected 401 tokenless for {path}");
+        }
+        let (code, ui_v) = app.call(M::GET, "/api/ui-state", true, None).await;
+        assert_eq!(code, 200, "{ui_v}");
+        assert_eq!(ui_v["version"], json!(0));
+        let (code, sync_v) = app.call(M::GET, "/api/sync/status", true, None).await;
+        assert_eq!(code, 200, "{sync_v}");
+        assert_eq!(sync_v["active"], json!(false));
         let (code, health_v) = app.call(M::GET, "/api/health", false, None).await;
         assert_eq!(code, 200);
         assert_eq!(health_v["updater"], json!(true));
+        assert_eq!(health_v["uiState"], json!(true));
+        assert_eq!(health_v["uiStateVersion"], json!(0));
+        assert_eq!(health_v["windowArrange"], json!(cfg!(windows)));
+        assert_eq!(health_v["windowSync"], json!(true));
+        assert_eq!(health_v["syncActive"], json!(false));
         app.stop();
         // Production service: the real owner lookup recognises this test process as the same user.
         let app = spawn_app("real", None).await;

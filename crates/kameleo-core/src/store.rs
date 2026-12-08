@@ -27,6 +27,10 @@ use crate::runtime::{is_safe_proxy_host, is_safe_startup_url, is_valid_proxy_sch
 // Recoverable recycle bin (impl ProfileStore lives in trash.rs).
 #[path = "trash.rs"]
 mod trash;
+// Non-secret SQLite UI state persistence + server-side secret guard (impl ProfileStore in ui_state.rs).
+#[path = "ui_state.rs"]
+mod ui_state;
+pub use ui_state::*;
 // U1: deleting a profile's data never holds the global commit lock.
 #[cfg(test)]
 #[path = "store_unlocked_removal_tests.rs"]
@@ -2427,6 +2431,7 @@ impl ProfileStore {
         )?;
         // Fatal: every profile read selects the column, so an engine without it could only answer 500s.
         Self::ensure_last_opened_column(&con)?;
+        Self::ensure_ui_state_table(&con)?;
         if let Err(e) = self.migrate_case_variant_profile_ids(&mut con) {
             tracing::warn!("Profile ID case canonicalization migration failed: {e}");
         }

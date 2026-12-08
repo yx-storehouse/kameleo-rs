@@ -1,4 +1,4 @@
-# Kameleo Local Rust Edition (`kameleo-rs`) v2.2.0
+# Kameleo Local Rust Edition (`kameleo-rs`) v2.3.0
 
 **100% Pure Rust** 本地离线防指纹浏览器桌面客户端与控制面（零外部 `proxy.exe`、零 `7z.exe`、零云端账号校验、无并发上限、不依赖原版 Kameleo 安装目录），内置 `c.db` 777 真实硬件指纹库解析与 **Chroma 158 + Junglefox 158** 双引擎防指纹内核编排，采用 **Roxy 01 浅色 / 护眼柔暗 / 深邃极夜** 三主题原生 Web UI 与静态链接 CRT（`+crt-static`，零 `VCRUNTIME140.dll` 依赖）。
 
@@ -18,6 +18,10 @@
 - **日常管理与自动化**：
   - SQLite WAL 高并发持久化、Windows DPAPI + AES-256-GCM (v24) 与 Firefox `moz_cookies` 离线/在线 Cookie 双向读写（支持全新未启动窗口离线预导入并在首次打开即生效）、`.kprofile.zip` 瘦身导入导出（自动剔除一次性缓存、危险启动参数、浏览器敏感状态文件并防 Zip Slip）。
   - 完整本地 HTTP REST API 与 WebSocket `/cdp/{id}` 反向代理（严格 CSP `script-src 'self'` + Host/Origin/Referer 校验 + `KAMELEO_API_TOKEN` 强鉴权），原生对接 Playwright / Puppeteer / Juggler。
+- **多窗口高效协作（v2.3.0）**：
+  - **SQLite 非敏感 UI 状态持久化（`/api/ui-state`）**：基于 WAL + `BEGIN IMMEDIATE` + 乐观并发 CAS（`baseVersion` / `baseRev` / 独立 `epoch`）跨浏览器/跨端口共享分组、主题、标签配色、代理池与账号非敏感元数据；客户端与服务端双重密钥守卫强制拦截密码、2FA、刷新链接、`otpauth://` 等敏感字段（密钥仅存于 DPAPI 加密 `vault.bin`）。
+  - **纯 Rust Win32 一键窗口排列与聚焦（`/api/windows/*`）**：Per-Monitor V2 DPI 感知、DWM 隐形边框阴影补偿、自动排除无头与辅助窗口，支持自动网格 / 横向并排 / 纵向堆叠 / 阶梯层叠与多显示器选择。
+  - **混合式抗检测多窗键鼠群控同步（`/api/sync/*`）**：主控端采用无锁 Win32 `WH_MOUSE_LL`/`WH_KEYBOARD_LL` 低级钩子（仅捕获前台主控内容视口、跳过注入标志、`Ctrl+Alt+Shift+S` 紧急停止 / `P` 暂停），从控端经由持久 CDP / Juggler WebSocket 原生分发（**零 JS 注入、零 `Runtime.enable`**，保证 `isTrusted === true`），支持跨分辨率归一化映射、Juggler 修饰键映射、成对按下/抬起坐标抖动、随机延迟、移动合并及 URL/标签页/CJK IME 文本广播。
 - **模块化在线更新（默认完全离线）**：
   - 未配置更新源 URL 时保持 100% 离线、零外联；支持任意静态 HTTP/HTTPS `manifest.json` 托管（Cloudflare R2 / 阿里云 OSS / 腾讯云 COS / Nginx / 局域网 NAS），按组件独立更新 `Kameleo.exe`（`app`）、`kameleo-engine.exe`（`engine`）、`c.db`（热重载缓存并维护 `c.db.ver`）、`chroma` 与 `junglefox` 内核（并排安装 + 安全删除旧内核）。
   - 强制下载字节数与 SHA-256 校验、可选 RFC 8032 Ed25519 `manifest.json.sig` 验签、Windows DPAPI 加密保存可选 Bearer Token（`updater_token.bin`，支持 `KAMELEO_UPDATER_TOKEN` 环境变量回退）、跨源重定向剥离 `Authorization` 与 `https -> http` 降级拦截、复用系统代理路由（`auto` / `direct`），以及原子替换 `.old` / `.bak` 一键回退。
@@ -54,7 +58,7 @@ kameleo-rs/
 需安装 Visual Studio 2022 Build Tools（C++ 桌面开发）与 Rust 1.85+（`stable-x86_64-pc-windows-msvc`）：
 
 ```powershell
-# 1. 运行全部 Rust 单元测试（463 项：kameleo-core 244 / kameleo-server 160 / kameleo-proxy 58 / kameleo-desktop 1）
+# 1. 运行全部 Rust 单元测试（503 项：kameleo-core 256 / kameleo-server 188 / kameleo-proxy 58 / kameleo-desktop 1）
 cargo test --workspace
 
 # 2. 编译静态 CRT Release（产出 target\release\Kameleo.exe 与 kameleo-engine.exe）
@@ -76,6 +80,9 @@ python tests\test_v215_vault_rev.py
 python tests\test_v215_system_proxy_schemes.py
 python tests\test_v220_updater.py
 python tests\test_v220_feed_tool.py
+python tests\test_v230_ui_state.py
+python tests\test_v230_windows_sync.py
+python tests\test_v230_ui_stage1.py
 python tests\e2e_rust_server.py
 ```
 

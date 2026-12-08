@@ -191,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let runtime = state.runtime.clone();
+    let sync = state.sync.clone();
     let sn_wait = shutdown_notify.clone();
     axum::serve(listener, kameleo_server::into_api_service(router))
         .with_graceful_shutdown(async move {
@@ -202,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
                     info!("Restart requested by online updater; closing listener and stopping browser instances");
                 }
             }
+            sync.stop("shutdown").await;
             runtime.stop_all().await;
         })
         .await?;

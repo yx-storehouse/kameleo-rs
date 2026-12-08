@@ -445,12 +445,14 @@ fn main() {
                         "stop_all" => {
                             let st = st_tray.clone();
                             rt_tray.spawn(async move {
+                                st.sync.stop("stop_all").await;
                                 st.runtime.stop_all().await;
                             });
                         }
                         "quit" => {
                             let st = st_tray.clone();
                             rt_tray.block_on(async move {
+                                st.sync.stop("quit").await;
                                 st.runtime.stop_all().await;
                             });
                             app.exit(0);
@@ -519,6 +521,7 @@ fn main() {
         app.run_return(move |_app_handle, event| {
             if let RunEvent::Exit = event {
                 rt_handle_exit.block_on(async {
+                    app_state.sync.stop("quit").await;
                     app_state.runtime.stop_all().await;
                 });
             }
