@@ -1537,8 +1537,9 @@ fn current_outbound(st: &AppState) -> Outbound {
 }
 
 /// `GET /api/tools/system-proxy` (normal `/api` auth): the system proxy `route: "auto"` follows right now,
-/// `{source, enabled, server, pac, supported, bypass}` (see [`SystemProxyConfig::status_json`]); `server` is
-/// `host:port`, never the credentials. Never cacheable.
+/// `{source, enabled, server, pac, supported, bypass, schemes: {http, https}}` (see
+/// [`SystemProxyConfig::status_json`]); `server` and each `schemes` entry (v2.1.5: the proxy an http / an
+/// https link goes through, else `null`) are `host:port`, never the credentials. Never cacheable.
 pub(crate) async fn handle_system_proxy(State(st): State<Arc<AppState>>) -> Response {
     no_store(Json(current_system_proxy(&st).status_json()).into_response())
 }
@@ -3618,7 +3619,8 @@ mod tests {
         assert_eq!(r.status, 200, "{}", r.text);
         assert_eq!(
             r.json,
-            json!({"source": "none", "enabled": false, "server": null, "pac": false, "supported": false, "bypass": []})
+            json!({"source": "none", "enabled": false, "server": null, "pac": false, "supported": false, "bypass": [],
+                   "schemes": {"http": null, "https": null}})
         );
         assert_eq!(r.cache_control.as_deref(), Some("no-store"));
         let r = app.send(M::GET, PATH, true, &[("Origin", "http://evil.example")], None).await;
@@ -3630,7 +3632,8 @@ mod tests {
         let r = app.send(M::GET, PATH, true, &[], None).await;
         assert_eq!(
             r.json,
-            json!({"source": "env", "enabled": true, "server": "127.0.0.1:7890", "pac": false, "supported": true, "bypass": []})
+            json!({"source": "env", "enabled": true, "server": "127.0.0.1:7890", "pac": false, "supported": true, "bypass": [],
+                   "schemes": {"http": "127.0.0.1:7890", "https": "127.0.0.1:7890"}})
         );
         assert!(!r.text.contains("SEKRITPW") && !r.text.contains("kmuser"), "{}", r.text);
         app.pin_system_proxy(SystemProxyConfig::from_registry(
@@ -3643,7 +3646,15 @@ mod tests {
         assert_eq!(
             r.json,
             json!({"source": "registry", "enabled": false, "server": null, "pac": true, "supported": false,
-                   "bypass": ["localhost", "<local>"]})
+                   "bypass": ["localhost", "<local>"], "schemes": {"http": null, "https": null}})
+        );
+        // v2.1.5: an `http=`-only system proxy shows a `server`, but `schemes` says https links go direct.
+        app.pin_system_proxy(SystemProxyConfig::from_registry(Some(1), Some("http=127.0.0.1:8080"), None, None));
+        let r = app.send(M::GET, PATH, true, &[], None).await;
+        assert_eq!(
+            r.json,
+            json!({"source": "registry", "enabled": true, "server": "127.0.0.1:8080", "pac": false, "supported": true,
+                   "bypass": [], "schemes": {"http": "127.0.0.1:8080", "https": null}})
         );
         let r = app.send(M::GET, "/api/health", true, &[], None).await;
         assert_eq!((r.json["proxyRefresh"].clone(), r.json["proxyRefreshSystemProxy"].clone()), (json!(true), json!(true)));

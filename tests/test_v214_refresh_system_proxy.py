@@ -30,8 +30,8 @@ Engines AND mocks use ports 6400-6499. Every engine started here is stopped by P
 after `stop-all`); all state lives under `target/v214_sp_tmp/`, removed at the end.
 
 Covered:
-  SP-1 /api/health flag, GET /api/tools/system-proxy shape (env on / off / unreachable / unsupported), normal auth,
-       no-store, credentials never echoed
+  SP-1 /api/health flag, GET /api/tools/system-proxy shape (env on / off / unreachable / unsupported; the exact
+       shape includes the v2.1.5 `schemes` field), normal auth, no-store, credentials never echoed
   SP-2 auto through the proxy: the provider sees the request through the proxy, Proxy-Authorization sent,
        refresh.route / proxy / routeNote, snippet redacted, exactly one provider call
   SP-3 route:"direct" (proxy not even probed), invalid route -> 400 invalid_body
@@ -75,6 +75,8 @@ PROXY_USER = "kmuser"
 PROXY_PW = f"PXPW-{uuid.uuid4().hex}"
 PROXY_BASIC = "Basic " + base64.b64encode(f"{PROXY_USER}:{PROXY_PW}".encode()).decode()
 REFRESH_KEYS = {"ok", "httpStatus", "elapsedMs", "code", "error", "body", "route", "proxy", "routeNote"}
+# Every subprocess (engines, taskkill) is started without a console window on the user's desktop.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 ROUTE_ERROR = 'Invalid route (must be "auto" or "direct")'
 
 PASS = 0
@@ -178,6 +180,7 @@ class Engine:
             stdout=self.log,
             stderr=subprocess.STDOUT,
             env=env,
+            creationflags=NO_WINDOW,
         )
         ENGINES.append(self)
         deadline = time.time() + 30
@@ -229,6 +232,7 @@ class Engine:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=60,
+                creationflags=NO_WINDOW,
             )
             try:
                 self.proc.wait(timeout=15)
@@ -429,7 +433,7 @@ def test_status(e_px, e_off, e_unreach, e_socks, px, closed):
           st_h == 200 and h.get("proxyRefreshSystemProxy") is True and h.get("proxyRefresh") is True, f"{st_h} {h}")
     st, hdrs, j = e_px.status()
     want = {"source": "env", "enabled": True, "server": f"127.0.0.1:{px.port}", "pac": False, "supported": True,
-            "bypass": []}
+            "bypass": [], "schemes": {"http": f"127.0.0.1:{px.port}", "https": f"127.0.0.1:{px.port}"}}
     check("SP-1", "env proxy: exact shape, server host:port", st == 200 and j == want, f"{st} {j}")
     check("SP-1", "status answer is Cache-Control: no-store", no_store(hdrs), f"{hdrs}")
     blob = json.dumps(j)
@@ -445,7 +449,7 @@ def test_status(e_px, e_off, e_unreach, e_socks, px, closed):
     st, _, j = e_off.status()
     check("SP-1", "KAMELEO_SYSTEM_PROXY=off: enabled false, no server, unsupported",
           st == 200 and j == {"source": "env", "enabled": False, "server": None, "pac": False, "supported": False,
-                              "bypass": []}, f"{st} {j}")
+                              "bypass": [], "schemes": {"http": None, "https": None}}, f"{st} {j}")
     st, _, j = e_unreach.status()
     check("SP-1", "a configured but closed proxy is still reported (reachability is checked per refresh)",
           st == 200 and j.get("server") == f"127.0.0.1:{closed}" and j.get("supported") is True, f"{st} {j}")

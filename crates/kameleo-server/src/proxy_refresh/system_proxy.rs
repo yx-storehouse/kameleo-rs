@@ -12,6 +12,10 @@
 //! Parsing is pure ([`SystemProxyConfig::from_env_value`], [`SystemProxyConfig::from_registry`]) so the unit
 //! tests never touch the registry. Proxy credentials are kept only for the `Proxy-Authorization` header:
 //! [`ProxyEndpoint::display`], its `Debug` and every JSON field carry `host:port` only.
+//!
+//! A `ProxyServer` may cover only some protocols (`http=h:p` alone, `https=h:p` alone, two different
+//! proxies): the status endpoint therefore reports, besides the one `server`, the proxy of each link scheme
+//! (`schemes: {http, https}`, v2.1.5), exactly what [`SystemProxyConfig::proxy_for`] gives the refresh.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -309,9 +313,13 @@ impl SystemProxyConfig {
     }
 
     /// `GET /api/tools/system-proxy`: `server` is the proxy an https link would use (else an http link's),
-    /// without credentials; `supported` = the refresh can use it.
+    /// without credentials; `supported` = the refresh can use it; `schemes` (v2.1.5) = the proxy an `http` /
+    /// an `https` link goes through, each [`Self::proxy_for`] of that scheme as `host:port` (no credentials)
+    /// or `null` (switched off, PAC only, SOCKS only, unparsable, or only the other scheme has an entry).
     pub(crate) fn status_json(&self) -> Value {
-        let server = self.proxy_for("https").or_else(|| self.proxy_for("http"));
+        let http = self.proxy_for("http");
+        let https = self.proxy_for("https");
+        let server = https.or(http);
         json!({
             "source": self.source.as_str(),
             "enabled": self.enabled,
@@ -319,6 +327,10 @@ impl SystemProxyConfig {
             "pac": self.pac,
             "supported": server.is_some(),
             "bypass": self.bypass,
+            "schemes": {
+                "http": http.map(ProxyEndpoint::display),
+                "https": https.map(ProxyEndpoint::display),
+            },
         })
     }
 }
@@ -633,7 +645,8 @@ mod tests {
             assert!(c.proxy_for("https").is_none());
             assert_eq!(
                 c.status_json(),
-                json!({"source": "env", "enabled": false, "server": null, "pac": false, "supported": false, "bypass": []})
+                json!({"source": "env", "enabled": false, "server": null, "pac": false, "supported": false, "bypass": [],
+                       "schemes": {"http": null, "https": null}})
             );
         }
         let c = SystemProxyConfig::from_env_value("127.0.0.1:7890");
@@ -641,7 +654,8 @@ mod tests {
         assert_eq!(c.proxy_for("https").map(ProxyEndpoint::display).as_deref(), Some("127.0.0.1:7890"));
         assert_eq!(
             c.status_json(),
-            json!({"source": "env", "enabled": true, "server": "127.0.0.1:7890", "pac": false, "supported": true, "bypass": []})
+            json!({"source": "env", "enabled": true, "server": "127.0.0.1:7890", "pac": false, "supported": true, "bypass": [],
+                   "schemes": {"http": "127.0.0.1:7890", "https": "127.0.0.1:7890"}})
         );
         assert!(!c.names_unusable_proxy());
         for bad in ["socks5://127.0.0.1:7890", "garbage", "http=127.0.0.1:7890", "http://127.0.0.1"] {
@@ -660,7 +674,8 @@ mod tests {
         assert_eq!(
             on.status_json(),
             json!({"source": "registry", "enabled": true, "server": "127.0.0.1:7890", "pac": false,
-                   "supported": true, "bypass": ["localhost", "127.*", "<local>"]})
+                   "supported": true, "bypass": ["localhost", "127.*", "<local>"],
+                   "schemes": {"http": "127.0.0.1:7890", "https": "127.0.0.1:7890"}})
         );
         // Clash closed with its flag cleared: the server value stays behind but is not used.
         let off = SystemProxyConfig::from_registry(Some(0), Some("127.0.0.1:7890"), None, None);
@@ -688,5 +703,174 @@ mod tests {
         assert!(!SystemProxyConfig::from_registry(Some(0), Some("socks=127.0.0.1:7891"), None, None).names_unusable_proxy());
         assert!(!SystemProxyConfig::from_registry(Some(1), None, None, None).names_unusable_proxy());
         assert!(!SystemProxyConfig::none().names_unusable_proxy());
+    }
+
+    /// `(schemes.http, schemes.https)` of the status.
+    fn schemes(c: &SystemProxyConfig) -> (Value, Value) {
+        let s = c.status_json();
+        (s["schemes"]["http"].clone(), s["schemes"]["https"].clone())
+    }
+
+    /// `schemes` has exactly the keys `http` / `https`, each exactly `proxy_for` of that scheme without
+    /// credentials, and `server` / `supported` keep their v2.1.4 meaning next to it.
+    fn assert_schemes_match_proxy_for(c: &SystemProxyConfig) {
+        let s = c.status_json();
+        let keys: Vec<&str> = s["schemes"].as_object().expect("schemes object").keys().map(String::as_str).collect();
+        assert_eq!(keys, ["http", "https"], "{s}");
+        for scheme in ["http", "https"] {
+            assert_eq!(s["schemes"][scheme], json!(c.proxy_for(scheme).map(ProxyEndpoint::display)), "{scheme}: {s}");
+        }
+        let server = c.proxy_for("https").or_else(|| c.proxy_for("http")).map(ProxyEndpoint::display);
+        assert_eq!(s["supported"], json!(server.is_some()), "{s}");
+        assert_eq!(s["server"], json!(server), "{s}");
+        let mut keys: Vec<&str> = s.as_object().expect("status object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bypass", "enabled", "pac", "schemes", "server", "source", "supported"], "{s}");
+    }
+
+    #[test]
+    fn status_schemes_per_link_scheme() {
+        let reg = |server: &str| SystemProxyConfig::from_registry(Some(1), Some(server), None, None);
+        let null = Value::Null;
+        // Plain `host:port` (also as `http://`): both schemes.
+        for raw in ["127.0.0.1:7890", "http://127.0.0.1:7890", " 127.0.0.1:7890 ;ftp=127.0.0.1:21"] {
+            assert_eq!(schemes(&reg(raw)), (json!("127.0.0.1:7890"), json!("127.0.0.1:7890")), "{raw:?}");
+        }
+        // `http=` only: an https link goes direct; `server` still shows the http one (unchanged meaning).
+        let c = reg("http=127.0.0.1:8080");
+        assert_eq!(schemes(&c), (json!("127.0.0.1:8080"), null.clone()));
+        let s = c.status_json();
+        assert_eq!((s["server"].clone(), s["supported"].clone()), (json!("127.0.0.1:8080"), json!(true)));
+        // `https=` only: an http link goes direct.
+        let c = reg("HTTPS=127.0.0.1:8443");
+        assert_eq!(schemes(&c), (null.clone(), json!("127.0.0.1:8443")));
+        assert_eq!(c.status_json()["server"], json!("127.0.0.1:8443"));
+        // Both, different: `server` stays the https one.
+        let c = reg("http=127.0.0.1:8080;https=Proxy.LAN:8443");
+        assert_eq!(schemes(&c), (json!("127.0.0.1:8080"), json!("proxy.lan:8443")));
+        assert_eq!(c.status_json()["server"], json!("proxy.lan:8443"));
+        // A `proto=` entry for one scheme, the plain entry for the other.
+        let c = reg("https=127.0.0.1:8443;127.0.0.1:7890");
+        assert_eq!(schemes(&c), (json!("127.0.0.1:7890"), json!("127.0.0.1:8443")));
+        let c = reg("127.0.0.1:7890;http=[::1]:8080");
+        assert_eq!(schemes(&c), (json!("[::1]:8080"), json!("127.0.0.1:7890")));
+        // SOCKS only, `socks5://`, garbage, ftp only, empty: nothing for either scheme.
+        for raw in ["socks=127.0.0.1:1080", "socks5://127.0.0.1:7890", "garbage", "ftp=127.0.0.1:21", "", ";;"] {
+            let c = reg(raw);
+            assert_eq!(schemes(&c), (null.clone(), null.clone()), "{raw:?}");
+            assert_eq!(c.status_json()["supported"], json!(false), "{raw:?}");
+        }
+        // SOCKS / an unparsable entry next to a usable one: only the covered scheme is shown.
+        for raw in ["http=127.0.0.1:8080;socks=127.0.0.1:1080", "http=127.0.0.1:8080;https=garbage"] {
+            let c = reg(raw);
+            assert_eq!(schemes(&c), (json!("127.0.0.1:8080"), null.clone()), "{raw:?}");
+            assert!(c.names_unusable_proxy(), "{raw:?}");
+        }
+        let c = reg("https=127.0.0.1:8443;http=socks5://127.0.0.1:1080");
+        assert_eq!(schemes(&c), (null.clone(), json!("127.0.0.1:8443")));
+        // Switched off (flag 0 / absent / not 1), PAC only, no setting: both null although a ProxyServer value
+        // is left behind.
+        for c in [
+            SystemProxyConfig::from_registry(Some(0), Some("http=127.0.0.1:8080;https=127.0.0.1:8443"), None, None),
+            SystemProxyConfig::from_registry(None, Some("127.0.0.1:7890"), None, None),
+            SystemProxyConfig::from_registry(Some(2), Some("127.0.0.1:7890"), None, None),
+            SystemProxyConfig::from_registry(Some(0), Some("127.0.0.1:7890"), None, Some("http://127.0.0.1:33331/pac")),
+            SystemProxyConfig::from_registry(Some(1), None, None, Some("http://127.0.0.1:33331/pac")),
+            SystemProxyConfig::from_registry(None, None, None, None),
+            SystemProxyConfig::none(),
+        ] {
+            assert_eq!(schemes(&c), (null.clone(), null.clone()), "{c:?}");
+            assert_eq!(c.status_json()["server"], Value::Null, "{c:?}");
+        }
+        // The bypass list does not change `schemes` (it is decided per link).
+        let c = SystemProxyConfig::from_registry(Some(1), Some("https=127.0.0.1:8443"), Some("*;<local>"), None);
+        assert_eq!(schemes(&c), (null.clone(), json!("127.0.0.1:8443")));
+    }
+
+    #[test]
+    fn status_schemes_env_override() {
+        let null = Value::Null;
+        // The env override is one plain entry: both schemes or neither.
+        for (raw, shown) in [
+            ("127.0.0.1:7890", "127.0.0.1:7890"),
+            ("http://127.0.0.1:7890/", "127.0.0.1:7890"),
+            ("[::1]:7890", "[::1]:7890"),
+            ("Proxy.Example:8080", "proxy.example:8080"),
+        ] {
+            let c = SystemProxyConfig::from_env_value(raw);
+            assert_eq!(schemes(&c), (json!(shown), json!(shown)), "{raw:?}");
+            assert_eq!(c.status_json()["server"], json!(shown), "{raw:?}");
+        }
+        // Off, unsupported, or the per-protocol syntax (not accepted by the override): neither.
+        for raw in ["off", "NONE", "", "socks5://127.0.0.1:7890", "garbage", "http=127.0.0.1:7890", "http://127.0.0.1"] {
+            let c = SystemProxyConfig::from_env_value(raw);
+            assert_eq!(schemes(&c), (null.clone(), null.clone()), "{raw:?}");
+        }
+        // The override wins over whatever the registry holds; a non-Unicode value is unsupported.
+        let non_unicode = SystemProxyConfig {
+            source: ProxySource::Env,
+            enabled: true,
+            servers: ProxyServers {
+                unusable: true,
+                ..ProxyServers::default()
+            },
+            ..SystemProxyConfig::none()
+        };
+        assert_eq!(schemes(&non_unicode), (null.clone(), null));
+        assert_eq!(non_unicode.status_json()["source"], json!("env"));
+    }
+
+    #[test]
+    fn status_schemes_never_show_credentials() {
+        let pw = "SEKRITPW";
+        for c in [
+            SystemProxyConfig::from_env_value("http://kmuser:SEKRITPW@127.0.0.1:7890"),
+            SystemProxyConfig::from_env_value("kmuser:SEKRITPW@127.0.0.1:7890"),
+            SystemProxyConfig::from_registry(
+                Some(1),
+                Some("http=kmuser:SEKRITPW@127.0.0.1:7890;https=http://kmuser:SEKRITPW@127.0.0.1:7890"),
+                None,
+                None,
+            ),
+            SystemProxyConfig::from_registry(Some(1), Some("kmuser:SEKRITPW@127.0.0.1:7890"), None, None),
+        ] {
+            let text = c.status_json().to_string();
+            assert!(!text.contains(pw) && !text.contains("kmuser") && !text.contains('@'), "{text}");
+            assert_eq!(schemes(&c), (json!("127.0.0.1:7890"), json!("127.0.0.1:7890")), "{text}");
+            // ... while the refresh still gets them for Proxy-Authorization.
+            assert_eq!(c.proxy_for("https").and_then(ProxyEndpoint::credentials), Some(("kmuser", pw)));
+        }
+    }
+
+    #[test]
+    fn status_schemes_always_match_proxy_for() {
+        let mut configs = vec![SystemProxyConfig::none()];
+        for raw in [
+            "127.0.0.1:7890",
+            "http=127.0.0.1:8080",
+            "https=127.0.0.1:8443",
+            "http=127.0.0.1:8080;https=127.0.0.1:8443",
+            "https=127.0.0.1:8443;127.0.0.1:7890",
+            "socks=127.0.0.1:1080",
+            "http=127.0.0.1:8080;socks=127.0.0.1:1080",
+            "garbage",
+            "",
+        ] {
+            for enable in [None, Some(0), Some(1)] {
+                for pac in [None, Some("http://127.0.0.1:33331/pac")] {
+                    configs.push(SystemProxyConfig::from_registry(enable, Some(raw), Some("<local>"), pac));
+                }
+            }
+        }
+        for raw in ["off", "127.0.0.1:7890", "http://u:p@127.0.0.1:7890", "socks5://127.0.0.1:7890", "garbage"] {
+            configs.push(SystemProxyConfig::from_env_value(raw));
+        }
+        for c in &configs {
+            assert_schemes_match_proxy_for(c);
+        }
+        // PAC next to a switched-on manual proxy: the refresh uses the manual one (no PAC engine), so does
+        // `schemes`.
+        let c = SystemProxyConfig::from_registry(Some(1), Some("127.0.0.1:7890"), None, Some("http://127.0.0.1:1/pac"));
+        assert_eq!(schemes(&c), (json!("127.0.0.1:7890"), json!("127.0.0.1:7890")));
     }
 }

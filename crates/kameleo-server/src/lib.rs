@@ -759,6 +759,10 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         // v2.1.4: refresh-proxy takes `route` ("auto" follows the system proxy) and reports
         // `refresh.route` / `proxy` / `routeNote`; `GET /api/tools/system-proxy` exists.
         "proxyRefreshSystemProxy": true,
+        // v2.1.5: `GET /api/vault` reports `rev` (file revision) + `epoch` (claimed lineage id) and
+        // `PUT /api/vault` accepts an optional `baseRev` precondition (see vault.rs). Only the flag
+        // is reported here: the epoch itself never appears outside the `/api/vault` bodies.
+        "vaultRev": true,
     }))
 }
 
