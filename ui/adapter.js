@@ -545,6 +545,97 @@
     return sha1Bytes(outer);
   }
 
+  // FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256, pure JS and synchronous like the SHA-1 above: the vault
+  // tombstone fingerprints (tombFingerprint) are made while the extras copy is built for localStorage
+  // (storageCopy / trackTombs, synchronous, also on pagehide), and WebCrypto is async and absent from
+  // plain-http LAN pages.
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function rotr32(x, n) {
+    return ((x >>> n) | (x << (32 - n))) >>> 0;
+  }
+
+  function sha256Bytes(input) {
+    const msg = input instanceof Uint8Array ? input : new Uint8Array(input);
+    const len = msg.length;
+    const paddedLen = (((len + 9) + 63) & ~63);
+    const buf = new Uint8Array(paddedLen);
+    buf.set(msg, 0);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(paddedLen - 8, Math.floor(len / 0x20000000) >>> 0, false);
+    dv.setUint32(paddedLen - 4, (len << 3) >>> 0, false);
+
+    const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const w = new Uint32Array(64);
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(offset + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+      for (let i = 0; i < 64; i++) {
+        const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (k + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (s0 + maj) >>> 0;
+        k = g;
+        g = f;
+        f = e;
+        e = (d + t1) >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) >>> 0;
+      }
+      h[0] = (h[0] + a) >>> 0;
+      h[1] = (h[1] + b) >>> 0;
+      h[2] = (h[2] + c) >>> 0;
+      h[3] = (h[3] + d) >>> 0;
+      h[4] = (h[4] + e) >>> 0;
+      h[5] = (h[5] + f) >>> 0;
+      h[6] = (h[6] + g) >>> 0;
+      h[7] = (h[7] + k) >>> 0;
+    }
+
+    const out = new Uint8Array(32);
+    const outDv = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) outDv.setUint32(i * 4, h[i], false);
+    return out;
+  }
+
+  function hmacSha256(keyInput, msgInput) {
+    let key = keyInput instanceof Uint8Array ? keyInput : new Uint8Array(keyInput);
+    const msg = msgInput instanceof Uint8Array ? msgInput : new Uint8Array(msgInput);
+    if (key.length > 64) key = sha256Bytes(key);
+
+    const kPad = new Uint8Array(64);
+    kPad.set(key, 0);
+
+    const inner = new Uint8Array(64 + msg.length);
+    const outer = new Uint8Array(64 + 32);
+    for (let i = 0; i < 64; i++) {
+      inner[i] = kPad[i] ^ 0x36;
+      outer[i] = kPad[i] ^ 0x5c;
+    }
+    inner.set(msg, 64);
+    outer.set(sha256Bytes(inner), 64);
+    return sha256Bytes(outer);
+  }
+
   function base32ToBytes(input) {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     const stripped = String(input || "").toUpperCase().replace(/[\s-]+/g, "");
@@ -1040,6 +1131,8 @@
   let loadedMarks = null;
   // Keys of removed items whose vault secrets are still to be deleted (see storageCopy).
   let loadedTombs = [];
+  // The fingerprints stored with some of them (vaultTombsFp, see tombFingerprint): key -> fp.
+  let loadedTombFp = new Map();
   // An older UI kept the whole default proxy (with its password) in the vault and dropped the "proxy"
   // key from the stored quick prefs: until the vault is read, quick create cannot know its proxy.
   let retiredQpStripped = false;
@@ -1049,13 +1142,22 @@
   function loadExtras() {
     loadedMarks = null;
     loadedTombs = [];
+    loadedTombFp = new Map();
     qpSlotMinted = false;
     try {
       const raw = localStorage.getItem(LS_EXTRAS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && Array.isArray(parsed.vaultTombs)) {
-          loadedTombs = parsed.vaultTombs.filter((k) => typeof k === "string" && k).slice(-VAULT_TOMBS_MAX);
+        // Both stored forms count against VAULT_TOMBS_MAX together; a key stored in both is taken
+        // with its fingerprint (the form that deletes less).
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.vaultTombsFp)) {
+          for (const e of parsed.vaultTombsFp) {
+            if (Array.isArray(e) && e.length === 2 && typeof e[0] === "string" && e[0] && typeof e[1] === "string" && TOMB_FP_RE.test(e[1])) loadedTombFp.set(e[0], e[1]);
+          }
+        }
+        if (parsed && typeof parsed === "object" && (Array.isArray(parsed.vaultTombs) || loadedTombFp.size)) {
+          const plain = Array.isArray(parsed.vaultTombs) ? parsed.vaultTombs.filter((k) => typeof k === "string" && k && !loadedTombFp.has(k)) : [];
+          loadedTombs = [...plain, ...loadedTombFp.keys()].slice(-VAULT_TOMBS_MAX);
         }
         if (parsed && typeof parsed === "object" && Array.isArray(parsed.vaultMarks)) {
           loadedMarks = new Set(parsed.vaultMarks.filter((k) => typeof k === "string" && k));
@@ -1119,6 +1221,9 @@
   const VAULT_RETRY_MS = 30000; // after a failed read / write (not a missing route) the vault is tried again
   const VAULT_CONFLICT_MAX = 6; // automatic re-tries after repeated 409s, with a growing pause
   const VAULT_TOMBS_MAX = 1000; // removed-item keys kept until a vault write deletes their secrets
+  const VAULT_SEEN_TAGS_MAX = 16; // per-key HMAC tags of values seen/written this session (oldest dropped)
+  const VAULT_SEEN_KEYS_MAX = 4096; // total keys tracked in vault.seenVals (oldest-touched dropped)
+  const TOMB_FP_RE = /^[0-9a-f]{32}$/; // a stored tombstone fingerprint (tombFingerprint)
   // A key an earlier build of this UI used (the whole quick-create proxy string): adopted on read,
   // then deleted from the vault.
   const RETIRED_QP_KEY = JSON.stringify(["qp", "default", "proxy"]);
@@ -1127,6 +1232,14 @@
     permanent: false, // unavailable for good (the engine has no vault / refuses this page)
     noVault: false, // the engine has no vault at all (404 / 405 / 501): only marked fields can be pending
     version: 0,
+    // Engines with health.vaultRev (v2.1.5+) also name the vault file (rev) and its lineage (epoch),
+    // see noteVaultRev. Memory only: never stored, shown or logged (the epoch keys the tombstone
+    // fingerprints). revHeld: this page holds the rev the last answer of the engine gave (null too:
+    // "no file"), so its writes send it as baseRev. epoch: the lineage vault.known belongs to (null:
+    // unknown, no file, an unclaimed file or an older engine).
+    rev: null,
+    revHeld: false,
+    epoch: null,
     known: new Map(), // secret key -> value: what the vault holds as far as this page knows (= the merge base)
     everRead: false, // vault.known came from a read (a later load after an outage merges against it)
     // A re-read found the vault older than this page knew it (reset / an older copy, vaultWentBack):
@@ -1138,10 +1251,41 @@
     // vault write could delete their secrets; stored with the extras (names only) until one does.
     // Keys this page never had (another browser's items) are never deleted.
     prune: new Set(),
+    // Fingerprints of tombstones (tombFingerprint), stored with them in vaultTombsFp. tombFp: the ones
+    // loaded from the stored copy (an earlier page session, or another tab of this origin): such a
+    // tombstone deletes its key only while the vault still holds the value it was made for
+    // (tombVerdict). ownFp: the ones of this page's own tombstones (fingerprintOwn; stored copy stays
+    // a single fingerprint for the last/matched value, so after a reload only that one value deletes).
+    // own: every tombstone of this page's own -> the lineage (epoch) its fingerprint was made under,
+    // null when none was known (memory only; never stored next to the fingerprint). In memory this
+    // page checks its own against that fingerprint AND against seenVals (every value this page has
+    // seen or written for that key during this session): both the last removed value and any older
+    // value this page saw earlier are deleted across lineage changes (and the stored fingerprint then
+    // moves to that copy's lineage, see fetchVault); a value this page never saw (saved elsewhere
+    // since, or an older backup value this page never saw) is kept and adopted.
+    tombFp: new Map(),
+    ownFp: new Map(),
+    own: new Map(),
     seen: new Set(), // slot keys of the items this page holds (a key gone from here becomes a tombstone)
+    // Per-key HMAC tags (under per-page random SEEN_TAG_KEY, memory only; never stored, shown or
+    // logged) of every non-empty string value this page has seen or written during this session
+    // (initial/legacy extras, saves, reads, merges, adoption, writes, deletions). Capped at
+    // VAULT_SEEN_TAGS_MAX per key and VAULT_SEEN_KEYS_MAX keys total (oldest dropped; recency
+    // refreshed on re-see). Incoming reads are tagged only AFTER deletion checks finish.
+    seenVals: new Map(),
     // This browser's keys an earlier build wrote (the refresh URL still in the default proxy's text):
     // deleted at the next write once adopted (memory only, never stored with the extras).
     retire: new Set(),
+    // Keys this page deleted itself during this page session (memory only, never stored): a secret
+    // field cleared here, an item / window record removed here, a tombstone applied by this page's
+    // write. A vault that went back (vaultWentBack: an older copy whose version is lower or another
+    // lineage) still holds them, but this page's deletion stands for any value in seenVals: not
+    // filled in, not adopted, deleted again by the next write. A key leaves this set once this page
+    // holds a value for it again (typed here, or another page's newer value taken by a merge, or a
+    // never-seen value in another lineage); its seenVals tags stay in case it is cleared again later.
+    // Deletions made by other pages (reached here by a merge) and the load-time prune's orphans are
+    // not in it: a restored backup may bring those back.
+    cleared: new Set(),
     syncedSig: "", // collectSecrets() signature at the last sync
     legacy: null, // Map key -> value: plaintext still in localStorage, not yet confirmed in the vault
     legacyCount: 0,
@@ -1215,11 +1359,17 @@
   const secretsSig = (m) => JSON.stringify(Array.from(m.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)));
 
   // Fills the secret fields that are empty here from `m` (a value typed here wins over the vault's).
-  function applySecrets(ex, m) {
+  // `skip(key)` true: that field stays as it is (emptied on purpose, see vaultWentBack).
+  function applySecrets(ex, m, skip = null) {
     let n = 0;
     for (const s of secretSlots(ex)) {
       const cur = s.obj[s.field];
-      if ((typeof cur !== "string" || !cur) && m.has(s.key)) { s.obj[s.field] = m.get(s.key); n++; }
+      if ((typeof cur !== "string" || !cur) && m.has(s.key) && !(skip && skip(s.key))) {
+        const v = m.get(s.key);
+        s.obj[s.field] = v;
+        if (ex === extras) noteSeenVal(s.key, v);
+        n++;
+      }
     }
     return n;
   }
@@ -1234,10 +1384,12 @@
   // reads the new record as "emptied here"). From then on it is a slot like any other: marked in
   // vaultMarks, never written to localStorage (storageCopy), kept or changed by a save here. Never a
   // key this page removed (a tombstone: a window purged or a URL cleared here stays so) or is
-  // retiring. A window deleted elsewhere is adopted too: the once-per-load prune deletes its entry
-  // from the vault and forgets the record. Called whenever vault.known is read from the engine
-  // (fetchVault), after a merge (mergeAfterConflict) and on reloadExtras. Returns the number of
-  // records made.
+  // retiring, nor a key this page deleted itself (vault.cleared: a vault that went back still holds
+  // it; a newer value another page saved since leaves that set in the merge, or in vaultWentBack for
+  // a vault of another lineage, which then adopt it).
+  // A window deleted elsewhere is adopted too: the once-per-load prune deletes its entry from the
+  // vault and forgets the record. Called whenever vault.known is read from the engine (fetchVault),
+  // after a merge (mergeAfterConflict) and on reloadExtras. Returns the number of records made.
   function adoptWindowRefreshUrls(ex) {
     if (!ex || typeof ex !== "object") return 0;
     let n = 0;
@@ -1249,12 +1401,13 @@
       const id = p[1];
       // Only the exact key a record here would have (lower-case id, as secretSlots builds it).
       if (typeof id !== "string" || !id || normId(id) !== id || JSON.stringify(["pmeta", id, "refreshUrl"]) !== k) continue;
+      if (vault.cleared.has(k)) continue;
       if (!ex.proxyMeta || typeof ex.proxyMeta !== "object" || Array.isArray(ex.proxyMeta)) ex.proxyMeta = Object.create(null);
       if (hasOwn(ex.proxyMeta, id)) continue; // this page's own record (its value, or its removal) wins
       safeSetProp(ex.proxyMeta, id, { refreshUrl: v });
       // Held here from now on, at once (not at the next trackTombs): a removal before that (an unbind
       // while the prune's re-read awaits the window ids) is then a tombstone, not lost.
-      if (ex === extras) vault.seen.add(k);
+      if (ex === extras) { vault.seen.add(k); noteSeenVal(k, v); }
       n++;
     }
     return n;
@@ -1278,12 +1431,15 @@
   function storageCopy(ex) {
     const eqp = ex?.quickPrefs;
     if (eqp && typeof eqp === "object" && !QP_SLOT_RE.test(String(eqp.pwSlot || ""))) eqp.pwSlot = mintQpSlot();
+    if (ex === extras) syncStoredRoute();
     const copy = JSON.parse(JSON.stringify(ex));
     delete copy.vaultMarks;
     delete copy.vaultTombs;
+    delete copy.vaultTombsFp;
     if (ex === extras) trackTombs();
     for (const s of secretSlots(copy)) {
       if (!hasOwn(s.obj, s.field) || !slotHolds(s, s.obj[s.field])) continue;
+      if (ex === extras) noteSeenVal(s.key, s.obj[s.field]);
       if (vault.legacy && vault.legacy.has(s.key) && vault.legacy.get(s.key) === s.obj[s.field]) continue;
       delete s.obj[s.field];
     }
@@ -1307,7 +1463,21 @@
       if (vault.state === "ready") vault.marksKnown = true;
     }
     if (vault.marksKnown) copy.vaultMarks = Array.from(ex === extras ? vault.marks : currentMarks(ex)).sort();
-    if (vault.prune.size) copy.vaultTombs = Array.from(vault.prune);
+    // A fingerprinted tombstone goes to vaultTombsFp, never to vaultTombs: v2.1.4 and older UIs read
+    // only vaultTombs and would delete its key whatever the vault holds by then (a downgrade leaves
+    // an orphan instead). One of this page's own made under a lineage that held no value for its key
+    // is not stored at all: it has nothing to delete (a value there later was saved elsewhere).
+    if (vault.prune.size) {
+      const plain = [];
+      const fps = [];
+      for (const k of vault.prune) {
+        const fp = vault.tombFp.get(k) || vault.ownFp.get(k);
+        if (fp) fps.push([k, fp]);
+        else if (!vault.own.get(k)) plain.push(k);
+      }
+      if (plain.length) copy.vaultTombs = plain;
+      if (fps.length) copy.vaultTombsFp = fps;
+    }
     return copy;
   }
 
@@ -1315,15 +1485,149 @@
   // or purged, default proxy changed) leaves a tombstone: its vault secret is deleted at the next
   // write, even if it was removed while the vault could not be written (an outage, before the first
   // read, or the page closed meanwhile). An item that comes back is no tombstone.
+  // A tombstone made here gets a fingerprint of the value the vault holds for its key as this page
+  // knows it (fingerprintOwn): if it is stored and this page closes before a write applies it, the
+  // next page applies it only to that same value (tombVerdict).
   function trackTombs() {
     const now = new Set(secretSlots(extras).map((s) => s.key));
-    for (const k of vault.seen) if (!now.has(k)) vault.prune.add(k);
-    for (const k of now) vault.prune.delete(k);
-    vault.seen = now;
-    if (vault.prune.size > VAULT_TOMBS_MAX) {
-      const keep = Array.from(vault.prune).slice(-VAULT_TOMBS_MAX);
-      vault.prune = new Set(keep);
+    for (const k of vault.seen) {
+      if (now.has(k)) continue;
+      vault.prune.add(k);
+      vault.tombFp.delete(k); // this page's own from now on
+      fingerprintOwn(k);
     }
+    for (const k of now) dropTomb(k);
+    vault.seen = now;
+    if (vault.prune.size > VAULT_TOMBS_MAX) Array.from(vault.prune).slice(0, -VAULT_TOMBS_MAX).forEach(dropTomb);
+  }
+
+  // The fingerprint of this page's own tombstone k: of the value the vault holds for k as this page
+  // knows it, under the lineage that value belongs to (kept in vault.own). Without a lineage (an
+  // engine without vaultRev, an unclaimed file, before the first read) it stays a plain one (null:
+  // deletes as before) until a read of a lineage (fetchVault) or this page's own write in flight
+  // when it was made (markVaultSynced) gives it one. A lineage without a value for k leaves nothing
+  // to delete: no fingerprint, never stored, and a value saved there later is kept.
+  function fingerprintOwn(k) {
+    const ep = typeof vault.epoch === "string" && vault.epoch ? vault.epoch : null;
+    const v = vault.known.get(k);
+    if (typeof v === "string" && v) noteSeenVal(k, v);
+    vault.own.set(k, ep);
+    if (ep && typeof v === "string") vault.ownFp.set(k, tombFingerprint(ep, k, v));
+    else vault.ownFp.delete(k);
+  }
+
+  // A tombstone that is done (applied, dropped by a merge, its item back): with its fingerprint.
+  function dropTomb(k) {
+    vault.prune.delete(k);
+    vault.tombFp.delete(k);
+    vault.ownFp.delete(k);
+    vault.own.delete(k);
+  }
+
+  // Per-page random key (memory only; never stored, logged, exposed or shown) for HMAC tags of
+  // values this page has seen or written (vault.seenVals). Plaintext values are never stored there.
+  const SEEN_TAG_KEY = `${mintQpSlot()}-${mintQpSlot()}`;
+  function noteSeenVal(k, v) {
+    if (typeof k !== "string" || !k || typeof v !== "string" || !v) return;
+    let tags = vault.seenVals.get(k);
+    if (tags) vault.seenVals.delete(k); // refresh key recency
+    else tags = new Set();
+    vault.seenVals.set(k, tags);
+    const tag = tombFingerprint(SEEN_TAG_KEY, k, v);
+    if (tags.has(tag)) tags.delete(tag); // refresh value recency
+    tags.add(tag);
+    while (tags.size > VAULT_SEEN_TAGS_MAX) tags.delete(tags.values().next().value);
+    if (vault.seenVals.size > VAULT_SEEN_KEYS_MAX) {
+      let drop = null;
+      for (const ck of vault.seenVals.keys()) {
+        if (!vault.cleared.has(ck) && !vault.own.has(ck)) { drop = ck; break; }
+      }
+      vault.seenVals.delete(drop !== null ? drop : vault.seenVals.keys().next().value);
+    }
+  }
+  function noteSeenMap(m) {
+    if (!m) return;
+    for (const [k, v] of m) noteSeenVal(k, v);
+  }
+  function hasSeenVal(k, v) {
+    if (typeof v !== "string" || !v) return false;
+    const tags = vault.seenVals.get(k);
+    return Boolean(tags && tags.has(tombFingerprint(SEEN_TAG_KEY, k, v)));
+  }
+  // Called only AFTER deletion checks (settleFpTombs, vaultWentBack / mergeAfterConflict) finish on
+  // vault.known: records observed values into seenVals without tagging unchecked entries still held
+  // under vault.cleared or vault.prune (e.g. an unclaimed file with unknown lineage), while
+  // refreshing recency for entries already seen.
+  function noteSeenVault() {
+    for (const [k, v] of vault.known) {
+      if (vault.cleared.has(k) || vault.prune.has(k)) {
+        if (hasSeenVal(k, v)) noteSeenVal(k, v);
+        continue;
+      }
+      noteSeenVal(k, v);
+    }
+  }
+  function noteCleared(k, ...values) {
+    vault.cleared.add(k);
+    for (const v of values) noteSeenVal(k, v);
+  }
+
+  // fp of a tombstone: the first 16 bytes (hex) of HMAC-SHA256 keyed with the vault's lineage id
+  // (epoch, UTF-8) over key "\u0000" value. Without the epoch (only inside the encrypted vault and the
+  // token-guarded /api/vault answers, never stored next to it) it tells nothing about the value.
+  function tombFingerprint(epoch, key, value) {
+    const enc = new TextEncoder();
+    const mac = hmacSha256(enc.encode(epoch), enc.encode(`${key}\u0000${value}`));
+    return Array.from(mac.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // What tombstone k does against the vault as this page holds it (vault.known, of lineage
+  // vault.epoch): "delete" its key; "done" when there is nothing to delete (the key is gone) or the
+  // key holds a value this tombstone does not cover (kept); "pending" while that cannot be told yet
+  // (neither deleted nor dropped).
+  // - From the stored copy, fingerprinted (vault.tombFp): compared under the vault's current lineage,
+  //   so a fingerprint made under another one never matches (only that single stored value deletes
+  //   after a reload); "pending" while the lineage is unknown (an unclaimed file, an engine without
+  //   vaultRev).
+  // - This page's own (vault.own): deletes when the vault holds the fingerprinted value (under the
+  //   lineage it was made under) OR any value this page has seen or written for k during this page
+  //   session (seenVals), whatever lineage the vault has by now (in the same lineage,
+  //   mergeAfterConflict still drops the tombstone if another page changed k since base); a value
+  //   this page never saw (saved elsewhere since, or an older backup value never seen here) is "done".
+  // - Without a fingerprint (stored by v2.1.4 or older, or made while no lineage was known):
+  //   "delete", as before.
+  function tombVerdict(k) {
+    if (vault.own.has(k)) {
+      const ep = vault.own.get(k);
+      if (ep === null) return "delete";
+      if (!vault.known.has(k)) return "done";
+      const cur = vault.known.get(k);
+      const fp = vault.ownFp.get(k);
+      return (fp && tombFingerprint(ep, k, cur) === fp) || hasSeenVal(k, cur) ? "delete" : "done";
+    }
+    const fp = vault.tombFp.get(k);
+    if (!fp) return "delete";
+    if (!vault.known.has(k)) return "done";
+    if (typeof vault.epoch !== "string" || !vault.epoch) return "pending";
+    return tombFingerprint(vault.epoch, k, vault.known.get(k)) === fp ? "delete" : "done";
+  }
+
+  // The tombstones the vault as read (or just written, e.g. a write that claimed an unclaimed file)
+  // settles as "done" leave, here and in the stored copy, so the value they leave is adopted / kept
+  // like any other (nor is it deleted as an item removed here since the last sync: localSlots). This
+  // page's own ones only when the key holds another value: one whose key is gone stays for the merge
+  // or the write (a deletion of this page's own, see vault.cleared). Returns the number dropped.
+  function settleFpTombs() {
+    const done = [];
+    for (const k of vault.prune) {
+      if ((vault.tombFp.has(k) || (vault.own.has(k) && vault.known.has(k))) && tombVerdict(k) === "done") done.push(k);
+    }
+    for (const k of done) {
+      dropTomb(k);
+      vault.localSlots.delete(k);
+    }
+    unstoreTombs(done);
+    return done.length;
   }
 
   function vaultEvent(level, message, extra = {}) {
@@ -1333,17 +1637,27 @@
   }
 
   let extras = loadExtras();
+  // The 刷新代理 IP route as this tab last read it from the stored extras or wrote it there
+  // (syncStoredRoute).
+  let routeSeen = extras.refreshRoute;
+  // Writes this tab's copy of the extras (storageCopy) to localStorage; throws as setItem does.
+  function writeExtras() {
+    localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras)));
+    routeSeen = extras.refreshRoute; // written (see syncStoredRoute)
+  }
   vault.marks = loadedMarks || new Set();
   vault.marksKnown = loadedMarks !== null;
   vault.prune = new Set(loadedTombs);
+  for (const k of loadedTombs) if (loadedTombFp.has(k)) vault.tombFp.set(k, loadedTombFp.get(k));
   vault.seen = new Set(secretSlots(extras).map((s) => s.key));
-  for (const k of vault.seen) vault.prune.delete(k);
+  for (const k of vault.seen) dropTomb(k);
   vault.legacy = collectSecrets(extras);
+  noteSeenMap(vault.legacy);
   vault.legacyCount = vault.legacy.size;
   if (!vault.legacy.size) vault.legacy = null;
   if (qpSlotMinted) {
     // The new slot id must survive a reload (the vault entry is written under it).
-    try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+    try { writeExtras(); } catch {}
   }
 
   // The secret of field `field` of item `id` ("qp" slot | "acct" id | "pool" id | "pmeta" window id |
@@ -1412,7 +1726,7 @@
   function saveExtras(sync = true) {
     let ok = true;
     try {
-      localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras)));
+      writeExtras();
       localStorage.setItem("km_theme", extras.theme || "light");
       localStorage.setItem("km_favorites", JSON.stringify(extras.favorites || []));
     } catch (e) {
@@ -1432,11 +1746,14 @@
   // aborted, which frees its connection): a hung engine then shows up as a failed refresh (offline
   // state, the 5s poll goes on) instead of holding the poll and the browser's connections for good.
   // Writes have no deadline (a start or a kernel install can legitimately take long).
+  // `opts.timeoutMs`: another deadline for that GET.
   const GET_TIMEOUT_MS = 10000;
   async function apiFetch(path, opts = {}) {
     const headers = opts.headers ? { ...opts.headers } : {};
     if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
     const fetchOpts = { ...opts, headers };
+    delete fetchOpts.timeoutMs;
+    const getMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : GET_TIMEOUT_MS;
     if (opts.json !== undefined) {
       headers["Content-Type"] = "application/json";
       fetchOpts.body = JSON.stringify(opts.json);
@@ -1450,11 +1767,11 @@
       // Raced as well as aborted: a fetch that ignores the abort still fails on time.
       deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
-          const err = new Error(`引擎 ${GET_TIMEOUT_MS / 1000} 秒内无响应`);
+          const err = new Error(`引擎 ${getMs / 1000} 秒内无响应`);
           err.timeout = true;
           reject(err);
           ctl.abort();
-        }, GET_TIMEOUT_MS);
+        }, getMs);
       });
     }
     const timed = (p) => (deadline ? Promise.race([p, deadline]) : p);
@@ -1510,17 +1827,30 @@
 
   // What the vault should hold now: what it holds, with this page's items written over it (a field
   // emptied here, an item removed here since the last sync or a tombstone, or a retired key is
-  // deleted; items this page never had, e.g. another browser's, are kept).
+  // deleted; items this page never had, e.g. another browser's, are kept). So is a key this page
+  // deleted itself (vault.cleared) that the vault holds again: only a vault that went back does (a
+  // newer value saved elsewhere leaves that set in the merge, or in vaultWentBack, first).
+  // `tombs`: the tombstones this write is done with (markVaultSynced drops them once it landed). A
+  // fingerprinted one deletes its key only on a match, a stored one stays pending while the vault's
+  // lineage is unknown (tombVerdict); the others delete as before.
   function nextVaultEntries() {
     trackTombs();
     const local = collectSecrets(extras);
+    noteSeenMap(local);
     const slots = new Set(secretSlots(extras).map((s) => s.key));
-    const tombs = new Set(vault.prune);
+    const tombs = new Set();
+    const dead = new Set();
+    for (const k of vault.prune) {
+      const verdict = tombVerdict(k);
+      if (verdict === "pending") continue;
+      tombs.add(k);
+      if (verdict === "delete") dead.add(k);
+    }
     const next = new Map(vault.known);
     for (const k of Array.from(next.keys())) {
       if (slots.has(k)) {
         if (!local.has(k)) next.delete(k);
-      } else if (vault.localSlots.has(k) || tombs.has(k) || k === RETIRED_QP_KEY || vault.retire.has(k)) {
+      } else if (vault.localSlots.has(k) || dead.has(k) || k === RETIRED_QP_KEY || vault.retire.has(k) || vault.cleared.has(k)) {
         next.delete(k);
       }
     }
@@ -1534,7 +1864,7 @@
     const before = vault.marksKnown ? JSON.stringify(Array.from(vault.marks).sort()) : "";
     const after = JSON.stringify(Array.from(currentMarks(extras)).sort());
     if (before === after) return;
-    try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+    try { writeExtras(); } catch {}
   }
 
   // Tombstones done with here (a write deleted their keys, or a merge kept another page's newer
@@ -1544,6 +1874,7 @@
   // the same window from another browser profile since. Only those keys are taken out of what is
   // stored; nothing is rewritten from this page's memory (no other field changes, nothing is added,
   // a copy written meanwhile by another tab of this origin is otherwise kept as it is).
+  // Both stored forms: vaultTombs (keys) and vaultTombsFp ([key, fingerprint] pairs).
   function unstoreTombs(keys) {
     const drop = new Set(keys || []);
     if (!drop.size) return;
@@ -1551,16 +1882,57 @@
       const raw = localStorage.getItem(LS_EXTRAS_KEY);
       if (!raw) return;
       const stored = JSON.parse(raw);
-      if (!stored || typeof stored !== "object" || !Array.isArray(stored.vaultTombs)) return;
-      const left = stored.vaultTombs.filter((k) => !drop.has(k));
-      if (left.length === stored.vaultTombs.length) return;
-      if (left.length) stored.vaultTombs = left;
+      if (!stored || typeof stored !== "object") return;
+      let changed = false;
+      const strip = (field, keyOf) => {
+        if (!Array.isArray(stored[field])) return;
+        const left = stored[field].filter((e) => !drop.has(keyOf(e)));
+        if (left.length === stored[field].length) return;
+        changed = true;
+        if (left.length) stored[field] = left;
+        else delete stored[field];
+      };
+      strip("vaultTombs", (k) => k);
+      strip("vaultTombsFp", (e) => (Array.isArray(e) ? e[0] : undefined));
+      if (changed) localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(stored));
+    } catch {}
+  }
+
+  // This page's own tombstones that got another fingerprint (a lineage read after they were made, a
+  // write of this page in flight when they were made) are stored in that form at once, the same way
+  // (only those keys): a copy stored before would otherwise delete blindly, or not the value this
+  // page removed, if the write fails and the page closes before its next save.
+  function restampTombs(keys) {
+    if (!keys.length) return;
+    try {
+      const raw = localStorage.getItem(LS_EXTRAS_KEY);
+      if (!raw) return;
+      const stored = JSON.parse(raw);
+      if (!stored || typeof stored !== "object") return;
+      const plain = Array.isArray(stored.vaultTombs) ? stored.vaultTombs.filter((k) => !keys.includes(k)) : [];
+      const fps = Array.isArray(stored.vaultTombsFp) ? stored.vaultTombsFp.filter((e) => !(Array.isArray(e) && keys.includes(e[0]))) : [];
+      for (const k of keys) {
+        if (!vault.prune.has(k)) continue;
+        const fp = vault.ownFp.get(k);
+        if (fp) fps.push([k, fp]);
+        else if (!vault.own.get(k)) plain.push(k);
+      }
+      const before = JSON.stringify([stored.vaultTombs || [], stored.vaultTombsFp || []]);
+      if (JSON.stringify([plain, fps]) === before) return;
+      if (plain.length) stored.vaultTombs = plain;
       else delete stored.vaultTombs;
+      if (fps.length) stored.vaultTombsFp = fps;
+      else delete stored.vaultTombsFp;
       localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(stored));
     } catch {}
   }
 
-  function markVaultSynced(local, slots, tombs) {
+  // `prev`: what the vault held before this page's write (none: nothing was written).
+  function markVaultSynced(local, slots, tombs, prev = null) {
+    // This page's own deletions (vault.cleared): what its write took out of the vault. A key it
+    // holds a value for now is none.
+    if (prev) for (const k of prev.keys()) if (!vault.known.has(k)) noteCleared(k, prev.get(k));
+    for (const k of local.keys()) vault.cleared.delete(k);
     vault.localSlots = slots;
     vault.syncedSig = secretsSig(local);
     vault.conflicts = 0;
@@ -1568,9 +1940,28 @@
     // The tombstones this write applied are done, here and in the stored copy (with plaintext still
     // pending, the block below rewrites the whole copy anyway). Only after a write that succeeded (or
     // had nothing to change): a failed one leaves them stored for the next write or the next load.
-    for (const k of tombs || []) vault.prune.delete(k);
+    for (const k of tombs || []) {
+      if (vault.own.has(k) && vault.seenVals.has(k) && !vault.known.has(k)) vault.cleared.add(k);
+      dropTomb(k);
+    }
     if (!vault.legacy) unstoreTombs(tombs);
     vault.retire.clear(); // written without them (or they were gone already)
+    // An item removed while this write was in flight (解除代理绑定 removes window records between its
+    // awaited engine writes and saves only after its loop) is a tombstone before anything below
+    // adopts a URL: the removal is never undone. Items that were still slots when this write was
+    // built were fingerprinted against the vault before it: their tombstones are about what this
+    // write put there.
+    trackTombs();
+    const inFlight = Array.from(vault.prune).filter((k) => slots.has(k) && vault.own.has(k));
+    inFlight.forEach(fingerprintOwn);
+    restampTombs(inFlight);
+    // A write that claimed an unclaimed file gave the vault its lineage: fingerprinted tombstones
+    // left pending until then are settled against it now (a value they leave gets its record).
+    if (settleFpTombs()) {
+      const n = adoptWindowRefreshUrls(extras);
+      if (n && vault.state === "ready") vaultEvent("changed", "", { count: n });
+    }
+    noteSeenVault();
     if (vault.wentBack) {
       // The vault that went back holds this page's secrets now: said once (a count, never a value).
       vault.wentBack = false;
@@ -1584,10 +1975,10 @@
       }
       if (!vault.legacy.size) {
         vault.legacy = null;
-        try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+        try { writeExtras(); } catch {}
         vaultEvent("migrated", `已将 ${vault.legacyCount} 项密码 / 2FA 密钥 / 代理刷新 URL 移入引擎加密存储，浏览器本地存储中的明文已删除`, { count: vault.legacyCount });
       } else {
-        try { localStorage.setItem(LS_EXTRAS_KEY, JSON.stringify(storageCopy(extras))); } catch {}
+        try { writeExtras(); } catch {}
       }
     }
   }
@@ -1601,10 +1992,19 @@
   function mergeAfterConflict(base) {
     const server = vault.known;
     let changed = 0;
+    // A key this page deleted (vault.cleared) that another page has saved a value for since: that
+    // value is taken below (filled in, or adopted), so the deletion is no longer this page's.
+    for (const k of Array.from(vault.cleared)) if (server.has(k) && server.get(k) !== base.get(k)) vault.cleared.delete(k);
     for (const s of secretSlots(extras)) {
       const cur = s.obj[s.field];
       const L = slotHolds(s, cur) ? cur : undefined;
-      if (L !== base.get(s.key)) continue;
+      if (L !== base.get(s.key)) {
+        // Changed here (kept): a field emptied here is this page's own deletion (vault.cleared), even
+        // where the vault lacks the key by now as well (then no write of this page deletes it).
+        if (L === undefined) noteCleared(s.key, base.get(s.key), server.get(s.key));
+        else vault.cleared.delete(s.key);
+        continue;
+      }
       const S = server.get(s.key);
       if (S === L) continue;
       s.obj[s.field] = S === undefined ? "" : S;
@@ -1612,7 +2012,8 @@
     }
     for (const k of Array.from(vault.localSlots)) if (server.get(k) !== base.get(k)) vault.localSlots.delete(k);
     const dropped = [];
-    for (const k of Array.from(vault.prune)) if (server.get(k) !== base.get(k)) { vault.prune.delete(k); dropped.push(k); }
+    // A tombstone whose key the vault lacks by now as well stays this page's deletion (vault.cleared).
+    for (const k of Array.from(vault.prune)) if (server.get(k) !== base.get(k)) { dropTomb(k); dropped.push(k); if (!server.has(k)) noteCleared(k, base.get(k)); }
     // Final whether a write follows or not (the re-try can fail, the prune's re-read can find nothing
     // to write, a load after an outage can fail to write): the stored copy drops them now too, or the
     // next load of this origin would delete the value this merge kept.
@@ -1634,12 +2035,45 @@
   // merged, and the next write (on its version) saves every secret of this page again; no prune runs
   // against it before that (vault.wentBack). Returns true when the vault went back (the caller then
   // does not merge).
-  function vaultWentBack(prevVersion, prevKnown) {
-    const back = vault.version < prevVersion || (vault.version === 0 && !vault.known.size && prevKnown.size > 0);
+  // Not filled: a field empty here although `prevKnown` (the vault as this page last read or wrote it)
+  // holds its key. It was emptied on purpose since then (cleared here, e.g. the very save whose write
+  // met the older copy), and an older copy that still holds the old value must not bring it back: the
+  // field stays empty, so the next write deletes the key (an empty slot). Nor a key this page deleted
+  // itself before (vault.cleared): its write succeeded before the older copy came, so prevKnown no
+  // longer holds it; that copy's value stays out of memory (a record removed here is not adopted back
+  // either) and the next write deletes it again.
+  // With both lineages known (`prevEpoch`: the vault.epoch `prevKnown` came with; engines with
+  // vaultRev) they decide instead of the version: the engine gives every vault.bin it did not write
+  // itself (deleted and created again, replaced, restored) a new epoch, and two reads with the same
+  // epoch are linked by its own CAS writes. So the same epoch is the normal merge (a lower version
+  // anyway still counts as gone back), and another epoch is a vault that went back whatever its
+  // version: an older copy written up to this page's version by another page meanwhile would
+  // otherwise be merged, clearing here what this page added after the copy was made. Without both (an
+  // older engine, a base read before the engine had them, an unclaimed file) the version decides.
+  // With the lineages known, another lineage may also have been written by other pages since (an
+  // older copy written past this page's version, a vault.bin deleted and created again): a key this
+  // page deleted itself (vault.cleared) stays deleted whenever the vault holds any value this page
+  // has seen or written for it during this session (seenVals: both the last deleted value and any
+  // earlier value brought back by an older copy or a stale page). A value this page never saw is
+  // treated as saved elsewhere since and leaves vault.cleared (filled in, adopted, kept), as a
+  // three-way merge would have taken it. (An older backup holding a value this page never saw in
+  // this session cannot be told from a new one and is kept.) Without the lineages every such key
+  // stays deleted.
+  function vaultWentBack(prevVersion, prevKnown, prevEpoch = null) {
+    const lineage = typeof prevEpoch === "string" && prevEpoch !== "" && typeof vault.epoch === "string" && vault.epoch !== "";
+    const back = lineage
+      ? vault.epoch !== prevEpoch || vault.version < prevVersion
+      : vault.version < prevVersion || (vault.version === 0 && !vault.known.size && prevKnown.size > 0);
     if (!back) return false;
     vault.wentBack = true;
     vault.syncedSig = ""; // nothing of this page is known to be in that vault: the next sync writes it all
-    const n = applySecrets(extras, vault.known);
+    if (lineage) {
+      for (const k of Array.from(vault.cleared)) {
+        if (vault.known.has(k) && !hasSeenVal(k, vault.known.get(k))) vault.cleared.delete(k);
+      }
+    }
+    let n = applySecrets(extras, vault.known, (k) => prevKnown.has(k) || vault.cleared.has(k));
+    if (lineage) n += adoptWindowRefreshUrls(extras);
     if (n && vault.state === "ready") vaultEvent("changed", "", { count: n });
     return true;
   }
@@ -1730,30 +2164,90 @@
         ? `无权读取引擎加密存储（HTTP ${st}，令牌无效或不是同一 Windows 用户）：${saved}新填写的密码只保存在本页内存中，请刷新页面后重试`
         : permanent
           ? `当前引擎不支持加密存储：${saved}新填写的账号密码、2FA 密钥和代理密码只保存在本页内存中，刷新页面后需重新填写`
-          : `加密存储暂不可用（${reason}）：${saved}新填写的密码暂存在本页内存中，恢复连接后自动载入并保存`, { permanent });
+          : vaultBusy(e)
+            ? "加密存储正忙（可能有另一个 Kameleo 引擎在使用同一个数据目录），稍后自动重试"
+            : `加密存储暂不可用（${reason}）：${saved}新填写的密码暂存在本页内存中，恢复连接后自动载入并保存`, { permanent });
     }
     vaultEvent("state", "");
   }
 
+  // The engine waited too long for the vault's locks (v2.1.5: 500 vault_io "Vault I/O error: vault is
+  // busy (…)", e.g. another engine process on the same data dir holds vault.lock): a passing outage
+  // like any other (retried), told in its own words instead of the engine's English text.
+  function vaultBusy(e) {
+    const msg = e && e.data && typeof e.data === "object" ? e.data.error : "";
+    return Number(e && e.status) === 500 && typeof msg === "string" && /(?:^|: )vault is busy \(/.test(msg);
+  }
+
+  // The rev / epoch of an answer of /api/vault that also gives (or set) the content this page now
+  // holds: a GET, or a PUT that succeeded (then the epoch is the lineage of what this page wrote: a
+  // null -> E change is this page's own write claiming the file, not another vault). An answer
+  // without them (an engine without vaultRev) leaves none held, and so does any answer once health
+  // said the engine has no vaultRev (another build swapped in: the next read of an engine with it
+  // takes them up again). Before the first health answer, an answer carrying them can only come
+  // from an engine that has them. A 409's own rev / epoch are not taken: it carries no content (an
+  // epoch taken without it would pair this page's old content with a new lineage), and the re-read
+  // right after it takes all of them together.
+  function noteVaultRev(res) {
+    const id = (v) => v === null || (typeof v === "string" && v !== "" && v.length <= 128);
+    const ok = !(engineCaps.known && !engineCaps.vaultRev) && res && typeof res === "object" && id(res.rev) && id(res.epoch);
+    vault.revHeld = Boolean(ok);
+    vault.rev = ok ? res.rev : null;
+    vault.epoch = ok ? res.epoch : null;
+  }
+  function forgetVaultRev() {
+    vault.revHeld = false;
+    vault.rev = null;
+    vault.epoch = null;
+  }
+
+  // The body of every PUT /api/vault: baseRev only while this page holds a rev from the engine's
+  // last answer (see noteVaultRev); without one the body is exactly what older engines know.
+  function vaultPutBody(baseVersion, entries) {
+    const body = { baseVersion, data: buildVaultData(entries) };
+    if (vault.revHeld) body.baseRev = vault.rev;
+    return body;
+  }
+
+  // The engine gives each vault request 10 s to get the vault's locks and then answers 500 "vault is
+  // busy (…" (vaultBusy); a read must wait longer than that, or its own deadline always comes first.
+  const VAULT_GET_TIMEOUT_MS = 15000;
   async function fetchVault() {
-    const res = await apiFetch("/api/vault");
+    const res = await apiFetch("/api/vault", { timeoutMs: VAULT_GET_TIMEOUT_MS });
     if (!res || typeof res !== "object" || !Number.isFinite(Number(res.version))) {
       const err = new Error("加密存储返回格式无效");
       err.status = 0;
       throw err;
     }
     const parsed = parseVaultData(res.data);
+    // Capture any record removed locally during the await (e.g. 解除代理绑定 between engine writes,
+    // before its final saveExtras) against the vault this page held BEFORE replacing vault.known, so
+    // it is fingerprinted for the old value and never marks an incoming unseen value as seen.
+    trackTombs();
     vault.version = Number(res.version);
     vault.known = parsed.known;
     vault.foreign = parsed.foreign;
+    noteVaultRev(res);
     vault.everRead = true;
     // Every read (the load, the re-read after a 409, the prune's re-read): rotation URLs saved from
     // other browser profiles get their record here before anything merges or writes. Once loaded,
     // open views are told (the load itself says "ready" when it is done).
-    // A record removed here since the last save (e.g. 解除代理绑定 saves only after its loop of
-    // engine writes, and this read can land in between) is a tombstone first, so it is not adopted
-    // back from the vault: its URL is deleted as the user asked.
-    trackTombs();
+    // A fingerprinted tombstone whose value is unseen/different by now (a stored one: also gone) is
+    // settled first (BEFORE callers record vault.known into seenVals), so that value is adopted /
+    // kept. Callers MUST finish vaultWentBack / mergeAfterConflict before calling noteSeenVault().
+    // This page's own tombstones made while no lineage was known (before the first read, an unclaimed
+    // file) take the one just read, with the value it holds: deleted at the next write as before, but
+    // a stored copy (the write fails, the page closes) deletes only that value, not a newer one.
+    // So does one made under another lineage whose verdict here is "delete" (the last removed value
+    // or an earlier value seen during this session, brought back by an older copy or a stale page):
+    // a stored single-fp copy is checked against the lineage the vault has now, so re-stamping moves
+    // it to that lineage and the value currently in vault.known.
+    settleFpTombs();
+    if (typeof vault.epoch === "string" && vault.epoch) {
+      const restamp = Array.from(vault.prune).filter((k) => vault.own.has(k) && vault.own.get(k) !== vault.epoch && tombVerdict(k) === "delete");
+      restamp.forEach(fingerprintOwn);
+      restampTombs(restamp);
+    }
     const adopted = adoptWindowRefreshUrls(extras);
     if (adopted && vault.state === "ready") vaultEvent("changed", "", { count: adopted });
     return parsed;
@@ -1772,24 +2266,31 @@
         // Nothing to change (e.g. the tombstones' keys are gone already): no write.
         if (secretsSig(next) === secretsSig(vault.known)) { markVaultSynced(local, slots, tombs); return; }
         try {
-          const res = await apiFetch("/api/vault", { method: "PUT", json: { baseVersion: vault.version, data: buildVaultData(next) } });
+          const res = await apiFetch("/api/vault", { method: "PUT", json: vaultPutBody(vault.version, next) });
           if (Number.isFinite(Number(res?.version))) vault.version = Number(res.version);
+          const prev = vault.known;
           vault.known = next;
-          markVaultSynced(local, slots, tombs);
+          // With its rev / epoch: what the vault holds now is exactly `next` (a new epoch too: when the
+          // engine claimed the file with this write, the content it continues is this page's).
+          noteVaultRev(res);
+          markVaultSynced(local, slots, tombs, prev);
           return;
         } catch (e) {
           if (e.status === 409 && attempt === 0) {
             // Another tab wrote meanwhile: read it, merge, write again.
             const base = vault.known;
             const baseVersion = vault.version;
+            const baseEpoch = vault.epoch;
             try { await fetchVault(); } catch (e2) { if (!quiet) vaultUnavailable(e2); return; }
-            if (vaultWentBack(baseVersion, base)) {
+            const wentBack = vaultWentBack(baseVersion, base, baseEpoch);
+            if (!wentBack) mergeAfterConflict(base);
+            noteSeenVault();
+            if (wentBack && quiet) {
               // Reset / an older copy, not another tab: no merge. The quiet write (the fallback
               // prune's deletions) is not made against it; the regular save right after this one
               // (vault.again) writes this page's secrets into it.
-              if (quiet) { vault.again = true; return; }
-            } else {
-              mergeAfterConflict(base);
+              vault.again = true;
+              return;
             }
             continue;
           }
@@ -1830,6 +2331,7 @@
     const wasWarned = vault.warned && vault.state === "unavailable";
     const base = vault.everRead ? vault.known : null;
     const baseVersion = vault.version;
+    const baseEpoch = vault.epoch;
     vault.state = "loading";
     vault.loadPromise = (async () => {
       try {
@@ -1842,9 +2344,11 @@
       // Not both: filling every empty field would put back a secret cleared here during the outage.
       // A vault that went back meanwhile (reset / an older copy) is filled like a first load instead
       // (vaultWentBack), and the write below saves this page's secrets into it again.
-      if (base) { if (!vaultWentBack(baseVersion, base)) mergeAfterConflict(base); }
+      if (base) { if (!vaultWentBack(baseVersion, base, baseEpoch)) mergeAfterConflict(base); }
       else applySecrets(extras, vault.known);
       adoptEndpointQp();
+      noteSeenVault();
+      noteSeenMap(collectSecrets(extras));
       const qs = qpSlotOf(extras);
       vault.qpLostKey = qs && !slotHolds(qs, qs.obj[qs.field]) && vault.marks.has(qs.key) && !vault.known.has(qs.key) ? qs.key : "";
       vault.state = "ready";
@@ -1870,9 +2374,57 @@
       const { next } = nextVaultEntries();
       const headers = { "Content-Type": "application/json" };
       if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
-      fetch("/api/vault", { method: "PUT", keepalive: true, headers, body: JSON.stringify({ baseVersion: vault.version, data: buildVaultData(next) }) }).catch(() => {});
+      fetch("/api/vault", { method: "PUT", keepalive: true, headers, body: JSON.stringify(vaultPutBody(vault.version, next)) }).catch(() => {});
     } catch {}
   });
+
+  // Tabs of one origin share the stored extras, but each keeps its own copy in memory and every save
+  // writes that whole copy: a tab opened before 刷新代理 IP was set to 直连 in another one would write
+  // its old choice back with its next unrelated save (and refresh with it meanwhile). So a choice
+  // stored by another tab is taken over at once (normalised as sanitizeExtras does), and nothing is
+  // written for it (a storage event never saves here, so two tabs cannot set each other off). Only
+  // refreshRoute: the other fields keep the last full copy written. Open views are told
+  // (kameleo:refresh-route).
+  // Not over a route changed here whose write failed (storage full): as in syncStoredRoute it is
+  // still this tab's choice, which the next save here that succeeds writes. Another tab's write
+  // meanwhile either left the stored route as it was (an unrelated save) or chose this same one
+  // (with two routes, the only change from the stored one), so nothing is lost by keeping it.
+  window.addEventListener("storage", (e) => {
+    try {
+      if (e.storageArea !== localStorage || e.key !== LS_EXTRAS_KEY || typeof e.newValue !== "string") return;
+      const stored = JSON.parse(e.newValue);
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) return;
+      const route = stored.refreshRoute === "direct" ? "direct" : "auto";
+      const mine = extras.refreshRoute !== routeSeen;
+      routeSeen = route;
+      if (mine || extras.refreshRoute === route) return;
+      extras.refreshRoute = route;
+      window.dispatchEvent(new CustomEvent("kameleo:refresh-route", { detail: { route } }));
+    } catch {}
+  });
+  // The event comes after the other tab's write, as a task: a save here in between (e.g. a poll's)
+  // would still write this tab's old choice back over the new one. So every copy of this tab's extras
+  // written goes three-way on that one field (storageCopy): a route not changed here since this tab
+  // last read or wrote one yields to the stored one, which is taken over; a route changed here is
+  // written. Still only refreshRoute, and no write of its own.
+  // A route changed here counts as written (routeSeen) only once a write of it landed (writeExtras):
+  // after a failed one (storage full) it is still this tab's choice, written by the next save that
+  // succeeds, not taken for the stored one's.
+  function syncStoredRoute() {
+    if (extras.refreshRoute === routeSeen) {
+      let route = "";
+      try {
+        const stored = JSON.parse(localStorage.getItem(LS_EXTRAS_KEY) || "null");
+        if (stored && typeof stored === "object" && !Array.isArray(stored)) route = stored.refreshRoute === "direct" ? "direct" : "auto";
+      } catch {}
+      if (route && route !== extras.refreshRoute) {
+        extras.refreshRoute = route;
+        routeSeen = route; // read from the stored extras, whether this write lands or not
+        // Once the save that takes it is done (no view runs in the middle of one).
+        Promise.resolve().then(() => { try { window.dispatchEvent(new CustomEvent("kameleo:refresh-route", { detail: { route } })); } catch {} });
+      }
+    }
+  }
 
   function getVaultState() {
     return {
@@ -1897,14 +2449,18 @@
   // follow a reconnect to another engine build. A flag counts only when it is literally true: an
   // older engine (flag missing or false) keeps every v2.1.2 behaviour. Never probed with requests
   // instead (probing /api/tools/refresh-proxy would really call a provider's rotation URL).
-  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy"]);
-  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false };
+  // vaultRev (2.1.5+): the vault answers carry rev / epoch (see noteVaultRev).
+  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy", "vaultRev"]);
+  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false, vaultRev: false };
   async function getHealth() {
     const res = await apiFetch("/api/health");
     // An odd answer (not the health object) keeps what the last good one said.
     if (res && typeof res === "object" && !Array.isArray(res)) {
       engineCaps.known = true;
       ENGINE_CAP_FLAGS.forEach((f) => { engineCaps[f] = res[f] === true; });
+      // An engine without it (an older build swapped in) never gets a baseRev, and the lineage of
+      // what this page holds is unknown from now on.
+      if (!engineCaps.vaultRev) forgetVaultRev();
     }
     return res;
   }
@@ -2147,12 +2703,14 @@
       }
       if (!keys.length) return 0;
       forget(Array.from(ids));
-      keys.forEach((k) => vault.prune.add(k));
+      // Orphans checked just now: deleted whatever fingerprint a tombstone of theirs has.
+      keys.forEach((k) => { dropTomb(k); vault.prune.add(k); });
       try {
         await pushVault(true);
       } finally {
-        // Written or not, no later write of this page carries these deletions.
-        keys.forEach((k) => { vault.prune.delete(k); vault.localSlots.delete(k); });
+        // Written or not, no later write of this page carries these deletions (nor are they its own:
+        // vault.cleared).
+        keys.forEach((k) => { dropTomb(k); vault.localSlots.delete(k); vault.cleared.delete(k); });
         saveExtras(false);
       }
       return keys.filter((k) => !vault.known.has(k)).length;
@@ -2205,12 +2763,14 @@
         // what it holds, as after any conflict, so the re-read never loses them.
         const base = vault.known;
         const baseVersion = vault.version;
+        const baseEpoch = vault.epoch;
         const read = await withVaultBusy(async () => {
           try { await fetchVault(); } catch { return false; }
           // A vault that went back (reset / an older copy) is not pruned in this pass: this page's
           // secrets are written into it first (the regular save, right after this step).
-          if (vaultWentBack(baseVersion, base)) { vault.again = true; return false; }
+          if (vaultWentBack(baseVersion, base, baseEpoch)) { noteSeenVault(); vault.again = true; return false; }
           mergeAfterConflict(base);
+          noteSeenVault();
           return true;
         });
         if (!read || vault.state !== "ready") return 0;
@@ -2246,18 +2806,21 @@
       const outcome = await withVaultBusy(async () => {
         let r;
         try {
-          r = await apiFetch("/api/vault", { method: "PUT", json: { baseVersion: version, data: buildVaultData(next) } });
+          r = await apiFetch("/api/vault", { method: "PUT", json: vaultPutBody(version, next) });
         } catch (e) {
           return e && e.status === 409 ? "conflict" : "fail";
         }
         if (Number.isFinite(Number(r?.version))) vault.version = Number(r.version);
+        const prev = vault.known;
         vault.known = next;
-        markVaultSynced(local, slots, tombs);
+        noteVaultRev(r); // as in pushVault
+        markVaultSynced(local, slots, tombs, prev);
         // Only now that the vault no longer holds them: those windows' per-window extras go too
         // (forget does not save), and the tombstones their removal leaves here are already done.
+        // Orphans are no deletion of this page's own (vault.cleared): windows removed elsewhere.
         if (typeof forget === "function") forget(Array.from(ids));
         trackTombs();
-        keys.forEach((k) => { vault.prune.delete(k); vault.localSlots.delete(k); });
+        keys.forEach((k) => { dropTomb(k); vault.localSlots.delete(k); vault.cleared.delete(k); });
         saveExtras(false);
         return "ok";
       });
@@ -2673,8 +3236,13 @@
   // window's saved proxy). An engine with proxyRefreshSystemProxy (2.1.4+) also gets the route the
   // user chose (extras.refreshRoute: "auto" = through the system proxy when one is on, "direct");
   // an older one always calls directly, so its requests stay exactly as they were.
+  // Which of the two answers is asked right before the body is built (one health read): the flags
+  // otherwise follow the list refresh, up to 5 s late, and a refresh right after a swap to an engine
+  // with the flag would leave out the 直连 chosen (that engine's default is the system proxy). A
+  // failed read keeps what was known.
   const REFRESH_PROXY_TIMEOUT_MS = 90000;
   async function refreshProxy({ refreshUrl, proxy = null, profileId = "" } = {}) {
+    try { await getHealth(); } catch {}
     const body = { refreshUrl: String(refreshUrl || "").trim() };
     if (proxy && typeof proxy === "object") {
       body.proxy = {
@@ -2819,11 +3387,18 @@
       const mem = collectSecrets(extras);
       extras = loadExtras();
       if (loadedMarks) loadedMarks.forEach((k) => vault.marks.add(k));
-      loadedTombs.forEach((k) => vault.prune.add(k));
+      // A stored tombstone that is new here comes with its fingerprint; one held here already stays as it is.
+      loadedTombs.forEach((k) => {
+        if (vault.prune.has(k)) return;
+        vault.prune.add(k);
+        if (loadedTombFp.has(k)) vault.tombFp.set(k, loadedTombFp.get(k));
+      });
       applySecrets(extras, mem);
       // After the tombstones above (a URL removed by a page sharing this localStorage stays removed).
       adoptWindowRefreshUrls(extras);
       applySecrets(extras, vault.known);
+      noteSeenMap(mem);
+      noteSeenMap(collectSecrets(extras));
       return extras;
     },
     saveExtras,

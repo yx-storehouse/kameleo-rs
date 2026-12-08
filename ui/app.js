@@ -1766,7 +1766,8 @@
     renderShellStatus();
   }
 
-  async function refreshAll(silent = true, isBackgroundPoll = false) {
+  // `quietFail`: a failure shows no toast of its own (the caller says what failed).
+  async function refreshAll(silent = true, isBackgroundPoll = false, quietFail = false) {
     if (isBackgroundPoll && (state.resizingCol || $(".name-inline-input"))) return;
     // The 5s poll never stacks: a slow or hung engine gets one poll at a time, so user requests
     // (start / stop / save) are not queued behind dead GETs. A hung one ends at the adapter's GET
@@ -1842,7 +1843,7 @@
         $("#btn-banner-kernels")?.classList.add("is-offline");
         return;
       }
-      if (!isBackgroundPoll) toast("刷新失败: " + e.message, "err");
+      if (!isBackgroundPoll && !quietFail) toast("刷新失败: " + e.message, "err");
     } finally {
       if (isBackgroundPoll) state.pollInFlight = false;
     }
@@ -6519,6 +6520,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $$("#modal-health .fpane").forEach((p) => p.classList.toggle("active", p.dataset.spane === tab));
     openMask("#modal-health");
     syncRefreshRouteCard(true);
+    // The flags are otherwise as fresh as the last list refresh (up to 5 s): an engine swapped since
+    // shows / hides the 刷新代理 IP card by its own answer. A failed read keeps the card as it is.
+    A.getHealth().then(() => { if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard(); }).catch(() => {});
   }
 
   // 系统设置 › 刷新代理 IP (engines with proxyRefreshSystemProxy, 2.1.4+; hidden for an older one):
@@ -6529,18 +6533,37 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
   // never shown.
   const SYS_PROXY_LOADING = "正在检测系统代理…";
   const SYS_PROXY_FAILED = "无法读取系统代理状态";
+  const SYS_PROXY_UNUSABLE = "系统代理没有可用的 HTTP 代理条目（例如只配置了 SOCKS），刷新时将直连";
   // The system proxy as one sentence, "" for an odd answer. PAC wins over 未开启 even when the
   // manual switch is off (Clash's PAC mode): the engine then answers system_proxy_unsupported, not
   // no_system_proxy.
+  // A v2.1.5 engine also names the proxy a refresh of an http and of an https link would take
+  // (schemes): the per-protocol registry form (http=…;https=…) can cover one of them only, or give
+  // two, so the line says which links go through it (server alone names only one: the https one,
+  // else the http one). Each value is shown only as a plain host:port (plainHostPort); null is none
+  // (that scheme goes direct). A value that cannot be shown is a proxy the refresh would still take:
+  // the line then says nothing built on the schemes (as for a server that cannot be shown: "").
+  // An engine without schemes keeps the server line.
   function sysProxyText(sp) {
     if (!sp || typeof sp !== "object" || Array.isArray(sp) || typeof sp.enabled !== "boolean") return "";
     if (sp.enabled && sp.supported === true) {
+      const env = sp.source === "env" ? "（来自环境变量 KAMELEO_SYSTEM_PROXY）" : "";
+      const sc = sp.schemes;
+      if (sc && typeof sc === "object" && !Array.isArray(sc)) {
+        const http = plainHostPort(sc.http);
+        const https = plainHostPort(sc.https);
+        if ((sc.http != null && !http) || (sc.https != null && !https)) return "";
+        if (http && https) return http === https ? `当前系统代理：${http}${env}` : `当前系统代理：http 链接 ${http}，https 链接 ${https}`;
+        if (http) return `当前系统代理：${http}（仅 http 链接；https 链接将直连）`;
+        if (https) return `当前系统代理：${https}（仅 https 链接；http 链接将直连）`;
+        return SYS_PROXY_UNUSABLE;
+      }
       const server = plainHostPort(sp.server);
       if (!server) return "";
-      return `当前系统代理：${server}${sp.source === "env" ? "（来自环境变量 KAMELEO_SYSTEM_PROXY）" : ""}`;
+      return `当前系统代理：${server}${env}`;
     }
     if (sp.pac === true) return "系统代理使用 PAC 自动配置，暂不支持，刷新时将直连";
-    if (sp.enabled) return "系统代理没有可用的 HTTP 代理条目（例如只配置了 SOCKS），刷新时将直连";
+    if (sp.enabled) return SYS_PROXY_UNUSABLE;
     return "未开启系统代理，刷新时直连";
   }
   function renderSysProxyLine() {
@@ -7329,6 +7352,10 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       }
       if (!msg) return;
       toast(msg, d.level === "err" ? "err" : d.level === "migrated" || d.level === "restored" ? "ok" : "warn");
+    });
+    // 刷新代理 IP 跟随系统代理 / 直连 chosen in another tab (the adapter took it over): open settings show it.
+    window.addEventListener("kameleo:refresh-route", () => {
+      if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard();
     });
 
     $("#btn-theme-toggle").onclick = () => {
@@ -8231,13 +8258,18 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         // (or opening / closing) one is refused here in Chinese like the other run-locked actions, and
         // a 409 that still comes back (started meanwhile) says the same instead of the English text.
         // The engine also answers 409 while a closed window is busy with another offline operation
-        // (a clone still copying, 导出配置包, a save in progress): that one is not "running".
+        // (a clone still copying, 导出配置包, a save in progress): that one is not "running". Which
+        // of the two is told by the list read again first: the one shown may be up to a poll old, and
+        // miss a run another page or the API started since. A failed read says nothing of its own
+        // (one toast: the clone's, told by the list as last read).
         if (isRunLocked(id)) return runLockedToast([id], "克隆");
         try { const c = await A.duplicateProfile(id); flashProfile(c.id); toast(`已克隆：${asStr(c.name)}`); await refreshAll(true); }
         catch (err) {
-          if (err?.status === 409 && isRunLocked(id)) runLockedToast([id], "克隆");
-          else if (err?.status === 409) toast("窗口正在进行其他操作（如导出、保存），请稍后再试", "warn");
-          else toast("克隆失败: " + err.message, "err");
+          if (err?.status === 409) {
+            try { await refreshAll(true, false, true); } catch {}
+            if (isRunLocked(id)) runLockedToast([id], "克隆");
+            else toast("窗口正在进行其他操作（如导出、保存），请稍后再试", "warn");
+          } else toast("克隆失败: " + err.message, "err");
         }
       } else if (act === "upgrade-kernel") {
         if (isRunLocked(id)) return runLockedToast([id], "切换内核");
