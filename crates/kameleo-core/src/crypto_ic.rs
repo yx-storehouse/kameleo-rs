@@ -151,6 +151,132 @@ pub fn warm_cdb_caches(c_db_path: &Path) -> (usize, usize) {
     (visitors, canvases)
 }
 
+/// Clear cached `c.db` `Visitors` and decrypted `Canvases` entries (call immediately after replacing
+/// or rolling back `c.db` so subsequent searches and profile launches read the new file).
+pub fn invalidate_cdb_caches(_c_db_path: Option<&Path>) {
+    if let Some(cache) = CANVAS_CACHE.get() {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+    if let Some(cache) = VISITOR_CACHE.get() {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+/// Validate that `path` is a real, readable, uncorrupted Kameleo `c.db` SQLite database containing
+/// the four required tables (`Canvases`, `Visitors`, `VisitorCanvases`, `ToDataUrls`).
+/// Returns `(visitor_count, canvas_count)`.
+pub fn validate_cdb_file(path: &Path) -> Result<(usize, usize)> {
+    use std::io::Read;
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow!("Cannot stat c.db candidate: {e}"))?;
+    if !meta.is_file() || crate::kernel_mgr::is_reparse_point_or_symlink(path) {
+        anyhow::bail!("c.db candidate is not a regular local file");
+    }
+    if meta.len() < 100 {
+        anyhow::bail!("c.db candidate is too small ({} bytes)", meta.len());
+    }
+    let mut header = [0u8; 16];
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Cannot open c.db candidate: {e}"))?;
+    f.read_exact(&mut header)
+        .map_err(|e| anyhow!("Cannot read c.db header: {e}"))?;
+    drop(f);
+    if &header != SQLITE_MAGIC {
+        anyhow::bail!("c.db candidate does not have a valid SQLite 3 header");
+    }
+
+    let con = open_ro(path).map_err(|e| anyhow!("Cannot open c.db as SQLite: {e}"))?;
+    let qc: String = con
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| anyhow!("SQLite integrity check failed on c.db: {e}"))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        anyhow::bail!("SQLite integrity check failed on c.db: {qc}");
+    }
+    let canvas_count: i64 = con
+        .query_row("SELECT COUNT(*) FROM Canvases", [], |r| r.get(0))
+        .map_err(|e| anyhow!("c.db missing required table Canvases: {e}"))?;
+    let _ = con
+        .prepare("SELECT Id, Key FROM Canvases LIMIT 1")
+        .map_err(|e| anyhow!("c.db Canvases schema invalid: {e}"))?;
+    let visitor_count: i64 = con
+        .query_row("SELECT COUNT(*) FROM Visitors", [], |r| r.get(0))
+        .map_err(|e| anyhow!("c.db missing required table Visitors: {e}"))?;
+    let _ = con
+        .prepare("SELECT Id, OsFamily, BrowserProduct, GpuVendor, GpuRenderer FROM Visitors LIMIT 1")
+        .map_err(|e| anyhow!("c.db Visitors schema invalid: {e}"))?;
+    let _ = con
+        .prepare("SELECT VisitorId, CanvasId, ToDataUrlId FROM VisitorCanvases LIMIT 1")
+        .map_err(|e| anyhow!("c.db VisitorCanvases schema invalid: {e}"))?;
+    let _ = con
+        .prepare("SELECT Id, Value FROM ToDataUrls LIMIT 1")
+        .map_err(|e| anyhow!("c.db ToDataUrls schema invalid: {e}"))?;
+
+    Ok((visitor_count.max(0) as usize, canvas_count.max(0) as usize))
+}
+
+/// Sibling sidecar path storing the last-applied `c.db` version string (`c.db.ver`).
+pub fn cdb_version_path(c_db_path: &Path) -> std::path::PathBuf {
+    let mut name = c_db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("c.db"));
+    name.push(".ver");
+    c_db_path.with_file_name(name)
+}
+
+/// Read the optional `c.db.ver` sidecar next to `c.db`. Returns `None` if missing or invalid.
+pub fn read_cdb_version(c_db_path: &Path) -> Option<String> {
+    use std::io::Read;
+    let p = cdb_version_path(c_db_path);
+    if crate::kernel_mgr::is_reparse_point_or_symlink(&p) {
+        return None;
+    }
+    let f = std::fs::File::open(p).ok()?;
+    let mut buf = Vec::with_capacity(129);
+    f.take(129).read_to_end(&mut buf).ok()?;
+    if buf.len() > 128 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf).ok()?.trim();
+    if s.is_empty() || s.len() > 64 || s.chars().any(char::is_control) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Atomically write the `c.db.ver` sidecar next to `c.db`.
+pub fn write_cdb_version(c_db_path: &Path, version: &str) -> Result<()> {
+    use std::io::Write;
+    let clean = version.trim();
+    if clean.is_empty() || clean.len() > 64 || clean.chars().any(char::is_control) {
+        anyhow::bail!("Invalid c.db version string");
+    }
+    let target = cdb_version_path(c_db_path);
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("c.db path has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".cdb_ver_{}.tmp", uuid::Uuid::new_v4().simple()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(format!("{clean}\n").as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Profile JSON key holding the stable Intelligent Canvas seed of a profile identity.
 pub const CANVAS_SEED_KEY: &str = "canvasSeed";
 
@@ -383,5 +509,71 @@ mod canvas_seed_tests {
         let a = build_intelligent_canvas_dict(Some(path), &canvas_seed_for(&orig, "6412d052-aaaa-4000-8000-000000000000"), "windows", "chrome", "", "");
         let b = build_intelligent_canvas_dict(Some(path), &canvas_seed_for(&imported, "1b2efdca-bbbb-4000-8000-000000000000"), "windows", "chrome", "", "");
         assert_eq!(a, b, "imported profile with canvasSeed must reproduce the original canvas dictionary");
+    }
+
+    fn make_synthetic_cdb(path: &Path, gpu_renderer: &str) {
+        let con = Connection::open(path).unwrap();
+        con.execute_batch(
+            "CREATE TABLE Canvases (Id INTEGER PRIMARY KEY, Key BLOB NOT NULL);
+             CREATE TABLE Visitors (Id INTEGER PRIMARY KEY, OsFamily TEXT, BrowserProduct TEXT, GpuVendor TEXT, GpuRenderer TEXT);
+             CREATE TABLE VisitorCanvases (VisitorId INTEGER, CanvasId INTEGER, ToDataUrlId INTEGER);
+             CREATE TABLE ToDataUrls (Id INTEGER PRIMARY KEY, Value BLOB);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO Visitors (Id, OsFamily, BrowserProduct, GpuVendor, GpuRenderer) VALUES (1, 'windows', 'chrome', 'NVIDIA', ?1)",
+            [gpu_renderer],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_validate_cdb_and_cache_invalidation_and_ver_sidecar() {
+        let tmp = std::env::temp_dir().join(format!("km_cdb_upd_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cdb = tmp.join("c.db");
+
+        // Garbage / non-SQLite rejected
+        std::fs::write(&cdb, vec![b'X'; 512]).unwrap();
+        assert!(validate_cdb_file(&cdb).is_err());
+
+        // Too small rejected
+        std::fs::write(&cdb, b"SQLite format 3\0").unwrap();
+        assert!(validate_cdb_file(&cdb).is_err());
+
+        // Valid SQLite lacking required c.db tables rejected
+        let wrong_db = tmp.join("wrong.db");
+        {
+            let con = Connection::open(&wrong_db).unwrap();
+            con.execute_batch("CREATE TABLE Dummy (Id INTEGER PRIMARY KEY);").unwrap();
+        }
+        assert!(validate_cdb_file(&wrong_db).is_err());
+
+        // Valid c.db accepted + cache invalidates cleanly on swap
+        let _ = std::fs::remove_file(&cdb);
+        make_synthetic_cdb(&cdb, "RTX 4080");
+        assert_eq!(validate_cdb_file(&cdb).unwrap(), (1, 0));
+        let v1 = load_visitor_catalog(&cdb);
+        assert_eq!(v1.len(), 1);
+        assert_eq!(v1[0].gpu_renderer, "RTX 4080");
+
+        let cdb_v2 = tmp.join("c_v2.db");
+        make_synthetic_cdb(&cdb_v2, "RTX 5090");
+        std::fs::rename(&cdb_v2, &cdb).unwrap();
+        // Still cached before invalidate
+        assert_eq!(load_visitor_catalog(&cdb)[0].gpu_renderer, "RTX 4080");
+        invalidate_cdb_caches(Some(&cdb));
+        assert_eq!(load_visitor_catalog(&cdb)[0].gpu_renderer, "RTX 5090");
+
+        // c.db.ver round-trip & invalid rejection
+        assert_eq!(read_cdb_version(&cdb), None);
+        write_cdb_version(&cdb, "2026.12.09").unwrap();
+        assert_eq!(read_cdb_version(&cdb).as_deref(), Some("2026.12.09"));
+        assert!(write_cdb_version(&cdb, "").is_err());
+        assert!(write_cdb_version(&cdb, "bad\nver").is_err());
+        std::fs::write(cdb_version_path(&cdb), "x".repeat(200)).unwrap();
+        assert_eq!(read_cdb_version(&cdb), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

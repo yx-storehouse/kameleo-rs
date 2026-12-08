@@ -5483,6 +5483,52 @@ impl BrowserRuntimeManager {
         has_active
     }
 
+    /// Count of distinct profiles currently `starting`, `stopping`, or alive in `running`
+    /// (draining dead instances first). Used by the online updater safety guards.
+    pub fn active_profile_count(&self) -> usize {
+        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let st = self.starting.lock().unwrap();
+            ids.extend(st.iter().cloned());
+        }
+        {
+            let sp = self.stopping.lock().unwrap();
+            ids.extend(sp.iter().cloned());
+        }
+        let dead = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            ids.extend(map.keys().cloned());
+            dead
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        ids.len()
+    }
+
+    /// True if any profile is currently in the `starting` or `stopping` transition set.
+    pub fn has_starting_or_stopping(&self) -> bool {
+        !self.starting.lock().unwrap().is_empty() || !self.stopping.lock().unwrap().is_empty()
+    }
+
+    /// Kernel executable paths currently held by live running browser instances.
+    pub fn running_kernel_paths(&self) -> Vec<PathBuf> {
+        let (paths, dead) = {
+            let mut map = self.running.lock().unwrap();
+            let dead = Self::drain_dead_locked(&mut map);
+            let paths = map
+                .values()
+                .map(|inst| PathBuf::from(&inst.kernel_path))
+                .collect();
+            (paths, dead)
+        };
+        if !dead.is_empty() {
+            Self::cleanup_dead_instances(dead);
+        }
+        paths
+    }
+
     pub fn get_running_snapshot(&self, profile_id: &str) -> Option<RunningStatusSnapshot> {
         let (snap, dead) = {
             let mut map = self.running.lock().unwrap();

@@ -22,7 +22,35 @@ if (Test-Path "$env:USERPROFILE\.cargo\bin") {
 }
 Set-Location $PSScriptRoot
 
-Write-Host "=== [1/3] 编译纯 Rust Release 工作区（静态 CRT，零 VCRUNTIME140.dll 依赖）===" -ForegroundColor Cyan
+$cargoTomlRaw = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "Cargo.toml"), [System.Text.UTF8Encoding]::new($false))
+$verMatch = [regex]::Match($cargoTomlRaw, '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) {
+    throw "无法从 Cargo.toml 解析 [workspace.package] version"
+}
+$workspaceVersion = $verMatch.Groups[1].Value.Trim()
+
+function Sync-UsageReadme {
+    param(
+        [string]$SrcPath,
+        [string]$DstPath,
+        [string]$Version
+    )
+    if (-not (Test-Path $SrcPath)) { return }
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $text = [System.IO.File]::ReadAllText($SrcPath, $utf8NoBom)
+    $primaryPat = '(?m)(Kameleo[^\r\n]*?离线便携版\s+)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
+    $fallbackPat = '(?m)^(\s*Kameleo[^\r\n]*?\s)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
+    if ([regex]::IsMatch($text, $primaryPat)) {
+        $stamped = [regex]::Replace($text, $primaryPat, "`${1}v$Version")
+    } else {
+        # Use the instance Replace(input, replacement, count) overload (static Replace's 4th arg is RegexOptions!).
+        $stamped = ([regex]$fallbackPat).Replace($text, "`${1}v$Version", 1)
+    }
+    $dstFull = [System.IO.Path]::GetFullPath($DstPath)
+    [System.IO.File]::WriteAllText($dstFull, $stamped, $utf8NoBom)
+}
+
+Write-Host "=== [1/3] 编译纯 Rust Release 工作区 v$workspaceVersion（静态 CRT，零 VCRUNTIME140.dll 依赖）===" -ForegroundColor Cyan
 cargo build --release --workspace
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --workspace 失败（退出码：$LASTEXITCODE）"
@@ -123,6 +151,10 @@ if ($inPlace) {
     Copy-Item "target\release\Kameleo.exe" "$stage\Kameleo.exe" -Force
     Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
+    $readmeInPlace = Join-Path $stage "使用说明.txt"
+    if (Test-Path $readmeInPlace) {
+        Sync-UsageReadme -SrcPath $readmeInPlace -DstPath $readmeInPlace -Version $workspaceVersion
+    }
 } else {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels" | Out-Null
@@ -138,9 +170,7 @@ if ($inPlace) {
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
 
     $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
-    if (Test-Path $readmeSrc) {
-        Copy-Item $readmeSrc "$stage\使用说明.txt" -Force
-    }
+    Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $stage "使用说明.txt") -Version $workspaceVersion
 }
 
 if ($PackAllInOne) {
@@ -177,9 +207,7 @@ if ($PackZip) {
             }
             Set-Content -Path "$cleanZipDir\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
             $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
-            if (Test-Path $readmeSrc) {
-                Copy-Item $readmeSrc "$cleanZipDir\使用说明.txt" -Force
-            }
+            Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $cleanZipDir "使用说明.txt") -Version $workspaceVersion
             Compress-Archive -Path $cleanZipDir -DestinationPath $zipOut -CompressionLevel Optimal
         } finally {
             if (Test-Path $cleanZipRoot) { Remove-Item -Recurse -Force $cleanZipRoot }

@@ -3,10 +3,14 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kameleo_core::config::{EngineConfig, DEFAULT_HOST, DEFAULT_PORT};
+use kameleo_server::updater::{spawn_replacement_exe, SelfMode};
 use kameleo_server::{build_router, AppState};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tracing::info;
 
 fn percent_encode_query_val(input: &str) -> String {
@@ -132,11 +136,25 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let restart_exe_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let shutdown_notify = Arc::new(Notify::new());
+    let rr_hook = restart_requested.clone();
+    let re_hook = restart_exe_slot.clone();
+    let sn_hook = shutdown_notify.clone();
+    let restart_hook: kameleo_server::updater::RestartHook = Arc::new(move |exe_path| {
+        if let Ok(mut slot) = re_hook.lock() {
+            *slot = Some(exe_path);
+        }
+        rr_hook.store(true, Ordering::SeqCst);
+        sn_hook.notify_one();
+    });
+
     // Bind BEFORE creating AppState so `--port 0` resolves the actual listening port for Origin/Host security checks!
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     let bound = listener.local_addr()?;
     let cfg = EngineConfig::discover(None, data_dir, Some(host.clone()), Some(bound.port()));
-    let state = AppState::new(cfg.clone())?;
+    let state = AppState::new_with_updater(cfg.clone(), SelfMode::Engine, Some(restart_hook))?;
     kameleo_server::run_startup_maintenance(&state);
     let router = build_router(state.clone());
     let url = format!("http://{bound}");
@@ -173,13 +191,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let runtime = state.runtime.clone();
+    let sn_wait = shutdown_notify.clone();
     axum::serve(listener, kameleo_server::into_api_service(router))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("Shutting down... gracefully closing all running Chroma instances");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Shutting down... gracefully closing all running browser instances");
+                }
+                _ = sn_wait.notified() => {
+                    info!("Restart requested by online updater; closing listener and stopping browser instances");
+                }
+            }
             runtime.stop_all().await;
         })
         .await?;
+
+    if restart_requested.load(Ordering::SeqCst) {
+        let target_exe = restart_exe_slot
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .unwrap_or_else(|| state.updater.startup_exe_path.clone());
+        let mut relaunch_args: Vec<String> = args.iter().skip(1).cloned().collect();
+        // If started with ephemeral `--port 0`, re-bind the previously active port so callers polling `/api/health` reconnect.
+        let mut idx = 0;
+        while idx + 1 < relaunch_args.len() {
+            if relaunch_args[idx] == "--port" && relaunch_args[idx + 1] == "0" {
+                relaunch_args[idx + 1] = bound.port().to_string();
+                break;
+            }
+            idx += 1;
+        }
+        info!("Spawning replacement engine: {}", target_exe.display());
+        if let Err(e) = spawn_replacement_exe(&target_exe, &relaunch_args) {
+            tracing::error!("Failed to spawn replacement engine {}: {e}", target_exe.display());
+        }
+    }
 
     Ok(())
 }

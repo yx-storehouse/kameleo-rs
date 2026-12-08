@@ -70,6 +70,148 @@ pub fn is_plain_local_drive_path(path: &Path) -> bool {
     }
 }
 
+/// True if `path` is a symlink or (on Windows) any NTFS reparse point (including directory junctions
+/// and mount points). Uses `symlink_metadata` so the link target is never followed.
+pub fn is_reparse_point_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Strictly validate a kernel directory id (`chroma-...` or `junglefox-...`).
+/// Rejects path traversal (`..`), path separators, drive/ADS colons, control/whitespace chars,
+/// leading/trailing dots or hyphens, Windows DOS device names, and mismatched engine prefixes.
+pub fn validate_kernel_id(raw: &str, expected_engine: Option<KernelEngine>) -> std::result::Result<KernelEngine, String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return Err("Kernel id must be 1..=128 ASCII characters".into());
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Kernel id contains forbidden characters".into());
+    }
+    if raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.starts_with('-')
+        || raw.ends_with('-')
+    {
+        return Err("Kernel id contains unsafe path sequence".into());
+    }
+    let stem_upper = raw
+        .trim_end_matches(['.', ' '])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if is_dos_device_name(&stem_upper) {
+        return Err("Kernel id cannot be a reserved Windows device name".into());
+    }
+    let engine = if let Some(rest) = raw.strip_prefix("chroma-") {
+        if rest.is_empty() {
+            return Err("Kernel id missing suffix after chroma-".into());
+        }
+        KernelEngine::Chroma
+    } else if let Some(rest) = raw.strip_prefix("junglefox-") {
+        if rest.is_empty() {
+            return Err("Kernel id missing suffix after junglefox-".into());
+        }
+        KernelEngine::Junglefox
+    } else {
+        return Err("Kernel id must start with 'chroma-' or 'junglefox-'".into());
+    };
+    if let Some(exp) = expected_engine {
+        if engine != exp {
+            return Err(format!("Kernel id engine mismatch (expected {exp:?})"));
+        }
+    }
+    Ok(engine)
+}
+
+/// Validate an archive member's relative path against Zip Slip, absolute/drive paths,
+/// Windows ADS/illegal characters, trailing dots/spaces, and DOS device names.
+pub fn is_safe_archive_rel_path(rel_name: &str) -> bool {
+    if rel_name.is_empty()
+        || rel_name.starts_with('/')
+        || rel_name.starts_with('\\')
+        || rel_name.contains(':')
+        || rel_name.contains('\0')
+    {
+        return false;
+    }
+    let has_unsafe_comp = Path::new(rel_name).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if has_unsafe_comp {
+        return false;
+    }
+    let has_illegal_win_seg = rel_name.split(['/', '\\']).any(|seg| {
+        if seg.is_empty() {
+            return false;
+        }
+        if seg == ".."
+            || seg == "."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.chars().any(|c| {
+                c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
+        {
+            return true;
+        }
+        let stem = seg
+            .trim_end_matches(['.', ' '])
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        is_dos_device_name(&stem)
+    });
+    !has_illegal_win_seg
+}
+
+/// Verify a candidate Windows executable is a non-symlink regular file with a valid DOS `MZ` header
+/// (at least the 64-byte `IMAGE_DOS_HEADER`).
+pub fn validate_pe_header(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("Cannot stat executable {}", path.display()))?;
+    if !meta.is_file() || is_reparse_point_or_symlink(path) {
+        bail!("Executable candidate is not a regular local file");
+    }
+    if meta.len() < 64 {
+        bail!("Executable candidate is too small ({} bytes, expected >= 64)", meta.len());
+    }
+    let mut magic = [0u8; 2];
+    let mut f = fs::File::open(path)
+        .with_context(|| format!("Cannot open executable {}", path.display()))?;
+    f.read_exact(&mut magic)?;
+    if &magic != b"MZ" {
+        bail!("Executable candidate does not begin with a valid PE/MZ header");
+    }
+    Ok(())
+}
+
 /// Reject everything that is not a plain drive-letter absolute path BEFORE any filesystem syscall
 /// (`exists`/`metadata`/`open`), so no UNC / NT-namespace / device form can make Windows reach out to SMB
 /// (NTLM leak) or a device. `\??\UNC\host\share` used to slip through (audit core-misc#8 /
@@ -1359,6 +1501,721 @@ pub fn install_kernel_archive(config: &EngineConfig, archive_path: &Path) -> Res
     }))
 }
 
+fn check_zip_entry_safe(entry: &zip::read::ZipFile<'_, fs::File>) -> Result<PathBuf> {
+    if entry.encrypted() {
+        bail!("Encrypted zip entries are not supported: {}", entry.name());
+    }
+    if entry.is_symlink() {
+        bail!("Blocked symlink entry in zip archive: {}", entry.name());
+    }
+    if let Some(mode) = entry.unix_mode() {
+        let ftype = mode & 0o170000;
+        if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
+            bail!(
+                "Blocked special/symlink entry (mode {mode:#o}) in zip archive: {}",
+                entry.name()
+            );
+        }
+    }
+    let raw_name = entry.name();
+    if !is_safe_archive_rel_path(raw_name) {
+        bail!("Blocked unsafe zip path: {raw_name}");
+    }
+    let normalized = raw_name.replace('\\', "/");
+    let rel = entry
+        .enclosed_name()
+        .filter(|_| is_safe_archive_rel_path(&normalized))
+        .ok_or_else(|| anyhow::anyhow!("Blocked zip path escape: {raw_name}"))?;
+    Ok(rel)
+}
+
+/// Extract a local `.zip` archive into `dest_dir` with strict Zip Slip protection, no symlinks or
+/// special files, no encrypted entries, bounded entry count, and bounded actual decompressed size.
+pub fn extract_zip_archive_safe(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<u64> {
+    if is_unc_or_device_path(archive_path) {
+        bail!("UNC / network / device paths are not permitted");
+    }
+    if is_reparse_point_or_symlink(archive_path) {
+        bail!("Refusing symlink/reparse archive path");
+    }
+    let file = open_archive_for_install(archive_path)
+        .with_context(|| format!("Cannot open zip archive {}", archive_path.display()))?;
+    let mut za = zip::ZipArchive::new(file)
+        .with_context(|| format!("Invalid zip archive {}", archive_path.display()))?;
+    if za.len() > max_entries {
+        bail!(
+            "Zip archive contains {} entries (limit {max_entries})",
+            za.len()
+        );
+    }
+    fs::create_dir_all(dest_dir)?;
+    let canonical_dest = dest_dir.canonicalize()?;
+    let mut total_written: u64 = 0;
+
+    for i in 0..za.len() {
+        let mut entry = za
+            .by_index(i)
+            .with_context(|| format!("Cannot read zip entry #{i}"))?;
+        let rel = check_zip_entry_safe(&entry)?;
+        let out_path = canonical_dest.join(&rel);
+        if !out_path.starts_with(&canonical_dest) {
+            bail!("Blocked zip path escape: {}", entry.name());
+        }
+        if entry.is_dir() || entry.name().ends_with(['/', '\\']) {
+            if out_path.exists() && is_reparse_point_or_symlink(&out_path) {
+                bail!("Blocked symlink destination directory: {}", entry.name());
+            }
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        let remaining = max_bytes.saturating_sub(total_written);
+        if entry.size() > remaining {
+            bail!("Zip archive exceeds decompressed size limit ({max_bytes} bytes)");
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+            if is_reparse_point_or_symlink(parent) {
+                bail!("Blocked symlink parent directory during zip extraction");
+            }
+        }
+        if is_reparse_point_or_symlink(&out_path) {
+            bail!("Blocked symlink destination file: {}", entry.name());
+        }
+        let mut out = fs::File::create(&out_path)?;
+        let mut limited = std::io::Read::take(&mut entry, remaining + 1);
+        let copied = std::io::copy(&mut limited, &mut out)?;
+        if copied > remaining {
+            drop(out);
+            let _ = fs::remove_file(&out_path);
+            bail!("Zip archive exceeded decompressed size limit ({max_bytes} bytes)");
+        }
+        total_written += copied;
+    }
+    Ok(total_written)
+}
+
+/// Extract a local `.7z` archive into `dest_dir` using `sevenz_preflight` + pure-Rust `sevenz-rust`.
+pub fn extract_7z_archive_safe(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<u64> {
+    if is_unc_or_device_path(archive_path) {
+        bail!("UNC / network / device paths are not permitted");
+    }
+    if is_reparse_point_or_symlink(archive_path) {
+        bail!("Refusing symlink/reparse archive path");
+    }
+    let mut archive_file = open_archive_for_install(archive_path)
+        .with_context(|| format!("Cannot open 7z archive {}", archive_path.display()))?;
+    sevenz_preflight::validate(
+        &mut archive_file,
+        &sevenz_preflight::Limits {
+            max_items: max_entries as u64,
+            max_unpacked_total: max_bytes,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("Rejected 7z archive {}: {e:#}", archive_path.display()))?;
+    std::io::Seek::seek(&mut archive_file, std::io::SeekFrom::Start(0))?;
+
+    fs::create_dir_all(dest_dir)?;
+    let canonical_dest = dest_dir.canonicalize()?;
+    let mut total_written: u64 = 0;
+    let mut entry_count: usize = 0;
+
+    sevenz_rust::decompress_with_extract_fn(
+        archive_file,
+        &canonical_dest,
+        |entry, reader, dest| {
+            entry_count += 1;
+            if entry_count > max_entries {
+                return Err(sevenz_rust::Error::Other(
+                    format!("7z archive exceeded {max_entries} entry count safety cap").into(),
+                ));
+            }
+            if entry.is_anti_item {
+                return Ok(true);
+            }
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            let unix_mode = (entry.windows_attributes >> 16) & 0o170000;
+            if entry.has_windows_attributes
+                && ((entry.windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || unix_mode == 0o120000)
+            {
+                return Err(sevenz_rust::Error::Other(
+                    format!("Blocked symlink/reparse entry in 7z archive: {}", entry.name()).into(),
+                ));
+            }
+            let rel_name = entry.name();
+            if !is_safe_archive_rel_path(rel_name) {
+                return Err(sevenz_rust::Error::Other(
+                    format!("Blocked unsafe 7z path: {rel_name}").into(),
+                ));
+            }
+            if !dest.starts_with(&canonical_dest) {
+                return Err(sevenz_rust::Error::Other(
+                    format!("Blocked 7z path escape: {}", dest.display()).into(),
+                ));
+            }
+            if entry.is_directory() {
+                fs::create_dir_all(dest).map_err(sevenz_rust::Error::io)?;
+                return Ok(true);
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(sevenz_rust::Error::io)?;
+            }
+            let mut out = fs::File::create(dest).map_err(sevenz_rust::Error::io)?;
+            let remaining = max_bytes.saturating_sub(total_written);
+            let mut limited = std::io::Read::take(reader, remaining + 1);
+            let copied = std::io::copy(&mut limited, &mut out).map_err(sevenz_rust::Error::io)?;
+            if copied > remaining {
+                return Err(sevenz_rust::Error::Other(
+                    format!("7z archive exceeded {max_bytes}-byte decompressed size limit").into(),
+                ));
+            }
+            total_written += copied;
+            Ok(true)
+        },
+    )
+    .with_context(|| format!("Pure-Rust 7z decompression failed for {}", archive_path.display()))?;
+
+    Ok(total_written)
+}
+
+/// Extract one expected payload file (e.g. `"kameleo.exe"`, `"kameleo-engine.exe"`, `"c.db"`) from a
+/// `.zip` archive into `out_path` with strict Zip Slip, symlink, entry-count, and size enforcement.
+pub fn extract_single_file_from_zip(
+    archive_path: &Path,
+    target_filename_lower: &str,
+    out_path: &Path,
+    max_bytes: u64,
+) -> Result<u64> {
+    use std::io::Write;
+    const MAX_ENTRIES: usize = 256;
+    if is_unc_or_device_path(archive_path) {
+        bail!("UNC / network / device paths are not permitted");
+    }
+    let file = open_archive_for_install(archive_path)
+        .with_context(|| format!("Cannot open zip archive {}", archive_path.display()))?;
+    let mut za = zip::ZipArchive::new(file)
+        .with_context(|| format!("Invalid zip archive {}", archive_path.display()))?;
+    if za.len() > MAX_ENTRIES {
+        bail!("Single-file zip archive contains {} entries (limit {MAX_ENTRIES})", za.len());
+    }
+    let mut exact_indices: Vec<usize> = Vec::new();
+    let mut all_file_indices: Vec<(usize, String)> = Vec::new();
+    for i in 0..za.len() {
+        let entry = za.by_index(i)?;
+        let rel = check_zip_entry_safe(&entry)?;
+        if entry.is_dir() || entry.name().ends_with(['/', '\\']) {
+            continue;
+        }
+        let leaf = rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if leaf == target_filename_lower {
+            exact_indices.push(i);
+        }
+        all_file_indices.push((i, leaf));
+    }
+    let chosen = if exact_indices.len() == 1 {
+        exact_indices[0]
+    } else if exact_indices.len() > 1 {
+        bail!("Zip archive contains multiple '{target_filename_lower}' entries");
+    } else if all_file_indices.len() == 1
+        && target_filename_lower.ends_with(".exe")
+        && all_file_indices[0].1.ends_with(".exe")
+    {
+        all_file_indices[0].0
+    } else {
+        bail!("Zip archive does not contain expected file '{target_filename_lower}'");
+    };
+    let mut entry = za.by_index(chosen)?;
+    if entry.size() > max_bytes {
+        bail!("Extracted file exceeds size limit ({max_bytes} bytes)");
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)?;
+    let mut limited = std::io::Read::take(&mut entry, max_bytes + 1);
+    let copied = std::io::copy(&mut limited, &mut out)?;
+    if copied > max_bytes {
+        drop(out);
+        let _ = fs::remove_file(out_path);
+        bail!("Extracted file exceeded size limit ({max_bytes} bytes)");
+    }
+    out.flush()?;
+    out.sync_all()?;
+    Ok(copied)
+}
+
+/// Extract one expected payload file (e.g. `"c.db"`) from a `.7z` archive into `out_path`.
+pub fn extract_single_file_from_7z(
+    archive_path: &Path,
+    target_filename_lower: &str,
+    out_path: &Path,
+    max_bytes: u64,
+) -> Result<u64> {
+    const MAX_ENTRIES: usize = 256;
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Output path has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(".extract7z-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&stage)?;
+    let _guard = DirCleanupGuard(Some(stage.clone()));
+    extract_7z_archive_safe(archive_path, &stage, MAX_ENTRIES, max_bytes)?;
+
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(&stage).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file() {
+            let leaf = entry
+                .file_name()
+                .to_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if leaf == target_filename_lower {
+                matches.push(entry.into_path());
+            }
+        }
+    }
+    if matches.len() != 1 {
+        bail!(
+            "7z archive must contain exactly one '{target_filename_lower}' file (found {})",
+            matches.len()
+        );
+    }
+    let src = &matches[0];
+    let len = fs::metadata(src)?.len();
+    if len > max_bytes {
+        bail!("Extracted file exceeded size limit ({max_bytes} bytes)");
+    }
+    fs::rename(src, out_path)?;
+    Ok(len)
+}
+
+fn kernel_path_matches_target(kernel_exe: &Path, target_dir: &Path, kernel_id: &str) -> bool {
+    if let (Ok(c_exe), Ok(c_dir)) = (kernel_exe.canonicalize(), target_dir.canonicalize()) {
+        if c_exe.starts_with(&c_dir) {
+            return true;
+        }
+    }
+    if kernel_exe.starts_with(target_dir) {
+        return true;
+    }
+    // `<root>/<kernel_id>/browser/<exe>`
+    kernel_exe
+        .parent()
+        .and_then(|b| b.parent())
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(kernel_id))
+}
+
+/// Install a verified `.7z` or `.zip` browser kernel package into `config.install_kernels_dir()`.
+/// Refuses symlink/junction roots, enforces `expected_engine`, validates PE `MZ` header on the
+/// browser executable, respects an optional validated `preferred_id`, and refuses overwriting a
+/// kernel currently in use by a running profile.
+pub fn install_kernel_archive_with_format(
+    config: &EngineConfig,
+    archive_path: &Path,
+    format: &str,
+    expected_engine: Option<KernelEngine>,
+    preferred_id: Option<&str>,
+    running_kernel_paths: &[PathBuf],
+    has_starting: bool,
+) -> Result<KernelInfo> {
+    install_kernel_archive_with_format_cb(
+        config,
+        archive_path,
+        format,
+        expected_engine,
+        preferred_id,
+        || Ok((running_kernel_paths.to_vec(), has_starting)),
+    )
+}
+
+/// Same as [`install_kernel_archive_with_format`], invoking `before_swap` **after** archive
+/// decompression & PE validation complete and right before renaming into `install_kernels_dir()`.
+/// Callers use `before_swap` to switch job phase to `"applying"`, check cancellation, acquire any
+/// kernel-dir mutation lock, and return a fresh `(running_kernel_paths, has_starting)` snapshot.
+pub fn install_kernel_archive_with_format_cb<F>(
+    config: &EngineConfig,
+    archive_path: &Path,
+    format: &str,
+    expected_engine: Option<KernelEngine>,
+    preferred_id: Option<&str>,
+    before_swap: F,
+) -> Result<KernelInfo>
+where
+    F: FnOnce() -> Result<(Vec<PathBuf>, bool)>,
+{
+    if is_unc_or_device_path(archive_path) {
+        bail!("UNC / network / device paths are not permitted for kernel installation");
+    }
+    if !archive_path.exists() || !archive_path.is_file() {
+        bail!("Archive not found: {}", archive_path.display());
+    }
+    if let Some(pid) = preferred_id {
+        validate_kernel_id(pid, expected_engine)
+            .map_err(|e| anyhow::anyhow!("Invalid kernel id '{pid}': {e}"))?;
+    }
+    let target_kernels_dir = config.install_kernels_dir();
+    if target_kernels_dir.exists() && is_reparse_point_or_symlink(&target_kernels_dir) {
+        bail!("Refusing to install kernel through a symlink or junction kernels directory");
+    }
+    fs::create_dir_all(&target_kernels_dir)?;
+    if is_reparse_point_or_symlink(&target_kernels_dir) {
+        bail!("Refusing to install kernel through a symlink or junction kernels directory");
+    }
+
+    const MAX_KERNEL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB safety cap
+    const MAX_KERNEL_ENTRIES: usize = 50_000;
+
+    let staging = target_kernels_dir.join(format!(".staging-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging)?;
+    let mut staging_guard = DirCleanupGuard(Some(staging.clone()));
+    let canonical_staging = staging.canonicalize()?;
+
+    match format {
+        "7z" => {
+            extract_7z_archive_safe(archive_path, &canonical_staging, MAX_KERNEL_ENTRIES, MAX_KERNEL_BYTES)?;
+        }
+        "zip" => {
+            extract_zip_archive_safe(archive_path, &canonical_staging, MAX_KERNEL_ENTRIES, MAX_KERNEL_BYTES)?;
+        }
+        other => bail!("Unsupported kernel archive format: {other}"),
+    }
+
+    let stem: Option<String> = preferred_id
+        .map(str::to_string)
+        .or_else(|| {
+            archive_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|raw| sanitize_kernel_stem(raw).ok())
+        });
+    let (source_root, derived_id) = unwrap_staged_kernel_root(&canonical_staging, stem.as_deref())?;
+    let detected = detect_dir_engine(&source_root)
+        .ok_or_else(|| anyhow::anyhow!("Staged archive missing browser/chrome.exe or browser/firefox.exe"))?;
+    if let Some(exp) = expected_engine {
+        if detected != exp {
+            bail!("Archive contains {detected:?} kernel, expected {exp:?}");
+        }
+    }
+    let exe_name = match detected {
+        KernelEngine::Chroma => "chrome.exe",
+        KernelEngine::Junglefox => "firefox.exe",
+    };
+    validate_pe_header(&source_root.join("browser").join(exe_name))
+        .with_context(|| format!("Invalid {exe_name} inside kernel archive"))?;
+
+    let final_id = match preferred_id {
+        Some(pid) => {
+            validate_kernel_id(pid, Some(detected))
+                .map_err(|e| anyhow::anyhow!("Invalid kernel id '{pid}': {e}"))?;
+            pid.to_string()
+        }
+        None => derived_id,
+    };
+
+    let (running_kernel_paths, has_starting) = before_swap()?;
+
+    let final_target = target_kernels_dir.join(&final_id);
+    if is_reparse_point_or_symlink(&final_target) {
+        bail!("Refusing to overwrite symlink or junction at {}", final_target.display());
+    }
+    if final_target.exists() {
+        if has_starting
+            || running_kernel_paths
+                .iter()
+                .any(|kp| kernel_path_matches_target(kp, &final_target, &final_id))
+        {
+            bail!("kernel_in_use: Kernel '{final_id}' is currently in use by a running profile");
+        }
+    }
+
+    let backup_target = if final_target.exists() {
+        let bk = target_kernels_dir.join(format!(".backup-{}", Uuid::new_v4().simple()));
+        fs::rename(&final_target, &bk)?;
+        Some(bk)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(&source_root, &final_target) {
+        if let Some(ref bk) = backup_target {
+            let _ = fs::rename(bk, &final_target);
+        }
+        return Err(err.into());
+    }
+    if let Some(bk) = backup_target {
+        let _ = fs::remove_dir_all(bk);
+    }
+    if source_root == canonical_staging {
+        staging_guard.0 = None;
+    }
+    if detected == KernelEngine::Chroma {
+        let _ = crate::runtime::suppress_chroma_kernel_debug_log(&final_target.join("browser").join("chrome.exe"));
+    }
+
+    let installed_exe = final_target.join("browser").join(exe_name);
+    let (major, full_ver) = match detected {
+        KernelEngine::Chroma => read_kernel_version_from_chrome_exe(&installed_exe).unwrap_or((0, String::new())),
+        KernelEngine::Junglefox => read_kernel_version_from_firefox_exe(&installed_exe).unwrap_or((0, String::new())),
+    };
+    Ok(KernelInfo {
+        id: final_id,
+        engine: match detected {
+            KernelEngine::Chroma => "chroma".into(),
+            KernelEngine::Junglefox => "junglefox".into(),
+        },
+        platform: "windows".into(),
+        browser_product: match detected {
+            KernelEngine::Chroma => "chrome".into(),
+            KernelEngine::Junglefox => "firefox".into(),
+        },
+        major_version: major,
+        full_version: full_ver,
+        exe_path: installed_exe.to_string_lossy().into_owned(),
+        size_mb: dir_size_mb(&final_target),
+        is_installed: true,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteKernelError {
+    InvalidId(String),
+    NotFound(String),
+    Untrusted(String),
+    InUse(String),
+    LastKernel(String),
+    Io(String),
+}
+
+impl std::fmt::Display for DeleteKernelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteKernelError::InvalidId(m)
+            | DeleteKernelError::NotFound(m)
+            | DeleteKernelError::Untrusted(m)
+            | DeleteKernelError::InUse(m)
+            | DeleteKernelError::LastKernel(m)
+            | DeleteKernelError::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedKernel {
+    pub id: String,
+    pub engine: String,
+    pub freed_bytes: u64,
+}
+
+fn dir_contains_reparse_and_size(root: &Path) -> std::result::Result<u64, DeleteKernelError> {
+    let mut total: u64 = 0;
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|e| DeleteKernelError::Io(format!("Failed to inspect kernel dir: {e}")))?;
+        let p = entry.path();
+        if is_reparse_point_or_symlink(p) {
+            return Err(DeleteKernelError::Untrusted(format!(
+                "Refusing to delete kernel containing symlink/junction entry: {}",
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("?")
+            )));
+        }
+        if entry.file_type().is_file() {
+            let meta = fs::symlink_metadata(p)
+                .map_err(|e| DeleteKernelError::Io(format!("Failed to stat kernel file: {e}")))?;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Safely delete an installed Chroma or Junglefox kernel directory under writable `kernels_dir`.
+/// Strictly rejects invalid/traversal IDs, symlinks/junctions (on root, kernel dir, or children),
+/// legacy/embedded-bundle dirs, untrusted owners, kernels in use by running/starting profiles, and
+/// the last remaining kernel of its engine unless `force == true`.
+pub fn delete_installed_kernel(
+    config: &EngineConfig,
+    kernel_id: &str,
+    force: bool,
+    running_kernel_paths: &[PathBuf],
+    has_starting: bool,
+) -> std::result::Result<DeletedKernel, DeleteKernelError> {
+    let engine = validate_kernel_id(kernel_id, None).map_err(DeleteKernelError::InvalidId)?;
+    let (engine_str, exe_name) = match engine {
+        KernelEngine::Chroma => ("chroma", "chrome.exe"),
+        KernelEngine::Junglefox => ("junglefox", "firefox.exe"),
+    };
+
+    // Only consider the engine's own writable kernel roots (never legacy APPDATA\Kameleo\Kernels or bundle cache).
+    let mut writable_roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let norm = p.to_string_lossy().to_ascii_lowercase();
+        if !writable_roots
+            .iter()
+            .any(|e| e.to_string_lossy().to_ascii_lowercase() == norm)
+        {
+            writable_roots.push(p);
+        }
+    };
+    push_unique(config.data_dir.join("kernels"));
+    push_unique(config.install_kernels_dir());
+
+    let mut found: Option<(PathBuf, PathBuf)> = None;
+    for root in &writable_roots {
+        let candidate = root.join(kernel_id);
+        let root_is_link = is_reparse_point_or_symlink(root);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            if root_is_link {
+                return Err(DeleteKernelError::Untrusted(
+                    "Refusing to delete kernel through a symlink or junction kernels directory".into(),
+                ));
+            }
+            found = Some((root.clone(), candidate));
+            break;
+        }
+    }
+
+    let (root, target_dir) = match found {
+        Some(pair) => pair,
+        None => {
+            // If it exists only in a non-writable search root (legacy install / embedded bundle cache), report Untrusted.
+            for r in config.kernel_search_roots() {
+                if fs::symlink_metadata(r.join(kernel_id)).is_ok() {
+                    return Err(DeleteKernelError::Untrusted(
+                        "Cannot delete a kernel located in a read-only legacy or embedded bundle directory".into(),
+                    ));
+                }
+            }
+            return Err(DeleteKernelError::NotFound(format!(
+                "Kernel '{kernel_id}' not found"
+            )));
+        }
+    };
+
+    if is_reparse_point_or_symlink(&target_dir) {
+        return Err(DeleteKernelError::Untrusted(format!(
+            "Refusing to delete symlink or junction kernel '{kernel_id}'"
+        )));
+    }
+    let meta = fs::symlink_metadata(&target_dir)
+        .map_err(|e| DeleteKernelError::Io(format!("Cannot stat kernel '{kernel_id}': {e}")))?;
+    if !meta.is_dir() {
+        return Err(DeleteKernelError::Untrusted(format!(
+            "Kernel path '{kernel_id}' is not a directory"
+        )));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| DeleteKernelError::Io(format!("Cannot resolve kernels root: {e}")))?;
+    let canonical_target = target_dir
+        .canonicalize()
+        .map_err(|e| DeleteKernelError::Io(format!("Cannot resolve kernel dir: {e}")))?;
+    if canonical_target.parent() != Some(canonical_root.as_path()) {
+        return Err(DeleteKernelError::Untrusted(format!(
+            "Kernel '{kernel_id}' resolves outside the trusted kernels root"
+        )));
+    }
+    if !target_dir.join("browser").join(exe_name).is_file() {
+        return Err(DeleteKernelError::NotFound(format!(
+            "Directory '{kernel_id}' is not a valid installed {engine_str} kernel"
+        )));
+    }
+    if !kernel_dir_is_trusted(&target_dir, exe_name, config.trust_scope_for(&target_dir)) {
+        return Err(DeleteKernelError::Untrusted(format!(
+            "Refusing to delete untrusted kernel '{kernel_id}'"
+        )));
+    }
+
+    if has_starting {
+        return Err(DeleteKernelError::InUse(
+            "Cannot delete a kernel while a browser profile is starting or stopping".into(),
+        ));
+    }
+    if running_kernel_paths
+        .iter()
+        .any(|kp| kernel_path_matches_target(kp, &target_dir, kernel_id))
+    {
+        return Err(DeleteKernelError::InUse(format!(
+            "Kernel '{kernel_id}' is currently in use by a running browser profile"
+        )));
+    }
+
+    if !force {
+        let same_engine_count = list_installed_kernels_fast(config, false)
+            .into_iter()
+            .filter(|k| k.engine == engine_str)
+            .count();
+        if same_engine_count <= 1 {
+            return Err(DeleteKernelError::LastKernel(format!(
+                "Cannot delete the last remaining {engine_str} kernel without force=true"
+            )));
+        }
+    }
+
+    let freed_bytes = dir_contains_reparse_and_size(&target_dir)?;
+
+    // Rename out of sight first so an OS-level locked executable/DLL fails atomically with no half-deleted dir.
+    let pending = root.join(format!(".deleting-{}", Uuid::new_v4().simple()));
+    if let Err(e) = fs::rename(&target_dir, &pending) {
+        let is_locked = e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33));
+        if is_locked {
+            return Err(DeleteKernelError::InUse(format!(
+                "Kernel '{kernel_id}' files are locked by another running process: {e}"
+            )));
+        }
+        return Err(DeleteKernelError::Io(format!(
+            "Failed to stage kernel '{kernel_id}' for deletion: {e}"
+        )));
+    }
+
+    let mut rm_err = None;
+    for attempt in 0..5u64 {
+        match fs::remove_dir_all(&pending) {
+            Ok(()) => {
+                rm_err = None;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rm_err = None;
+                break;
+            }
+            Err(e) => {
+                rm_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+            }
+        }
+    }
+    if let Some(e) = rm_err {
+        tracing::warn!(
+            "Kernel '{kernel_id}' moved to {} but full removal deferred: {e}",
+            pending.display()
+        );
+    }
+
+    Ok(DeletedKernel {
+        id: kernel_id.to_string(),
+        engine: engine_str.to_string(),
+        freed_bytes,
+    })
+}
+
 /// Tests for the audit fixes owned by this file (core-misc#1 / #6 / #8 / #11, runtime-chromium#8).
 #[cfg(test)]
 mod audit_fix_tests {
@@ -1882,6 +2739,279 @@ mod tests {
 
         let ver = read_kernel_version_from_chrome_exe(&chrome_exe);
         assert_eq!(ver, Some((158, "158.0.8127.37".to_string())));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn write_fake_kernel_dir(root: &Path, id: &str, engine: KernelEngine, ver: &str, payload: &[u8]) -> PathBuf {
+        let dir = root.join(id);
+        let bdir = dir.join("browser");
+        fs::create_dir_all(&bdir).unwrap();
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        match engine {
+            KernelEngine::Chroma => {
+                fs::write(bdir.join("chrome.exe"), &pe).unwrap();
+                fs::write(bdir.join(format!("{ver}.manifest")), b"<assembly/>").unwrap();
+            }
+            KernelEngine::Junglefox => {
+                fs::write(bdir.join("firefox.exe"), &pe).unwrap();
+                fs::write(bdir.join("application.ini"), format!("[App]\nVersion={ver}\n")).unwrap();
+            }
+        }
+        if !payload.is_empty() {
+            fs::write(bdir.join("data.bin"), payload).unwrap();
+        }
+        dir
+    }
+
+    fn build_zip(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
+        use std::io::Write;
+        let f = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        for (name, data, mode) in entries {
+            let mut opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            if let Some(m) = mode {
+                opts = opts.unix_permissions(*m);
+            }
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn test_v220_validate_kernel_id_and_archive_paths() {
+        assert_eq!(validate_kernel_id("chroma-159-win-x64", None), Ok(KernelEngine::Chroma));
+        assert_eq!(validate_kernel_id("junglefox-159.0.1", Some(KernelEngine::Junglefox)), Ok(KernelEngine::Junglefox));
+        assert!(validate_kernel_id("chroma-159", Some(KernelEngine::Junglefox)).is_err());
+        for bad in [
+            "",
+            "chroma-",
+            "junglefox-",
+            "other-159",
+            "../chroma-159",
+            "chroma-159/../x",
+            "chroma-159\\x",
+            "chroma-159/x",
+            "chroma-159:stream",
+            "chroma-159.",
+            ".chroma-159",
+            "chroma-159-",
+            "chroma 159",
+            "chroma-159\0",
+            "CON",
+        ] {
+            assert!(validate_kernel_id(bad, None).is_err(), "expected invalid id: {bad:?}");
+        }
+        assert!(is_safe_archive_rel_path("chroma-159/browser/chrome.exe"));
+        for bad in [
+            "../evil.exe",
+            "a/../../evil.exe",
+            "/abs/evil.exe",
+            "\\abs\\evil.exe",
+            "C:\\evil.exe",
+            "a/file:ads",
+            "a/CON.txt",
+            "a/NUL",
+            "a/trail.",
+            "a/trail ",
+        ] {
+            assert!(!is_safe_archive_rel_path(bad), "expected unsafe rel path: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_v220_zip_security_and_kernel_install_and_delete() {
+        let tmp = std::env::temp_dir().join(format!("km_v220_zip_del_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        cfg.kernels_dir = tmp.join("kernels");
+        cfg.fallback_kernels_dir = None;
+        fs::create_dir_all(&cfg.kernels_dir).unwrap();
+
+        // 1. Zip Slip rejected
+        let slip_zip = tmp.join("slip.zip");
+        build_zip(&slip_zip, &[("../escape.txt", b"boom", None)]);
+        assert!(extract_zip_archive_safe(&slip_zip, &tmp.join("out_slip"), 100, 1024 * 1024).is_err());
+        assert!(!tmp.join("escape.txt").exists());
+
+        // 2. Unix symlink inside zip rejected
+        let sym_zip = tmp.join("sym.zip");
+        {
+            let f = fs::File::create(&sym_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.add_symlink(
+                "chroma-159/link",
+                "../target",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_zip_archive_safe(&sym_zip, &tmp.join("out_sym"), 100, 1024 * 1024).is_err());
+
+        // 3. Zip bomb size cap rejected
+        let bomb_zip = tmp.join("bomb.zip");
+        let big = vec![b'A'; 65536];
+        build_zip(&bomb_zip, &[("big.bin", &big, None)]);
+        assert!(extract_zip_archive_safe(&bomb_zip, &tmp.join("out_bomb"), 100, 4096).is_err());
+
+        // 4. Entry count cap rejected
+        let many_zip = tmp.join("many.zip");
+        build_zip(&many_zip, &[("a", b"1", None), ("b", b"2", None), ("c", b"3", None)]);
+        assert!(extract_zip_archive_safe(&many_zip, &tmp.join("out_many"), 2, 1024 * 1024).is_err());
+
+        // 5. Single-file zip extract (including ambiguity rejection)
+        let sf_zip = tmp.join("sf.zip");
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        build_zip(&sf_zip, &[("pkg/Kameleo.exe", &pe, None)]);
+        let extracted_exe = tmp.join("extracted_kameleo.exe");
+        assert_eq!(extract_single_file_from_zip(&sf_zip, "kameleo.exe", &extracted_exe, 1024 * 1024).unwrap(), 128);
+        assert!(validate_pe_header(&extracted_exe).is_ok());
+        let dup_zip = tmp.join("dup.zip");
+        build_zip(&dup_zip, &[("a/c.db", b"1", None), ("b/c.db", b"2", None)]);
+        assert!(extract_single_file_from_zip(&dup_zip, "c.db", &tmp.join("dup_out"), 1024).is_err());
+
+        // 6. Install valid Chroma .zip kernel, reject wrong engine, reject bad MZ
+        let k_zip = tmp.join("chroma-159.zip");
+        build_zip(
+            &k_zip,
+            &[
+                ("chroma-159-test/browser/chrome.exe", &pe, None),
+                ("chroma-159-test/browser/159.0.8200.12.manifest", b"<assembly/>", None),
+            ],
+        );
+        assert!(install_kernel_archive_with_format(
+            &cfg,
+            &k_zip,
+            "zip",
+            Some(KernelEngine::Junglefox),
+            None,
+            &[],
+            false
+        )
+        .is_err());
+        let info = install_kernel_archive_with_format(
+            &cfg,
+            &k_zip,
+            "zip",
+            Some(KernelEngine::Chroma),
+            Some("chroma-159-win-x64-pinned"),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(info.id, "chroma-159-win-x64-pinned");
+        assert_eq!(info.engine, "chroma");
+        assert_eq!(info.full_version, "159.0.8200.12");
+
+        let bad_mz_zip = tmp.join("bad_mz.zip");
+        build_zip(
+            &bad_mz_zip,
+            &[("chroma-160/browser/chrome.exe", b"NOT_A_PE_BINARY_1234567890", None)],
+        );
+        assert!(install_kernel_archive_with_format(
+            &cfg,
+            &bad_mz_zip,
+            "zip",
+            Some(KernelEngine::Chroma),
+            None,
+            &[],
+            false
+        )
+        .is_err());
+
+        // 7. Delete guards: last kernel rejected unless force=true
+        assert!(matches!(
+            delete_installed_kernel(&cfg, "chroma-159-win-x64-pinned", false, &[], false),
+            Err(DeleteKernelError::LastKernel(_))
+        ));
+        assert!(matches!(
+            delete_installed_kernel(&cfg, "../escape", false, &[], false),
+            Err(DeleteKernelError::InvalidId(_))
+        ));
+        assert!(matches!(
+            delete_installed_kernel(&cfg, "chroma-does-not-exist", false, &[], false),
+            Err(DeleteKernelError::NotFound(_))
+        ));
+
+        // Add second Chroma kernel -> in_use & starting guards
+        let k2 = write_fake_kernel_dir(&cfg.kernels_dir, "chroma-158-old", KernelEngine::Chroma, "158.0.8127.37", b"1234567890");
+        let k2_exe = k2.join("browser").join("chrome.exe");
+        assert!(matches!(
+            delete_installed_kernel(&cfg, "chroma-158-old", false, &[k2_exe], false),
+            Err(DeleteKernelError::InUse(_))
+        ));
+        assert!(matches!(
+            delete_installed_kernel(&cfg, "chroma-158-old", false, &[], true),
+            Err(DeleteKernelError::InUse(_))
+        ));
+
+        // Normal delete succeeds and frees bytes
+        let del = delete_installed_kernel(&cfg, "chroma-158-old", false, &[], false).unwrap();
+        assert_eq!(del.id, "chroma-158-old");
+        assert_eq!(del.engine, "chroma");
+        assert!(del.freed_bytes >= 138);
+        assert!(!k2.exists());
+
+        // Force delete last kernel works
+        let del_last = delete_installed_kernel(&cfg, "chroma-159-win-x64-pinned", true, &[], false).unwrap();
+        assert_eq!(del_last.id, "chroma-159-win-x64-pinned");
+
+        // 8. Windows NTFS junction inside kernels_dir MUST be rejected without touching target!
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let outside = write_fake_kernel_dir(&tmp, "outside_real", KernelEngine::Chroma, "158.0.1.0", b"precious");
+            let junc = cfg.kernels_dir.join("chroma-999-junc");
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&outside)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                assert!(is_reparse_point_or_symlink(&junc));
+                assert!(matches!(
+                    delete_installed_kernel(&cfg, "chroma-999-junc", true, &[], false),
+                    Err(DeleteKernelError::Untrusted(_))
+                ));
+                assert!(outside.join("browser").join("data.bin").exists(), "junction target must never be touched");
+                let _ = fs::remove_dir(&junc);
+            }
+
+            // Junction as kernels_dir root itself MUST also be rejected!
+            let real_shared = tmp.join("shared_kernels");
+            fs::create_dir_all(&real_shared).unwrap();
+            let shared_k = write_fake_kernel_dir(&real_shared, "chroma-158-shared", KernelEngine::Chroma, "158.0.1.0", b"keep");
+            let junc_root = tmp.join("junc_kernels_root");
+            let ok2 = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc_root)
+                .arg(&real_shared)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok2 {
+                let mut jcfg = cfg.clone();
+                jcfg.kernels_dir = junc_root.clone();
+                assert!(matches!(
+                    delete_installed_kernel(&jcfg, "chroma-158-shared", true, &[], false),
+                    Err(DeleteKernelError::Untrusted(_))
+                ));
+                assert!(shared_k.join("browser").join("data.bin").exists());
+                let _ = fs::remove_dir(&junc_root);
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

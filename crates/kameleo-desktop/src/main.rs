@@ -8,9 +8,10 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kameleo_core::config::{EngineConfig, DEFAULT_HOST, DEFAULT_PORT};
+use kameleo_server::updater::{spawn_replacement_exe, RestartHook, SelfMode};
 use kameleo_server::{build_router, AppState};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -232,7 +233,10 @@ fn percent_encode_query_val(input: &str) -> String {
     out
 }
 
-fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::runtime::Runtime)> {
+fn start_embedded_server(
+    restart_hook: RestartHook,
+    listener_shutdown: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::runtime::Runtime)> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("kameleo-core")
@@ -275,12 +279,16 @@ fn start_embedded_server() -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::
         // The data dir is the app's own choice (portable `exe_dir/data` or `%APPDATA%`), not a user setting.
         let cfg =
             EngineConfig::discover_with_app_data_dir(data_dir, Some(DEFAULT_HOST.to_string()), Some(bound.port()));
-        let state = AppState::new(cfg)?;
+        let state = AppState::new_with_updater(cfg, SelfMode::Desktop, Some(restart_hook))?;
         kameleo_server::run_startup_maintenance(&state);
         let router = build_router(state.clone());
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, kameleo_server::into_api_service(router)).await;
+            let _ = axum::serve(listener, kameleo_server::into_api_service(router))
+                .with_graceful_shutdown(async move {
+                    listener_shutdown.notified().await;
+                })
+                .await;
         });
         anyhow::Ok((bound, state))
     })?;
@@ -298,13 +306,35 @@ fn main() {
         )
         .init();
 
-    // Prevent duplicate instances and activate existing window on re-launch
-    let _single_instance_guard = match acquire_single_instance_mutex() {
+    // Prevent duplicate instances and activate existing window on re-launch.
+    // Kept in a named binding so `POST /api/update/restart` drops it cleanly before spawning the new exe.
+    let single_instance_guard = match acquire_single_instance_mutex() {
         Some(h) => h,
         None => return,
     };
 
-    let (bound_addr, app_state, server_rt) = match start_embedded_server() {
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let restart_exe_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let listener_shutdown = Arc::new(tokio::sync::Notify::new());
+    let app_handle_slot: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
+
+    let rr_hook = restart_requested.clone();
+    let re_hook = restart_exe_slot.clone();
+    let ls_hook = listener_shutdown.clone();
+    let ah_hook = app_handle_slot.clone();
+    let restart_hook: RestartHook = Arc::new(move |exe_path| {
+        if let Ok(mut slot) = re_hook.lock() {
+            *slot = Some(exe_path);
+        }
+        rr_hook.store(true, Ordering::SeqCst);
+        ls_hook.notify_one();
+        if let Some(handle) = ah_hook.lock().ok().and_then(|g| g.clone()) {
+            handle.exit(0);
+        }
+    });
+
+    let (bound_addr, app_state, server_rt) =
+        match start_embedded_server(restart_hook, listener_shutdown.clone()) {
         Ok(v) => v,
         Err(e) => {
             show_error_dialog_once(
@@ -342,8 +372,12 @@ fn main() {
     let tray_avail_setup = tray_available.clone();
     let tray_avail_events = tray_available.clone();
 
+    let ah_setup = app_handle_slot.clone();
     let app = tauri::Builder::default()
         .setup(move |app| {
+            if let Ok(mut slot) = ah_setup.lock() {
+                *slot = Some(app.handle().clone());
+            }
             let url = match ui_url.parse() {
                 Ok(u) => u,
                 Err(e) => {
@@ -478,15 +512,37 @@ fn main() {
         }
     };
 
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        app.run(move |_app_handle, event| {
+    let startup_exe_fallback = app_state.updater.startup_exe_path.clone();
+    // Use `run_return` instead of `run`: on Windows `tao::EventLoop::run` calls `std::process::exit`
+    // directly and never returns, which would skip mutex release and `spawn_replacement_exe`.
+    let exit_code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.run_return(move |_app_handle, event| {
             if let RunEvent::Exit = event {
                 rt_handle_exit.block_on(async {
                     app_state.runtime.stop_all().await;
                 });
             }
-        });
-    }));
+        })
+    }))
+    .unwrap_or(1);
 
+    listener_shutdown.notify_one();
     drop(server_rt);
+    // Explicitly release the Windows single-instance mutex BEFORE launching the updated Kameleo.exe.
+    drop(single_instance_guard);
+
+    if restart_requested.load(Ordering::SeqCst) {
+        let target_exe = restart_exe_slot
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .unwrap_or(startup_exe_fallback);
+        let relaunch_args: Vec<String> = std::env::args().skip(1).collect();
+        tracing::info!("Spawning replacement desktop app: {}", target_exe.display());
+        if let Err(e) = spawn_replacement_exe(&target_exe, &relaunch_args) {
+            tracing::error!("Failed to spawn replacement desktop app {}: {e}", target_exe.display());
+        }
+    } else if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }

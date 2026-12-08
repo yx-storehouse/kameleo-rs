@@ -1473,6 +1473,31 @@ pub async fn handle_vault_put(
     }
 }
 
+/// Best-effort wipe of a plaintext buffer before it is dropped / freed (shared with `updater`).
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
+    wipe(buf);
+}
+
+/// Rename with transient Windows sharing-violation retries (shared with `updater`).
+pub(crate) fn rename_with_retry_io(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_with_retry(from, to)
+}
+
+/// Whether Windows DPAPI is supported on this build target (shared with `updater`).
+pub(crate) fn dpapi_supported() -> bool {
+    dpapi::SUPPORTED
+}
+
+/// DPAPI current-user encryption with caller-supplied app-specific entropy (shared with `updater`).
+pub(crate) fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, VaultError> {
+    dpapi::protect(plain, entropy)
+}
+
+/// DPAPI current-user decryption with caller-supplied app-specific entropy (shared with `updater`).
+pub(crate) fn dpapi_unprotect(blob: &[u8], entropy: &[u8]) -> Result<Vec<u8>, VaultError> {
+    dpapi::unprotect(blob, entropy)
+}
+
 #[cfg(windows)]
 mod dpapi {
     use std::ptr;

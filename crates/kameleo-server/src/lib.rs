@@ -42,6 +42,8 @@ mod profile_archive;
 mod proxy_refresh;
 mod start_status;
 mod ui_cookie;
+/// Modular online updater (`/api/update/*`, `DELETE /api/kernels/{id}`).
+pub mod updater;
 pub mod vault;
 /// Recoverable recycle bin API (`/api/profiles/{id}/trash`, `/api/trash/...`).
 pub mod trash_routes;
@@ -61,6 +63,7 @@ pub fn into_api_service(router: Router) -> IntoMakeServiceWithConnectInfo<Router
 /// and of staging directories orphaned by an interrupted create/import (server-lifecycle#3).
 pub fn run_startup_maintenance(state: &AppState) {
     trash_routes::startup_reconcile(state);
+    updater::cleanup_staging_dirs(&state.config, Some(&state.updater.startup_exe_path));
     let store = state.store.clone();
     let _ = std::thread::Builder::new()
         .name("profile-purge-retry".into())
@@ -159,10 +162,20 @@ pub struct AppState {
     pub api_token: String,
     /// When true (set via `KAMELEO_API_TOKEN`), non-browser clients must also supply `X-Kameleo-Token`.
     pub strict_token_all: bool,
+    /// Modular online updater state (v2.2.0).
+    pub updater: Arc<updater::UpdaterState>,
 }
 
 impl AppState {
     pub fn new(config: EngineConfig) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_updater(config, updater::SelfMode::Engine, None)
+    }
+
+    pub fn new_with_updater(
+        config: EngineConfig,
+        self_mode: updater::SelfMode,
+        restart_hook: Option<updater::RestartHook>,
+    ) -> anyhow::Result<Arc<Self>> {
         // The data dir holds plaintext cookies, proxy credentials and `.api_token`: make sure a pre-existing
         // (e.g. user-supplied `--data-dir`) directory with inherited broad ACLs is owner-only before the store,
         // vault or token are written into it.
@@ -205,6 +218,7 @@ impl AppState {
                 tracing::info!("Pre-warmed c.db cache: {v} visitors, {c} canvases");
             });
         }
+        let updater = updater::UpdaterState::new(self_mode, restart_hook);
         Ok(Arc::new(Self {
             config,
             store,
@@ -212,6 +226,7 @@ impl AppState {
             http,
             api_token,
             strict_token_all,
+            updater,
         }))
     }
 }
@@ -574,8 +589,9 @@ async fn security_guard(
         // provider URL and makes the engine send an outbound request, so it fails closed the same way: a
         // tokenless local script must not be able to use the engine as an outbound request tool.
         let lower = path.to_ascii_lowercase();
-        let token_always_required =
-            lower.starts_with("/api/vault") || lower.starts_with("/api/tools/refresh-proxy");
+        let token_always_required = lower.starts_with("/api/vault")
+            || lower.starts_with("/api/tools/refresh-proxy")
+            || lower.starts_with("/api/update");
 
         if is_browser_req || st.strict_token_all || token_always_required {
             let provided = extract_request_token(&req);
@@ -676,6 +692,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(handle_delete_cookies),
         )
         .merge(trash_routes::router())
+        .merge(updater::router())
         .route("/api/tools/test-proxy", post(handle_test_proxy))
         .route(
             "/api/tools/refresh-proxy",
@@ -763,6 +780,8 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         // `PUT /api/vault` accepts an optional `baseRev` precondition (see vault.rs). Only the flag
         // is reported here: the epoch itself never appears outside the `/api/vault` bodies.
         "vaultRev": true,
+        // v2.2.0: modular online updater (`/api/update/*`, `DELETE /api/kernels/{id}`).
+        "updater": true,
     }))
 }
 
@@ -1222,6 +1241,16 @@ async fn handle_start_profile(
         Ok(None) => return json_err(StatusCode::NOT_FOUND, "Profile not found"),
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+    let Some(_start_gate) = st.updater.try_begin_profile_start() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Cannot start profile while an update swap, rollback, or engine restart is in progress",
+                "code": "update_busy",
+            })),
+        )
+            .into_response();
+    };
     match st.runtime.start_profile(&id).await {
         Ok(snap) => {
             let host = host_from_headers(&headers, &st.config);
@@ -2474,9 +2503,16 @@ mod integration_fix_tests {
         assert_eq!(code, 200);
         let (code, _) = app.call(M::GET, "/static/app.js", false, None).await;
         assert_eq!(code, 200);
-        // The vault still always needs the token.
+        // The vault and online updater still always need the token.
         let (code, _) = app.call(M::GET, "/api/vault", false, None).await;
         assert_eq!(code, 401);
+        let (code, _) = app.call(M::GET, "/api/update/config", false, None).await;
+        assert_eq!(code, 401);
+        let (code, cfg_v) = app.call(M::GET, "/api/update/config", true, None).await;
+        assert_eq!(code, 200, "{cfg_v}");
+        let (code, health_v) = app.call(M::GET, "/api/health", false, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(health_v["updater"], json!(true));
         app.stop();
         // Production service: the real owner lookup recognises this test process as the same user.
         let app = spawn_app("real", None).await;

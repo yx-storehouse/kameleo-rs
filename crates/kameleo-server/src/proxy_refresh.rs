@@ -84,7 +84,7 @@ use crate::vault::no_store;
 use crate::{parse_proxy_fields, AppState, ProxyFields};
 
 /// The Windows system proxy (env override / registry), read fresh per request.
-mod system_proxy;
+pub(crate) mod system_proxy;
 use system_proxy::{ProxyEndpoint, SystemProxyConfig};
 
 /// Route-specific request body limit.
@@ -94,7 +94,7 @@ const MAX_REDIRECTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The system proxy must accept a TCP connection within this time, else the refresh goes direct.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// At most this much of the provider's answer is read; the connection is then dropped.
 const MAX_BODY_READ: usize = 64 * 1024;
 const SNIPPET_CHARS: usize = 300;
@@ -163,14 +163,23 @@ impl RefreshCode {
 
 /// How the provider was contacted (`refresh.route`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+pub(crate) enum Route {
     Direct,
     SystemProxy,
 }
 
+impl Route {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Route::Direct => "direct",
+            Route::SystemProxy => "system_proxy",
+        }
+    }
+}
+
 /// Why `route: "auto"` went direct (`refresh.routeNote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RouteNote {
+pub(crate) enum RouteNote {
     NoSystemProxy,
     Unsupported,
     Bypassed,
@@ -179,7 +188,7 @@ enum RouteNote {
 }
 
 impl RouteNote {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             RouteNote::NoSystemProxy => "no_system_proxy",
             RouteNote::Unsupported => "system_proxy_unsupported",
@@ -193,15 +202,15 @@ impl RouteNote {
 /// `refresh.route` / `refresh.proxy` / `refresh.routeNote`: the route of the ORIGINAL request (a redirect hop
 /// may go direct, see [`ProxiedCall`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteInfo {
-    route: Route,
+pub(crate) struct RouteInfo {
+    pub(crate) route: Route,
     /// `host:port` of the system proxy used, never its credentials.
-    proxy: Option<String>,
-    note: Option<RouteNote>,
+    pub(crate) proxy: Option<String>,
+    pub(crate) note: Option<RouteNote>,
 }
 
 impl RouteInfo {
-    fn direct(note: Option<RouteNote>) -> Self {
+    pub(crate) fn direct(note: Option<RouteNote>) -> Self {
         Self {
             route: Route::Direct,
             proxy: None,
@@ -209,7 +218,7 @@ impl RouteInfo {
         }
     }
 
-    fn system_proxy(proxy: &ProxyEndpoint) -> Self {
+    pub(crate) fn system_proxy(proxy: &ProxyEndpoint) -> Self {
         Self {
             route: Route::SystemProxy,
             proxy: Some(proxy.display()),
@@ -392,7 +401,7 @@ impl RefreshRequest {
 // ------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IpClass {
+pub(crate) enum IpClass {
     /// Never contacted: unspecified, multicast, broadcast / reserved, link-local, cloud metadata.
     Forbidden,
     Loopback,
@@ -400,7 +409,7 @@ enum IpClass {
     Other,
 }
 
-fn classify_ip(ip: IpAddr) -> IpClass {
+pub(crate) fn classify_ip(ip: IpAddr) -> IpClass {
     match ip {
         IpAddr::V4(v4) => classify_v4(v4),
         IpAddr::V6(v6) => match embedded_v4(v6) {
@@ -451,7 +460,7 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 /// `localhost` / `*.localhost`, any case, optional trailing dot (RFC 6761: always loopback).
-fn is_localhost_name(host: &str) -> bool {
+pub(crate) fn is_localhost_name(host: &str) -> bool {
     let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     h == "localhost" || h.ends_with(".localhost")
 }
@@ -628,7 +637,7 @@ impl Resolve for GuardedResolver {
 
 /// Loopback, RFC 1918, CGNAT (100.64/10), link-local, ULA (fc00::/7): a target that is never sent through
 /// the system proxy (4G-modem controllers, local proxy managers).
-fn is_local_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
     fn v4(ip: Ipv4Addr) -> bool {
         let o = ip.octets();
         ip.is_loopback() || ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
@@ -647,7 +656,7 @@ fn is_local_ip(ip: IpAddr) -> bool {
 
 /// The link's host itself keeps it off the proxy: it matches `ProxyOverride`, is a local / LAN IP literal
 /// or a `localhost` name.
-fn target_bypassed(sys: &SystemProxyConfig, url: &Url) -> bool {
+pub(crate) fn target_bypassed(sys: &SystemProxyConfig, url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
     };
@@ -727,12 +736,12 @@ impl Lookup for SystemLookup {
 /// Route decision from the configuration alone (pure): the proxy to try for the link's scheme and whether
 /// the link's host bypasses it, or direct with the note.
 #[derive(Debug, PartialEq, Eq)]
-enum StaticRoute<'a> {
+pub(crate) enum StaticRoute<'a> {
     Direct(RouteNote),
     Candidate { proxy: &'a ProxyEndpoint, bypass: bool },
 }
 
-fn static_route<'a>(sys: &'a SystemProxyConfig, target: &Url) -> StaticRoute<'a> {
+pub(crate) fn static_route<'a>(sys: &'a SystemProxyConfig, target: &Url) -> StaticRoute<'a> {
     match sys.proxy_for(target.scheme()) {
         Some(proxy) => StaticRoute::Candidate {
             proxy,
@@ -749,9 +758,18 @@ fn static_route<'a>(sys: &'a SystemProxyConfig, target: &Url) -> StaticRoute<'a>
 /// The system proxy after the refusal check and a successful TCP probe, pinned to the probed address (its
 /// name is never resolved again).
 #[derive(Debug, Clone)]
-struct PreparedProxy {
-    endpoint: ProxyEndpoint,
-    addr: SocketAddr,
+pub(crate) struct PreparedProxy {
+    pub(crate) endpoint: ProxyEndpoint,
+    pub(crate) addr: SocketAddr,
+}
+
+/// Resolve and TCP-probe `proxy` using the system resolver (shared with `updater`).
+pub(crate) async fn prepare_system_proxy(
+    proxy: &ProxyEndpoint,
+    blocked_loopback_ports: &HashSet<u16>,
+    probe_timeout: Duration,
+) -> Result<PreparedProxy, RouteNote> {
+    prepare_proxy(proxy, blocked_loopback_ports, &SystemLookup, probe_timeout).await
 }
 
 /// Resolve the proxy's host (`localhost` names: the fixed loopback pair, IP literals: as written), refuse it
@@ -913,7 +931,7 @@ type TunnelError = <hyper_util::client::legacy::connect::proxy::Tunnel<
 
 /// The `CONNECT` to the proxy failed: TCP to the proxy, a non-2xx / 407 answer, or the proxy closed the
 /// connection before the tunnel stood.
-fn tunnel_failed(e: &(dyn StdError + 'static)) -> bool {
+pub(crate) fn tunnel_failed(e: &(dyn StdError + 'static)) -> bool {
     let mut cur = Some(e);
     while let Some(err) = cur {
         if err.is::<TunnelError>() {
