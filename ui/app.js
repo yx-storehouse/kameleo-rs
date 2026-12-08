@@ -111,6 +111,19 @@
       rollingBackComp: "",
     },
     deletingKernelIds: new Set(),
+    syncLive: {
+      status: null,
+      monitors: [],
+      monitorsLoaded: false,
+      monitorsLoading: false,
+      pollTimer: 0,
+      pollInFlight: false,
+      busy: false,
+      bcastBusy: false,
+      optTimer: 0,
+      wasActive: false,
+      lastStopKey: "",
+    },
     legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
     legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
@@ -1726,19 +1739,23 @@
   // --------------------------------------------------------------------------
   // Theme, Density & Sidebar State
   // --------------------------------------------------------------------------
-  function applyTheme(t) {
+  function applyTheme(t, save = true) {
     const v = ["light", "dim", "dark"].includes(t) ? t : "light";
     document.documentElement.setAttribute("data-theme", v);
-    A.getExtras().theme = v;
-    A.saveExtras();
+    if (save) {
+      A.getExtras().theme = v;
+      A.saveExtras();
+    }
     $$("[data-set-theme]").forEach((b) => b.classList.toggle("active", b.dataset.setTheme === v));
   }
 
-  function applyDensity(d) {
+  function applyDensity(d, save = true) {
     const v = ["compact", "normal", "relaxed"].includes(d) ? d : "normal";
     document.documentElement.setAttribute("data-density", v);
-    A.getExtras().density = v;
-    A.saveExtras();
+    if (save) {
+      A.getExtras().density = v;
+      A.saveExtras();
+    }
     $$("[data-density]").forEach((b) => b.classList.toggle("primary", b.dataset.density === v));
   }
 
@@ -1746,7 +1763,7 @@
   // expanded sidebar shows the labels, so the tips are removed again. The collapsed rail hides the
   // label spans (display:none drops them from the accessibility tree), so each icon button also gets
   // the label as its aria-label while collapsed; expanded, the visible label names it again.
-  function applySidebarCollapsed(flag) {
+  function applySidebarCollapsed(flag, save = true) {
     const on = Boolean(flag);
     $("#sidebar").classList.toggle("collapsed", on);
     $$("#sidebar .nav-item").forEach((el) => {
@@ -1770,8 +1787,10 @@
       else { delete cta.dataset.tipPos; cta.removeAttribute("aria-label"); }
     }
     hideSmallTip();
-    A.getExtras().sidebarCollapsed = Boolean(flag);
-    A.saveExtras();
+    if (save) {
+      A.getExtras().sidebarCollapsed = Boolean(flag);
+      A.saveExtras();
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -1857,6 +1876,10 @@
         syncUpdaterCard(false);
       }
       if (cap("updater") && !state.updater.autoChecked) maybeAutoCheckUpdates();
+      reconcileSyncFromHealth(state.health);
+      if (state.activeNav === "sync" && cap("windowArrange") && !state.syncLive.monitorsLoaded && !state.syncLive.monitorsLoading) {
+        loadSyncMonitors(true);
+      }
       updateRefreshTips();
       if (!silent) toast("列表与引擎状态已刷新");
     } catch (e) {
@@ -1974,14 +1997,20 @@
     const liveIds = new Set(state.profiles.map((p) => p.id));
     const exSync = A.getExtras();
     if (exSync.sync && Array.isArray(exSync.sync.selectedIds)) {
-      const pruned = exSync.sync.selectedIds.filter((id) => liveIds.has(id));
-      if (pruned.length !== exSync.sync.selectedIds.length) {
-        exSync.sync.selectedIds = pruned;
-        A.saveExtras();
+      if (state.loaded) {
+        const pruned = exSync.sync.selectedIds.filter((id) => liveIds.has(id));
+        const masterStale = Boolean(exSync.sync.masterId) && !liveIds.has(asLow(exSync.sync.masterId));
+        if (pruned.length !== exSync.sync.selectedIds.length || masterStale) {
+          exSync.sync.selectedIds = pruned;
+          if (masterStale) exSync.sync.masterId = "";
+          A.saveExtras();
+        }
+        $("#nav-sync-tag").classList.toggle("hidden", pruned.length === 0 && !state.syncLive.status?.active && !state.health?.syncActive);
+      } else {
+        $("#nav-sync-tag").classList.toggle("hidden", exSync.sync.selectedIds.length === 0);
       }
-      $("#nav-sync-tag").classList.toggle("hidden", pruned.length === 0);
     } else {
-      $("#nav-sync-tag").classList.add("hidden");
+      $("#nav-sync-tag").classList.toggle("hidden", !state.syncLive.status?.active && !state.health?.syncActive);
     }
 
     // Preserve #f-kernel <option> DOM nodes when unchanged
@@ -3105,6 +3134,11 @@
     $("#batch-recycle-grp").classList.toggle("hidden", !isRec);
     $("#btn-batch-start").classList.toggle("hidden", !hasNormal);
     $("#btn-batch-stop").classList.toggle("hidden", !hasNormal);
+    const hasRunArrangeable = hasNormal && cap("windowArrange") && Array.from(state.selected).some((id) => {
+      const pr = state.profiles.find((x) => x.id === id);
+      return pr?.status?.state === "Running" && !pr?.status?.headless;
+    });
+    $("#btn-batch-arrange")?.classList.toggle("hidden", !hasRunArrangeable);
   }
 
   function renderPager(totalPages) {
@@ -3222,6 +3256,8 @@
     $("#ctx-fav-btn").classList.toggle("is-active", isFav);
     $("#ctx-fav-lbl").textContent = isFav ? "已收藏" : "收藏";
     $("#ctx-run-lbl").textContent = anyStopped ? "打开窗口" : "关闭窗口";
+    const showFocusWin = !isRec && !multi && cap("windowArrange") && p.status?.state === "Running" && !p.status?.headless;
+    $("#ctx-focus-win")?.classList.toggle("hidden", !showFocusWin);
     // Single-window items are disabled while the menu targets several windows.
     $$("#ctx-menu [data-ctx]").forEach((b) => { b.disabled = multi && !CTX_MULTI_ACTS.has(b.dataset.ctx); });
     if (!multi) $("#ctx-px-refresh").disabled = !hasRefresh;
@@ -6325,31 +6361,824 @@
     $("#ext-list").innerHTML = (ex.extensions || []).map((e) => `<div class="bm-item"><input type="checkbox" class="cb" data-toggle-ext="${esc(e.id)}" ${e.enabled ? "checked" : ""} /><div style="flex:1;min-width:0"><strong>${esc(asStr(e.name))}</strong><div class="card-mono">${esc(asStr(e.desc))}</div></div><button type="button" class="micro-btn del-btn" data-del-ext="${esc(e.id)}" aria-label="删除扩展路径" data-tip="删除扩展路径">${X_SM_SVG}</button></div>`).join("") || `<div class="page-empty-sm">暂无本地扩展路径预设</div>`;
   }
 
+  // --------------------------------------------------------------------------
+  // Multi-Window Arrangement & Input Synchronizer (v2.3.0+, #pv-sync + #sync-float-bar)
+  // --------------------------------------------------------------------------
+  const SYNC_LAYOUT_ZH = Object.freeze({
+    grid: "自动网格",
+    horizontal: "横向并排",
+    vertical: "纵向堆叠",
+    cascade: "阶梯层叠",
+  });
+  const SYNC_SKIP_REASON_ZH = Object.freeze({
+    not_running: "未运行",
+    headless: "无头模式",
+    no_window: "无可见窗口",
+    minimized_skipped: "已最小化跳过",
+  });
+  const SYNC_STOP_REASON_ZH = Object.freeze({
+    hotkey_stop: "已通过紧急快捷键停止键鼠同步",
+    master_closed: "主控窗口已关闭，键鼠同步已自动停止",
+    master_stopped: "主控窗口已停止，键鼠同步已自动停止",
+    stop_all: "全部窗口已关闭，键鼠同步已自动停止",
+    shutdown: "引擎正在关闭，键鼠同步已停止",
+    no_slaves: "所有从窗已退出，键鼠同步已自动停止",
+  });
+  const UNSAFE_BCAST_SCHEME_RE = /^(?:javascript|file|chrome|edge|data|vbscript|blob|view-source|ws|wss):/i;
+
+  function clampSyncInt(val, min, max, fallback) {
+    if (val === null || val === undefined || val === "") return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  }
+
+  function ensureSyncExtras() {
+    const ex = A.getExtras();
+    if (!ex.sync || typeof ex.sync !== "object" || Array.isArray(ex.sync)) {
+      ex.sync = { active: false, masterId: "", selectedIds: [] };
+    }
+    if (!Array.isArray(ex.sync.selectedIds)) ex.sync.selectedIds = [];
+    if (typeof ex.sync.masterId !== "string") ex.sync.masterId = "";
+    const ar = ex.sync.arrange && typeof ex.sync.arrange === "object" && !Array.isArray(ex.sync.arrange) ? ex.sync.arrange : {};
+    ex.sync.arrange = {
+      layout: SYNC_LAYOUT_ZH[ar.layout] ? ar.layout : "grid",
+      cols: ar.cols === null || ar.cols === undefined || ar.cols === "" ? null : clampSyncInt(ar.cols, 1, 16, null),
+      rows: ar.rows === null || ar.rows === undefined || ar.rows === "" ? null : clampSyncInt(ar.rows, 1, 16, null),
+      gap: clampSyncInt(ar.gap, 0, 64, 8),
+      padding: clampSyncInt(ar.padding, 0, 200, 0),
+      monitorIndex: clampSyncInt(ar.monitorIndex, 0, 64, 0),
+      monitorMode: ar.monitorMode === "active" ? "active" : "index",
+      fillLastRow: Boolean(ar.fillLastRow),
+      restoreMinimized: typeof ar.restoreMinimized === "boolean" ? ar.restoreMinimized : true,
+      bringToFront: Boolean(ar.bringToFront),
+      compensateDwmBorder: typeof ar.compensateDwmBorder === "boolean" ? ar.compensateDwmBorder : true,
+    };
+    const op = ex.sync.options && typeof ex.sync.options === "object" && !Array.isArray(ex.sync.options) ? ex.sync.options : {};
+    ex.sync.options = {
+      mouseClick: typeof op.mouseClick === "boolean" ? op.mouseClick : true,
+      mouseMove: typeof op.mouseMove === "boolean" ? op.mouseMove : true,
+      mouseWheel: typeof op.mouseWheel === "boolean" ? op.mouseWheel : true,
+      keyboard: typeof op.keyboard === "boolean" ? op.keyboard : true,
+      navigation: typeof op.navigation === "boolean" ? op.navigation : false,
+      jitterDelayMs: clampSyncInt(op.jitterDelayMs, 0, 500, 35),
+      jitterPx: clampSyncInt(op.jitterPx, 0, 12, 2),
+      moveThrottleMs: clampSyncInt(op.moveThrottleMs, 16, 200, 33),
+    };
+    return ex.sync;
+  }
+
+  function profileProtoLabel(p) {
+    const ap = asLow(p?.status?.automationProtocol);
+    if (ap === "juggler") return "Firefox";
+    if (ap === "cdp") return "Chroma";
+    const bp = asLow(p?.fingerprint?.browser?.product || p?.browserProduct);
+    return bp === "firefox" ? "Firefox" : "Chroma";
+  }
+
+  function profileNameById(id) {
+    const low = asLow(id);
+    const p = state.profiles.find((x) => asLow(x.id) === low);
+    return p ? asStr(p.name, p.id) : asStr(id, "—");
+  }
+
+  function syncApiErrText(err, fallback = "操作失败") {
+    const code = asStr(err?.data?.code);
+    if (code === "master_not_running") return "主控窗口未运行，请先启动主控窗口";
+    if (code === "master_no_window") return "主控窗口无可见桌面窗口（可能为无头模式），请改用可见窗口或取消勾选「启用桌面键鼠钩子」";
+    if (code === "no_running_slaves") return "没有运行中的从窗可同步，请先启动并勾选至少 1 个从窗";
+    if (code === "hooks_unsupported") return "当前系统不支持桌面键鼠钩子，请取消勾选「启用桌面键鼠钩子」以仅使用广播/接口模式";
+    if (code === "sync_not_active") return "当前未启动键鼠同步会话";
+    if (code === "invalid_url") return "网址无效：仅支持 http://、https:// 或 about:blank";
+    if (code === "not_running") return "该窗口当前未运行";
+    if (code === "headless") return "无头模式窗口没有可见桌面窗体，无法聚焦或排列";
+    if (code === "no_window") return "暂未检测到该窗口的可见桌面窗体，请稍后重试";
+    if (code === "invalid_monitor") return "目标显示器编号无效，请刷新显示器列表";
+    if (code === "windows_only") return "该功能仅支持 Windows 桌面环境";
+    return asStr(err?.data?.error || err?.message, fallback) || fallback;
+  }
+
+  function stopSyncStatusPoll() {
+    if (state.syncLive.pollTimer) {
+      clearInterval(state.syncLive.pollTimer);
+      state.syncLive.pollTimer = 0;
+    }
+  }
+
+  function startSyncStatusPoll() {
+    if (state.syncLive.pollTimer || !cap("windowSync") || document.hidden) return;
+    state.syncLive.pollTimer = setInterval(() => {
+      refreshSyncStatus(true);
+    }, 1500);
+  }
+
+  function applySyncStatus(res, notifyStop = true) {
+    const prevActive = Boolean(state.syncLive.wasActive);
+    state.syncLive.status = res && typeof res === "object" ? res : null;
+    const isActive = Boolean(state.syncLive.status?.active);
+    state.syncLive.wasActive = isActive;
+    if (state.health && typeof state.health === "object") state.health.syncActive = isActive;
+    if (isActive) {
+      state.syncLive.lastStopKey = "";
+      startSyncStatusPoll();
+    } else {
+      stopSyncStatusPoll();
+      const reason = asStr(state.syncLive.status?.stopReason);
+      const stopKey = `${asStr(state.syncLive.status?.sessionId)}:${reason}`;
+      if (notifyStop && prevActive && reason && reason !== "user" && reason !== "api" && reason !== "api_stop" && reason !== "replaced" && state.syncLive.lastStopKey !== stopKey) {
+        state.syncLive.lastStopKey = stopKey;
+        const msg = SYNC_STOP_REASON_ZH[reason] || `键鼠同步已停止（${reason}）`;
+        toast(msg, "warn");
+      }
+    }
+    renderSyncFloatBar();
+    if (state.activeNav === "sync") renderSyncView();
+    if ($("#nav-sync-tag") && state.loaded) {
+      const selLen = Array.isArray(A.getExtras().sync?.selectedIds) ? A.getExtras().sync.selectedIds.length : 0;
+      $("#nav-sync-tag").classList.toggle("hidden", selLen === 0 && !isActive);
+    }
+  }
+
+  async function refreshSyncStatus(silent = true) {
+    if (!cap("windowSync") || state.syncLive.pollInFlight) return null;
+    state.syncLive.pollInFlight = true;
+    try {
+      const res = await A.getSyncStatus({ timeoutMs: 4000 });
+      applySyncStatus(res, true);
+      return res;
+    } catch (e) {
+      if (!silent) toast(syncApiErrText(e, "获取同步状态失败"), "err");
+      if (e?.status === 404 || e?.status === 405) stopSyncStatusPoll();
+      return null;
+    } finally {
+      state.syncLive.pollInFlight = false;
+    }
+  }
+
+  function reconcileSyncFromHealth(health) {
+    if (!cap("windowSync")) {
+      stopSyncStatusPoll();
+      state.syncLive.status = null;
+      state.syncLive.wasActive = false;
+      renderSyncFloatBar();
+      return;
+    }
+    const hActive = Boolean(health?.syncActive);
+    if (hActive) {
+      startSyncStatusPoll();
+      if (!state.syncLive.status?.active) refreshSyncStatus(true);
+    } else if (state.syncLive.status?.active || state.syncLive.wasActive || state.syncLive.pollTimer) {
+      stopSyncStatusPoll();
+      refreshSyncStatus(true);
+    }
+    renderSyncFloatBar();
+  }
+
+  async function loadSyncMonitors(silent = true) {
+    if (!cap("windowArrange") || state.syncLive.monitorsLoading) return;
+    state.syncLive.monitorsLoading = true;
+    try {
+      const res = await A.listMonitors();
+      state.syncLive.monitors = Array.isArray(res?.monitors) ? res.monitors : [];
+      state.syncLive.monitorsLoaded = true;
+      if (state.activeNav === "sync") renderSyncView();
+      if (!silent) toast(`已检测到 ${state.syncLive.monitors.length} 台显示器`);
+    } catch (e) {
+      if (!silent) toast(syncApiErrText(e, "获取显示器列表失败"), "err");
+    } finally {
+      state.syncLive.monitorsLoading = false;
+    }
+  }
+
+  function renderSyncFloatBar() {
+    const bar = $("#sync-float-bar");
+    if (!bar) return;
+    const live = state.syncLive.status;
+    const isActive = Boolean(cap("windowSync") && (live?.active || state.health?.syncActive));
+    bar.classList.toggle("open", isActive);
+    if (!isActive) {
+      bar.classList.remove("is-paused");
+      return;
+    }
+    const paused = Boolean(live?.paused);
+    bar.classList.toggle("is-paused", paused);
+    const masterEl = $("#sfb-master");
+    const metaEl = $("#sfb-meta");
+    const pauseBtn = $("#btn-sfb-pause");
+    const stopBtn = $("#btn-sfb-stop");
+    const hkEl = $("#sfb-hotkey");
+    const slaveCnt = Array.isArray(live?.slaves) ? live.slaves.length : 0;
+    if (masterEl) masterEl.textContent = live?.masterId ? `主控：${profileNameById(live.masterId)}` : "键鼠同步中";
+    if (metaEl) metaEl.textContent = paused ? `已暂停 · ${slaveCnt} 从窗` : `同步中 · ${slaveCnt} 从窗`;
+    if (pauseBtn) {
+      pauseBtn.textContent = paused ? "继续" : "暂停";
+      pauseBtn.disabled = state.syncLive.busy;
+    }
+    if (stopBtn) stopBtn.disabled = state.syncLive.busy;
+    if (hkEl) hkEl.textContent = asStr(live?.stopHotkey, "Ctrl+Alt+Shift+S");
+  }
+
   function renderSyncView() {
-    const sync = A.getExtras().sync || { selectedIds: [] };
+    const sync = ensureSyncExtras();
     const visIds = new Set(state.profiles.map((p) => p.id));
     sync.selectedIds = (sync.selectedIds || []).filter((id) => visIds.has(id));
+    if (sync.masterId && !visIds.has(sync.masterId)) sync.masterId = "";
     const sel = new Set(sync.selectedIds);
+    const live = state.syncLive.status;
+    const isActive = Boolean(cap("windowSync") && live?.active);
+    const isPaused = Boolean(isActive && live?.paused);
+    const effectiveMasterId = isActive ? asLow(live.masterId) : asLow(sync.masterId);
+    const canArrange = cap("windowArrange");
+    const canSync = cap("windowSync");
+    const healthKnown = Boolean(state.health);
+    const hooksSupported = live?.hooksSupported !== false;
+    const hooksEl = $("#sync-opt-hooks");
+    const wantHooks = hooksEl ? (hooksSupported && hooksEl.checked) : hooksSupported;
+
+    // Preserved batch-control counts, pill & disabled semantics
     $("#sync-checked-cnt").textContent = String(sel.size);
-    const runSel = state.profiles.filter((p) => sel.has(p.id) && p.status?.state === "Running").length;
+    const runProfiles = state.profiles.filter((p) => p.status?.state === "Running");
+    const runSelProfiles = runProfiles.filter((p) => sel.has(p.id));
+    const runSel = runSelProfiles.length;
     $("#sync-status-pill").textContent = `${runSel} / ${sel.size} 运行中`;
-    $("#sync-status-pill").className = runSel > 0 ? "status-chip run" : "status-chip"; // grey / green dot + 12px --text-2
-    // Selection-dependent actions are disabled (not just toast-guarded) while nothing is selected;
-    // 关闭 and 复制 WS also need at least one selected window that is running.
+    $("#sync-status-pill").className = runSel > 0 ? "status-chip run" : "status-chip";
     const noSel = sel.size === 0;
     const noRun = runSel === 0;
     $("#btn-sync-batch-start").disabled = noSel;
     $("#btn-sync-batch-stop").disabled = noRun;
     $("#btn-sync-copy-ws").disabled = noRun;
     $$('#pv-sync [data-sync-act]').forEach((b) => { b.disabled = b.dataset.syncAct === "stopAll" ? noRun : noSel; });
-    $("#sync-win-list").innerHTML = state.profiles.map((p) => `
-      <div class="sync-win-row${sel.has(p.id) ? " is-selected" : ""}" data-sync-row="${esc(p.id)}">
+
+    // Left panel: window list with inline master / focus actions + protocol & headless tags
+    $("#sync-win-list").innerHTML = state.profiles.map((p) => {
+      const running = p.status?.state === "Running";
+      const headless = Boolean(p.status?.headless);
+      const isMaster = effectiveMasterId && asLow(p.id) === effectiveMasterId;
+      const proto = profileProtoLabel(p);
+      const rowCls = `sync-win-row${sel.has(p.id) ? " is-selected" : ""}${isMaster ? " is-master" : ""}`;
+      let masterBtn = "";
+      if (isMaster) {
+        masterBtn = `<button type="button" class="sync-mini-btn is-master" data-sync-master="${esc(p.id)}"${isActive ? " disabled" : ""} title="${isActive ? "当前运行中的主控窗口" : "点击取消主控"}">主控</button>`;
+      } else if (running && canSync && !isActive) {
+        const disHeadless = headless && wantHooks;
+        masterBtn = `<button type="button" class="sync-mini-btn" data-sync-master="${esc(p.id)}"${disHeadless ? ` disabled data-tip="无头窗口请先取消勾选「启用桌面键鼠钩子」"` : ""}>设为主控</button>`;
+      }
+      const focusBtn = running && !headless && canArrange
+        ? `<button type="button" class="sync-mini-btn" data-sync-focus="${esc(p.id)}" aria-label="聚焦 ${esc(asStr(p.name, "窗口"))}">聚焦</button>`
+        : "";
+      return `
+      <div class="${rowCls}" data-sync-row="${esc(p.id)}">
         <input type="checkbox" class="cb" data-sync-cb="${esc(p.id)}" ${sel.has(p.id) ? "checked" : ""} aria-label="${esc(asStr(p.name, "Profile"))}" />
-        <div style="flex:1;min-width:0">
+        <div class="sync-win-info">
           <div class="truncate sync-win-name">${esc(asStr(p.name, "Profile"))}</div>
-          <span class="status-chip${p.status?.state === "Running" ? " run" : ""}">${p.status?.state === "Running" ? "运行中" : "未打开"}</span>
+          <div class="sync-win-meta">
+            <span class="status-chip${running ? " run" : ""}">${running ? "运行中" : "未打开"}</span>
+            <span class="sync-proto-tag">${esc(proto)}</span>
+            ${headless ? `<span class="sync-headless-tag">无头</span>` : ""}
+          </div>
         </div>
-      </div>`).join("") || `<div class="page-empty-sm">暂无窗口</div>`;
+        ${(masterBtn || focusBtn) ? `<div class="sync-row-acts">${masterBtn}${focusBtn}</div>` : ""}
+      </div>`;
+    }).join("") || `<div class="page-empty-sm">暂无窗口</div>`;
+
+    // Card 1: Window Arrangement / One-Click Tiling
+    const arrDeg = $("#sync-arr-degraded");
+    const arrCtrl = $("#sync-arr-controls");
+    if (arrDeg) arrDeg.classList.toggle("hidden", !healthKnown || canArrange);
+    if (arrCtrl) {
+      arrCtrl.classList.toggle("is-disabled", !canArrange);
+      const ar = sync.arrange;
+      $$("#sync-arr-controls [data-sync-layout]").forEach((btn) => {
+        const active = btn.dataset.syncLayout === ar.layout;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+        btn.disabled = !canArrange || state.syncLive.busy;
+      });
+      const monSel = $("#sync-arr-monitor");
+      const mons = state.syncLive.monitors;
+      if (monSel) {
+        const monItems = mons.length
+          ? [
+              ...mons.map((m) => [
+                String(m.index),
+                `显示器 ${Number(m.index) + 1}${m.isPrimary ? "（主屏）" : ""} · ${Number(m.workArea?.width || m.bounds?.width || 0)}×${Number(m.workArea?.height || m.bounds?.height || 0)}`,
+              ]),
+              ["active", "跟随首个窗口所在显示器"],
+            ]
+          : [["0", "主显示器 (0)"], ["active", "跟随首个窗口所在显示器"]];
+        const sig = JSON.stringify(monItems);
+        if (monSel.dataset.sig !== sig) {
+          monSel.innerHTML = monItems.map(([val, lbl]) => `<option value="${esc(val)}">${esc(lbl)}</option>`).join("");
+          monSel.dataset.sig = sig;
+        }
+        const wantMonVal = ar.monitorMode === "active" ? "active" : String(ar.monitorIndex);
+        if (monItems.some(([v]) => v === wantMonVal)) monSel.value = wantMonVal;
+        else monSel.value = monItems[0]?.[0] || "0";
+        monSel.disabled = !canArrange;
+      }
+      const monChip = $("#sync-arr-monitor-chip");
+      if (monChip) {
+        monChip.textContent = !canArrange
+          ? "需 v2.3.0+"
+          : mons.length
+            ? `${mons.length} 台显示器`
+            : "主显示器";
+      }
+      const refreshMonBtn = $("#btn-sync-arr-refresh-mon");
+      if (refreshMonBtn) refreshMonBtn.disabled = !canArrange || state.syncLive.monitorsLoading;
+      const colsSel = $("#sync-arr-cols");
+      if (colsSel) {
+        colsSel.value = ar.cols === null ? "" : String(ar.cols);
+        colsSel.disabled = !canArrange || ar.layout !== "grid";
+      }
+      const gapEl = $("#sync-arr-gap");
+      if (gapEl) {
+        if (document.activeElement !== gapEl) gapEl.value = String(ar.gap);
+        gapEl.disabled = !canArrange;
+      }
+      const padEl = $("#sync-arr-padding");
+      if (padEl) {
+        if (document.activeElement !== padEl) padEl.value = String(ar.padding);
+        padEl.disabled = !canArrange;
+      }
+      const restEl = $("#sync-arr-restore");
+      if (restEl) { restEl.checked = Boolean(ar.restoreMinimized); restEl.disabled = !canArrange; }
+      const fillEl = $("#sync-arr-fill-last");
+      if (fillEl) { fillEl.checked = Boolean(ar.fillLastRow); fillEl.disabled = !canArrange || ar.layout !== "grid"; }
+
+      const runDeskAll = runProfiles.filter((p) => !p.status?.headless).length;
+      const runDeskSel = runSelProfiles.filter((p) => !p.status?.headless).length;
+      const applyBtn = $("#btn-sync-arrange-apply");
+      if (applyBtn) {
+        applyBtn.textContent = runDeskSel > 0
+          ? `一键排列已选 (${runDeskSel})`
+          : runDeskAll > 0
+            ? `一键排列全部运行中 (${runDeskAll})`
+            : "一键排列已选";
+        applyBtn.disabled = !canArrange || state.syncLive.busy || (runDeskSel === 0 && runDeskAll === 0);
+      }
+    }
+
+    // Card 2: Multi-Window Input Synchronizer
+    const ctrlDeg = $("#sync-ctrl-degraded");
+    const ctrlWrap = $("#sync-ctrl-controls");
+    if (ctrlDeg) ctrlDeg.classList.toggle("hidden", !healthKnown || canSync);
+    const liveChip = $("#sync-live-chip");
+    const activeSlaves = Array.isArray(live?.slaves) ? live.slaves : [];
+    if (liveChip) {
+      if (!canSync && healthKnown) {
+        liveChip.textContent = "不支持";
+        liveChip.className = "status-chip";
+      } else if (isActive && isPaused) {
+        liveChip.textContent = `已暂停 · ${activeSlaves.length} 从窗`;
+        liveChip.className = "status-chip is-paused";
+      } else if (isActive) {
+        liveChip.textContent = `同步中 · ${activeSlaves.length} 从窗`;
+        liveChip.className = "status-chip run";
+      } else {
+        liveChip.textContent = "未启动";
+        liveChip.className = "status-chip";
+      }
+    }
+    if (ctrlWrap) {
+      ctrlWrap.classList.toggle("is-disabled", !canSync);
+      const effMasterProf = state.profiles.find((p) => asLow(p.id) === effectiveMasterId);
+      const masterRunning = effMasterProf?.status?.state === "Running";
+      const previewSlaves = isActive
+        ? activeSlaves.map((s) => s.profileId)
+        : runSelProfiles.map((p) => p.id).filter((id) => asLow(id) !== effectiveMasterId);
+      const autoCandidate = !effectiveMasterId || !masterRunning
+        ? runSelProfiles.find((p) => !wantHooks || !p.status?.headless)
+        : null;
+      const mLbl = $("#sync-master-lbl");
+      if (mLbl) {
+        if (isActive && live?.masterId) {
+          mLbl.textContent = `${profileNameById(live.masterId)}${live.captureHooks ? "" : "（仅广播模式）"}`;
+        } else if (effMasterProf && masterRunning) {
+          mLbl.textContent = asStr(effMasterProf.name, effMasterProf.id);
+        } else if (effMasterProf && !masterRunning) {
+          mLbl.textContent = `${asStr(effMasterProf.name, effMasterProf.id)}（未运行）`;
+        } else if (autoCandidate && runSelProfiles.length >= 2) {
+          mLbl.textContent = `${asStr(autoCandidate.name, autoCandidate.id)}（自动默认）`;
+        } else {
+          mLbl.textContent = "未指定（在左侧点击「设为主控」）";
+        }
+      }
+      const sLbl = $("#sync-slave-lbl");
+      if (sLbl) {
+        const cnt = isActive
+          ? activeSlaves.length
+          : (effMasterProf && masterRunning ? previewSlaves.length : (autoCandidate ? Math.max(0, runSelProfiles.length - 1) : 0));
+        sLbl.textContent = `从窗 ${cnt} 个`;
+      }
+      const statsEl = $("#sync-stats-lbl");
+      if (statsEl) {
+        if (isActive && live?.stats) {
+          const capN = Number(live.stats.eventsCaptured) || 0;
+          const dspN = Number(live.stats.eventsDispatched) || 0;
+          const drpN = Number(live.stats.eventsDropped) || 0;
+          statsEl.textContent = `捕获 ${capN} · 分发 ${dspN}${drpN ? ` · 丢弃 ${drpN}` : ""}`;
+          statsEl.classList.remove("hidden");
+        } else {
+          statsEl.textContent = "";
+          statsEl.classList.add("hidden");
+        }
+      }
+      const stopHk = $("#sync-stop-hk");
+      const pauseHk = $("#sync-pause-hk");
+      if (stopHk) stopHk.textContent = asStr(live?.stopHotkey, "Ctrl+Alt+Shift+S");
+      if (pauseHk) pauseHk.textContent = asStr(live?.pauseHotkey, "Ctrl+Alt+Shift+P");
+
+      const canStartNow = canSync && !isActive && !state.syncLive.busy && (
+        (masterRunning && previewSlaves.length >= 1) ||
+        (Boolean(autoCandidate) && runSelProfiles.length >= 2)
+      );
+      const startBtn = $("#btn-sync-start");
+      const pauseBtn = $("#btn-sync-pause");
+      const stopBtn = $("#btn-sync-stop");
+      if (startBtn) {
+        startBtn.disabled = !canStartNow;
+        const span = $("span", startBtn);
+        if (span) span.textContent = isActive ? "同步运行中" : "开始同步";
+      }
+      if (pauseBtn) {
+        pauseBtn.classList.toggle("hidden", !isActive);
+        pauseBtn.textContent = isPaused ? "继续同步" : "暂停同步";
+        pauseBtn.disabled = !canSync || !isActive || state.syncLive.busy;
+      }
+      if (stopBtn) stopBtn.disabled = !canSync || !isActive || state.syncLive.busy;
+
+      const op = isActive && live?.options ? { ...sync.options, ...live.options } : sync.options;
+      const setChk = (id, val, dis) => {
+        const el = $(id);
+        if (!el) return;
+        el.checked = Boolean(val);
+        el.disabled = Boolean(dis);
+      };
+      setChk("#sync-opt-click", op.mouseClick, !canSync);
+      setChk("#sync-opt-move", op.mouseMove, !canSync);
+      setChk("#sync-opt-wheel", op.mouseWheel, !canSync);
+      setChk("#sync-opt-key", op.keyboard, !canSync);
+      setChk("#sync-opt-nav", op.navigation, !canSync);
+      if (hooksEl) {
+        if (!hooksSupported) hooksEl.checked = false;
+        else if (isActive) hooksEl.checked = Boolean(live?.captureHooks);
+        hooksEl.disabled = !canSync || !hooksSupported || isActive;
+      }
+      const setNum = (id, val) => {
+        const el = $(id);
+        if (!el) return;
+        if (document.activeElement !== el) el.value = String(val);
+        el.disabled = !canSync;
+      };
+      setNum("#sync-opt-jitter-ms", clampSyncInt(op.jitterDelayMs, 0, 500, 35));
+      setNum("#sync-opt-jitter-px", clampSyncInt(op.jitterPx, 0, 12, 2));
+      setNum("#sync-opt-throttle-ms", clampSyncInt(op.moveThrottleMs, 16, 200, 33));
+
+      const slWrap = $("#sync-slaves-wrap");
+      const slList = $("#sync-slaves-list");
+      if (slWrap && slList) {
+        slWrap.classList.toggle("hidden", !isActive);
+        if (isActive) {
+          slList.innerHTML = activeSlaves.length
+            ? activeSlaves.map((sl) => {
+                const st = asLow(sl.state);
+                const cls = st === "connected" ? "is-ok" : st === "error" ? "is-err" : "is-wait";
+                const protoTxt = asLow(sl.protocol) === "juggler" ? "Juggler" : "CDP";
+                const vp = sl.viewport && sl.viewport.width && sl.viewport.height
+                  ? `${Math.round(Number(sl.viewport.width))}×${Math.round(Number(sl.viewport.height))}`
+                  : "";
+                const errTxt = asStr(sl.lastError).trim();
+                const name = profileNameById(sl.profileId);
+                const dsp = Number(sl.dispatched) || 0;
+                return `<span class="sync-slave-chip ${cls}"${errTxt ? ` title="${esc(errTxt)}"` : ""}>
+                  <span class="sync-slave-dot" aria-hidden="true"></span>
+                  <span class="sync-slave-name">${esc(name)}</span>
+                  <span class="sync-slave-meta">${esc(protoTxt)}${vp ? ` ${esc(vp)}` : ""} · ${dsp}</span>
+                  ${errTxt ? `<span class="sync-slave-err">${esc(errTxt)}</span>` : ""}
+                </span>`;
+              }).join("")
+            : `<span class="sync-note">暂无已连接从窗</span>`;
+        }
+      }
+    }
+
+    // Card 3: Broadcast URL / Tabs / IME Text
+    const bcDeg = $("#sync-bcast-degraded");
+    const bcWrap = $("#sync-bcast-controls");
+    if (bcDeg) bcDeg.classList.toggle("hidden", !healthKnown || canSync);
+    if (bcWrap) {
+      bcWrap.classList.toggle("is-disabled", !canSync);
+      const hasTargets = isActive || runSel > 0;
+      const dis = !canSync || !hasTargets || state.syncLive.bcastBusy;
+      const urlEl = $("#sync-bcast-url");
+      const txtEl = $("#sync-bcast-text");
+      const incEl = $("#sync-bcast-inc-master");
+      if (urlEl) urlEl.disabled = !canSync;
+      if (txtEl) txtEl.disabled = !canSync;
+      if (incEl) incEl.disabled = !canSync;
+      const navBtn = $("#btn-sync-bcast-nav");
+      const txtBtn = $("#btn-sync-bcast-text");
+      if (navBtn) navBtn.disabled = dis;
+      if (txtBtn) txtBtn.disabled = dis;
+      $$("#sync-bcast-controls [data-sync-tab]").forEach((b) => { b.disabled = dis; });
+    }
+    renderSyncFloatBar();
+  }
+
+  function readArrangePrefsFromDom() {
+    const sync = ensureSyncExtras();
+    const ar = sync.arrange;
+    const monVal = $("#sync-arr-monitor")?.value;
+    if (monVal === "active") {
+      ar.monitorMode = "active";
+    } else if (monVal !== undefined && monVal !== "") {
+      ar.monitorMode = "index";
+      ar.monitorIndex = clampSyncInt(monVal, 0, 64, 0);
+    }
+    const colsVal = $("#sync-arr-cols")?.value;
+    if (colsVal !== undefined) ar.cols = colsVal === "" ? null : clampSyncInt(colsVal, 1, 16, null);
+    const gapVal = $("#sync-arr-gap")?.value;
+    if (gapVal !== undefined) ar.gap = clampSyncInt(gapVal, 0, 64, 8);
+    const padVal = $("#sync-arr-padding")?.value;
+    if (padVal !== undefined) ar.padding = clampSyncInt(padVal, 0, 200, 0);
+    const restEl = $("#sync-arr-restore");
+    if (restEl) ar.restoreMinimized = Boolean(restEl.checked);
+    const fillEl = $("#sync-arr-fill-last");
+    if (fillEl) ar.fillLastRow = Boolean(fillEl.checked);
+    return ar;
+  }
+
+  async function arrangeSelectedWindows(explicitIds = null) {
+    if (!cap("windowArrange")) return toast("当前引擎版本不支持窗口排列，请升级至 v2.3.0+", "warn");
+    if (state.syncLive.busy) return;
+    const sync = ensureSyncExtras();
+    const ar = explicitIds ? sync.arrange : readArrangePrefsFromDom();
+    const payload = {
+      layout: ar.layout,
+      gap: ar.gap,
+      padding: ar.padding,
+      monitorMode: ar.monitorMode,
+      monitorIndex: ar.monitorIndex,
+      restoreMinimized: ar.restoreMinimized,
+      fillLastRow: ar.layout === "grid" ? ar.fillLastRow : false,
+      compensateDwmBorder: ar.compensateDwmBorder,
+    };
+    if (ar.layout === "grid" && ar.cols !== null) payload.cols = ar.cols;
+    if (Array.isArray(explicitIds) && explicitIds.length) {
+      const runIds = explicitIds.filter((id) => state.profiles.some((p) => p.id === id && p.status?.state === "Running"));
+      if (!runIds.length) return toast("选中窗口均未运行，请先打开窗口", "warn");
+      payload.profileIds = runIds;
+    } else {
+      const sel = new Set(sync.selectedIds || []);
+      const selRun = state.profiles.filter((p) => sel.has(p.id) && p.status?.state === "Running" && !p.status?.headless).map((p) => p.id);
+      if (selRun.length) payload.profileIds = selRun;
+    }
+    state.syncLive.busy = true;
+    if (state.activeNav === "sync") renderSyncView();
+    try {
+      const res = await A.arrangeWindows(payload);
+      const okN = Number(res?.arrangedCount) || 0;
+      const skipN = Number(res?.skippedCount) || 0;
+      const warns = Array.isArray(res?.warnings) ? res.warnings.filter((w) => typeof w === "string" && w.trim()) : [];
+      const layName = SYNC_LAYOUT_ZH[res?.layout || ar.layout] || ar.layout;
+      if (okN === 0) {
+        const reasons = Array.from(new Set((Array.isArray(res?.results) ? res.results : [])
+          .filter((r) => r?.status === "skipped" && r?.reason)
+          .map((r) => SYNC_SKIP_REASON_ZH[r.reason] || r.reason)));
+        toast(skipN ? `未排列任何窗口（跳过 ${skipN} 个：${reasons.join("、") || "不可用"}）` : "暂无可排列的运行中窗口", "warn");
+      } else {
+        const extra = [skipN ? `跳过 ${skipN} 个` : "", warns[0] ? warns[0] : ""].filter(Boolean).join("；");
+        toast(`已按「${layName}」排列 ${okN} 个窗口${extra ? `（${extra}）` : ""}`, warns.length ? "warn" : "ok");
+      }
+    } catch (e) {
+      toast(syncApiErrText(e, "窗口排列失败"), "err");
+    } finally {
+      state.syncLive.busy = false;
+      if (state.activeNav === "sync") renderSyncView();
+    }
+  }
+
+  async function focusSingleWindow(id) {
+    if (!cap("windowArrange")) return toast("当前引擎版本不支持窗口聚焦，请升级至 v2.3.0+", "warn");
+    try {
+      const res = await A.focusWindow(id);
+      toast(`已将「${profileNameById(id)}」置于前台${res?.restored ? "（已恢复最小化）" : ""}`);
+    } catch (e) {
+      toast(syncApiErrText(e, "聚焦窗口失败"), e?.status === 409 ? "warn" : "err");
+    }
+  }
+
+  function readSyncOptionsFromDom() {
+    const sync = ensureSyncExtras();
+    const op = sync.options;
+    const ck = (id, fb) => { const el = $(id); return el ? Boolean(el.checked) : fb; };
+    op.mouseClick = ck("#sync-opt-click", op.mouseClick);
+    op.mouseMove = ck("#sync-opt-move", op.mouseMove);
+    op.mouseWheel = ck("#sync-opt-wheel", op.mouseWheel);
+    op.keyboard = ck("#sync-opt-key", op.keyboard);
+    op.navigation = ck("#sync-opt-nav", op.navigation);
+    const jms = $("#sync-opt-jitter-ms")?.value;
+    if (jms !== undefined) op.jitterDelayMs = clampSyncInt(jms, 0, 500, 35);
+    const jpx = $("#sync-opt-jitter-px")?.value;
+    if (jpx !== undefined) op.jitterPx = clampSyncInt(jpx, 0, 12, 2);
+    const tms = $("#sync-opt-throttle-ms")?.value;
+    if (tms !== undefined) op.moveThrottleMs = clampSyncInt(tms, 16, 200, 33);
+    return { ...op };
+  }
+
+  async function pushHotSyncOptions(patch = {}) {
+    if (!cap("windowSync") || !state.syncLive.status?.active) return;
+    try {
+      const res = await A.updateSyncOptions(patch);
+      applySyncStatus(res, false);
+    } catch (e) {
+      toast(syncApiErrText(e, "更新同步选项失败"), "warn");
+    }
+  }
+
+  async function handleStartSync() {
+    if (!cap("windowSync")) return toast("当前引擎版本不支持跨窗键鼠同步，请升级至 v2.3.0+", "warn");
+    if (state.syncLive.busy) return;
+    const sync = ensureSyncExtras();
+    const options = readSyncOptionsFromDom();
+    const sel = new Set(sync.selectedIds || []);
+    const runSel = state.profiles.filter((p) => sel.has(p.id) && p.status?.state === "Running");
+    const hooksEl = $("#sync-opt-hooks");
+    const captureHooks = hooksEl ? Boolean(hooksEl.checked && !hooksEl.disabled) : true;
+    let masterId = asLow(sync.masterId);
+    const masterProf = state.profiles.find((p) => asLow(p.id) === masterId && p.status?.state === "Running");
+    if (!masterProf) {
+      const auto = runSel.find((p) => !captureHooks || !p.status?.headless) || runSel[0];
+      if (!auto) return toast("请先启动并勾选至少 2 个窗口（1 主控 + 至少 1 从窗）", "warn");
+      masterId = auto.id;
+      sync.masterId = masterId;
+    }
+    const chosenMaster = state.profiles.find((p) => asLow(p.id) === masterId);
+    if (captureHooks && chosenMaster?.status?.headless) {
+      return toast("主控窗口为无头模式：请改选可见桌面窗口，或取消勾选「启用桌面键鼠钩子」", "warn");
+    }
+    const slaveIds = runSel.map((p) => p.id).filter((id) => asLow(id) !== masterId);
+    if (!slaveIds.length) return toast("请至少勾选 1 个运行中的从窗（主控以外）", "warn");
+
+    A.saveExtras();
+    state.syncLive.busy = true;
+    renderSyncView();
+    try {
+      const res = await A.startSync({ masterId, slaveIds, captureHooks, options });
+      applySyncStatus(res, false);
+      const cnt = Array.isArray(res?.slaves) ? res.slaves.length : slaveIds.length;
+      const skipCnt = Array.isArray(res?.skippedSlaves) ? res.skippedSlaves.length : 0;
+      toast(`已启动跨窗同步：主控「${profileNameById(masterId)}」→ ${cnt} 个从窗${skipCnt ? `（跳过 ${skipCnt} 个未运行）` : ""}`);
+    } catch (e) {
+      toast(syncApiErrText(e, "启动同步失败"), e?.status === 409 ? "warn" : "err");
+    } finally {
+      state.syncLive.busy = false;
+      renderSyncView();
+    }
+  }
+
+  async function handlePauseSync() {
+    if (!cap("windowSync") || !state.syncLive.status?.active || state.syncLive.busy) return;
+    const nextPaused = !state.syncLive.status.paused;
+    state.syncLive.busy = true;
+    renderSyncFloatBar();
+    if (state.activeNav === "sync") renderSyncView();
+    try {
+      const res = await A.pauseSync(nextPaused);
+      applySyncStatus(res, false);
+      toast(res?.paused ? "已暂停键鼠同步" : "已恢复键鼠同步");
+    } catch (e) {
+      toast(syncApiErrText(e, "切换暂停状态失败"), "err");
+    } finally {
+      state.syncLive.busy = false;
+      renderSyncFloatBar();
+      if (state.activeNav === "sync") renderSyncView();
+    }
+  }
+
+  async function handleStopSync() {
+    if (!cap("windowSync") || state.syncLive.busy) return;
+    state.syncLive.busy = true;
+    renderSyncFloatBar();
+    if (state.activeNav === "sync") renderSyncView();
+    try {
+      const res = await A.stopSync();
+      const st = res?.status && typeof res.status === "object" ? res.status : { active: false };
+      applySyncStatus(st, false);
+      toast("已停止跨窗键鼠同步");
+    } catch (e) {
+      toast(syncApiErrText(e, "停止同步失败"), "err");
+    } finally {
+      state.syncLive.busy = false;
+      renderSyncFloatBar();
+      if (state.activeNav === "sync") renderSyncView();
+    }
+  }
+
+  function resolveBroadcastTargetOpts() {
+    const includeMaster = Boolean($("#sync-bcast-inc-master")?.checked ?? true);
+    if (state.syncLive.status?.active) {
+      return { includeMaster };
+    }
+    const sync = ensureSyncExtras();
+    const sel = new Set(sync.selectedIds || []);
+    const masterId = asLow(sync.masterId);
+    const ids = state.profiles
+      .filter((p) => sel.has(p.id) && p.status?.state === "Running" && (includeMaster || asLow(p.id) !== masterId))
+      .map((p) => p.id);
+    if (includeMaster && masterId && !ids.includes(masterId)) {
+      const mp = state.profiles.find((p) => asLow(p.id) === masterId && p.status?.state === "Running");
+      if (mp) ids.unshift(mp.id);
+    }
+    return { profileIds: ids, includeMaster };
+  }
+
+  function isSafeBroadcastUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s || /[\x00-\x1f\x7f]/.test(s) || s.startsWith("-")) return false;
+    if (UNSAFE_BCAST_SCHEME_RE.test(s)) return false;
+    if (/^about:/i.test(s) && s.toLowerCase() !== "about:blank") return false;
+    return true;
+  }
+
+  function summarizeBroadcastToast(label, res) {
+    const list = Array.isArray(res?.results) ? res.results : [];
+    const ok = list.filter((r) => r?.ok).length;
+    const fail = list.length - ok;
+    if (!list.length) toast(`${label}：无目标窗口`, "warn");
+    else toast(fail ? `${label}完成：成功 ${ok} / 失败 ${fail}` : `${label}成功（${ok} 个窗口）`, fail ? "warn" : "ok");
+  }
+
+  async function handleBroadcastNavigate() {
+    if (!cap("windowSync") || state.syncLive.bcastBusy) return;
+    const url = asStr($("#sync-bcast-url")?.value).trim();
+    if (!url) return toast("请输入要打开的网址", "warn");
+    if (!isSafeBroadcastUrl(url)) return toast("仅支持 http://、https:// 或 about:blank 网址", "warn");
+    const target = resolveBroadcastTargetOpts();
+    if (Array.isArray(target.profileIds) && !target.profileIds.length) {
+      return toast("请先勾选至少 1 个运行中的窗口", "warn");
+    }
+    state.syncLive.bcastBusy = true;
+    renderSyncView();
+    try {
+      const res = await A.broadcastSyncNavigate({ url, ...target });
+      summarizeBroadcastToast("广播打开网址", res);
+    } catch (e) {
+      toast(syncApiErrText(e, "广播打开网址失败"), e?.status === 400 ? "warn" : "err");
+    } finally {
+      state.syncLive.bcastBusy = false;
+      renderSyncView();
+    }
+  }
+
+  async function handleBroadcastTab(action) {
+    if (!cap("windowSync") || state.syncLive.bcastBusy) return;
+    const target = resolveBroadcastTargetOpts();
+    if (Array.isArray(target.profileIds) && !target.profileIds.length) {
+      return toast("请先勾选至少 1 个运行中的窗口", "warn");
+    }
+    const opts = { action, ...target };
+    if (action === "new") {
+      const u = asStr($("#sync-bcast-url")?.value).trim();
+      if (u) {
+        if (!isSafeBroadcastUrl(u)) return toast("新建标签网址无效：仅支持 http://、https:// 或 about:blank", "warn");
+        opts.url = u;
+      }
+    }
+    const labels = { new: "新建标签", back: "后退", forward: "前进", reload: "刷新", close: "关闭当前标签" };
+    state.syncLive.bcastBusy = true;
+    renderSyncView();
+    try {
+      const res = await A.broadcastSyncTab(opts);
+      summarizeBroadcastToast(`广播${labels[action] || action}`, res);
+    } catch (e) {
+      toast(syncApiErrText(e, "广播标签操作失败"), "err");
+    } finally {
+      state.syncLive.bcastBusy = false;
+      renderSyncView();
+    }
+  }
+
+  async function handleBroadcastText() {
+    if (!cap("windowSync") || state.syncLive.bcastBusy) return;
+    const text = asStr($("#sync-bcast-text")?.value);
+    if (!text) return toast("请输入要同步输入的文本", "warn");
+    const target = resolveBroadcastTargetOpts();
+    if (Array.isArray(target.profileIds) && !target.profileIds.length) {
+      return toast("请先勾选至少 1 个运行中的窗口", "warn");
+    }
+    state.syncLive.bcastBusy = true;
+    renderSyncView();
+    try {
+      const res = await A.broadcastSyncText({ text, ...target });
+      summarizeBroadcastToast("同步输入文本", res);
+    } catch (e) {
+      toast(syncApiErrText(e, "同步输入文本失败"), "err");
+    } finally {
+      state.syncLive.bcastBusy = false;
+      renderSyncView();
+    }
   }
 
   function renderCdpSnippet() {
@@ -7937,7 +8766,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     else if (nav === "kernels") renderKernelsView();
     else if (nav === "accounts") renderAccountsView();
     else if (nav === "extensions") renderExtensionsView();
-    else if (nav === "sync") renderSyncView();
+    else if (nav === "sync") {
+      renderSyncView();
+      if (cap("windowArrange") && !state.syncLive.monitorsLoaded && !state.syncLive.monitorsLoading) loadSyncMonitors(true);
+      if (cap("windowSync") && (state.health?.syncActive || !state.syncLive.status)) refreshSyncStatus(true);
+    }
     else if (nav === "projects") renderProjectsView();
     else if (nav === "proxies") renderProxiesView();
     else if (nav === "cdp") renderCdpView();
@@ -8075,6 +8908,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       ex.sync = ex.sync || { selectedIds: [] };
       ex.sync.selectedIds = Array.from(new Set([...ex.sync.selectedIds, ...ids]));
       A.saveExtras(); switchNav("sync"); toast(`已将 ${ids.length} 窗加入多窗编排`);
+    } else if (act === "arrange") {
+      await arrangeSelectedWindows(ids);
     } else if (act === "delete") await deleteProfiles(ids);
     else if (act === "restore") await restoreRecycleItems(ids);
     else if (act === "purge") await purgeRecycleItems(ids);
@@ -8580,6 +9415,34 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     // 刷新代理 IP 跟随系统代理 / 直连 chosen in another tab (the adapter took it over): open settings show it.
     window.addEventListener("kameleo:refresh-route", () => {
       if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard();
+    });
+    // Non-secret UI state loaded or updated from engine SQLite (/api/ui-state, v2.3.0+):
+    // re-apply visual prefs (without re-saving) and re-render open views.
+    window.addEventListener("kameleo:ui-state", (ev) => {
+      const d = ev.detail || {};
+      if (d.changed) {
+        const ex = A.getExtras();
+        applyTheme(ex.theme || "light", false);
+        applyDensity(ex.density || "normal", false);
+        applySidebarCollapsed(Boolean(ex.sidebarCollapsed), false);
+        state.pageSize = PAGE_SIZE_OPTIONS.includes(Number(ex.pageSize)) ? Number(ex.pageSize) : 20;
+        const pgSel = $("#pg-size");
+        if (pgSel) pgSel.value = String(state.pageSize);
+        const profFolders = state.profiles.map((p) => asStr(p.folder)).filter(Boolean);
+        const customFolders = Array.isArray(ex.customFolders) ? ex.customFolders : [];
+        state.folders = Array.from(new Set(["Default", ...profFolders, ...customFolders])).filter(Boolean);
+        state.lastTbodyHtml = "";
+        if (state.loaded) {
+          renderFilterOptions();
+          renderSavedViewTabs();
+          renderShellStatus();
+          renderWindowsTable();
+          renderSecondaryDynamic();
+        }
+        if ($("#modal-health")?.classList.contains("open")) syncRefreshRouteCard();
+      }
+      const msg = asStr(d.message).trim();
+      if (msg) toast(msg, d.level === "err" ? "err" : d.level === "warn" ? "warn" : "ok");
     });
 
     $("#btn-theme-toggle").onclick = () => {
@@ -9507,6 +10370,8 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         ex.sync = ex.sync || { selectedIds: [] };
         if (!ex.sync.selectedIds.includes(id)) ex.sync.selectedIds.push(id);
         A.saveExtras(); switchNav("sync"); toast(`已将「${asStr(p.name)}」加入多窗编排`);
+      } else if (act === "focus-win") {
+        await focusSingleWindow(id);
       } else if (act === "clear-cookies") {
         const r = await confirmDialog({ title: "清空 Cookies", message: `确认清空窗口「${asStr(p.name)}」的全部 Cookies？此操作不可撤销。`, okText: "清空", enterConfirms: false });
         if (!r.ok) return;
@@ -10406,9 +11271,33 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (!open.length) return toast("暂无已打开窗口", "warn");
       const ex = A.getExtras(); ex.sync = ex.sync || {}; ex.sync.selectedIds = open; A.saveExtras(); renderSyncView();
     };
-    // The whole row toggles its window (the row already reads as clickable on hover); a click on
-    // the checkbox itself is left to its own change event, so nothing toggles twice.
+    // The whole row toggles its window (the row already reads as clickable on hover); inline master
+    // and focus buttons act directly without toggling the checkbox; a click on the checkbox itself
+    // is left to its own change event, so nothing toggles twice.
     $("#sync-win-list").addEventListener("click", (e) => {
+      const mBtn = e.target.closest("[data-sync-master]");
+      if (mBtn && !mBtn.disabled) {
+        e.stopPropagation();
+        if (state.syncLive.status?.active) return;
+        const id = asLow(mBtn.dataset.syncMaster);
+        const sync = ensureSyncExtras();
+        if (asLow(sync.masterId) === id) {
+          sync.masterId = "";
+        } else {
+          sync.masterId = id;
+          if (!sync.selectedIds.includes(id)) sync.selectedIds.push(id);
+        }
+        A.saveExtras();
+        renderSyncView();
+        renderShellStatus();
+        return;
+      }
+      const fBtn = e.target.closest("[data-sync-focus]");
+      if (fBtn && !fBtn.disabled) {
+        e.stopPropagation();
+        focusSingleWindow(fBtn.dataset.syncFocus);
+        return;
+      }
       const row = e.target.closest("[data-sync-row]");
       if (!row || e.target.closest("input,button,a,label,select,textarea")) return;
       const cb = row.querySelector("[data-sync-cb]");
@@ -10424,11 +11313,44 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       if (c.checked && !ex.sync.selectedIds.includes(id)) ex.sync.selectedIds.push(id);
       if (!c.checked) ex.sync.selectedIds = ex.sync.selectedIds.filter((x) => x !== id);
       const hadFocus = document.activeElement === c;
+      // Live hot-update of slave list when sync session is active (keep >= 1 running slave).
+      const liveActive = cap("windowSync") && Boolean(state.syncLive.status?.active);
+      if (liveActive && asLow(id) !== asLow(state.syncLive.status.masterId)) {
+        const activeMaster = asLow(state.syncLive.status.masterId);
+        const selSet = new Set(ex.sync.selectedIds);
+        const slaveIds = state.profiles
+          .filter((p) => selSet.has(p.id) && p.status?.state === "Running" && asLow(p.id) !== activeMaster)
+          .map((p) => p.id);
+        if (!c.checked && slaveIds.length === 0) {
+          ex.sync.selectedIds.push(id);
+          renderSyncView();
+          if (hadFocus) $$("#sync-win-list [data-sync-cb]").find((x) => x.dataset.syncCb === id)?.focus();
+          toast("同步进行中至少需要保留 1 个运行中的从窗，如需全部取消请先停止同步", "warn");
+          return;
+        }
+        A.saveExtras(); renderSyncView(); renderShellStatus();
+        if (hadFocus) $$("#sync-win-list [data-sync-cb]").find((x) => x.dataset.syncCb === id)?.focus();
+        if (slaveIds.length > 0) pushHotSyncOptions({ slaveIds });
+        return;
+      }
       A.saveExtras(); renderSyncView(); renderShellStatus();
       // The list is re-rendered: a keyboard user toggling with Space keeps focus on the same box.
       if (hadFocus) $$("#sync-win-list [data-sync-cb]").find((x) => x.dataset.syncCb === id)?.focus();
     });
     $("#pv-sync").addEventListener("click", async (e) => {
+      const layoutBtn = e.target.closest("[data-sync-layout]");
+      if (layoutBtn && !layoutBtn.disabled) {
+        const sync = ensureSyncExtras();
+        sync.arrange.layout = layoutBtn.dataset.syncLayout;
+        A.saveExtras();
+        renderSyncView();
+        return;
+      }
+      const tabBtn = e.target.closest("[data-sync-tab]");
+      if (tabBtn && !tabBtn.disabled) {
+        await handleBroadcastTab(tabBtn.dataset.syncTab);
+        return;
+      }
       const t = e.target.closest("[data-sync-act]"); if (!t) return;
       const act = t.dataset.syncAct;
       if (act === "startAll") await batchStartSync();
@@ -10442,6 +11364,52 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         });
         toast(`选中窗口测活完成：${ok} 连通 / ${fail} 失败`, fail ? "warn" : "ok");
       }
+    });
+    const onArrangePrefChange = () => {
+      readArrangePrefsFromDom();
+      A.saveExtras();
+    };
+    ["#sync-arr-monitor", "#sync-arr-cols", "#sync-arr-gap", "#sync-arr-padding", "#sync-arr-restore", "#sync-arr-fill-last"].forEach((sel) => {
+      $(sel)?.addEventListener("change", onArrangePrefChange);
+    });
+    $("#btn-sync-arr-refresh-mon")?.addEventListener("click", () => loadSyncMonitors(false));
+    $("#btn-sync-arrange-apply")?.addEventListener("click", () => arrangeSelectedWindows(null));
+
+    $("#btn-sync-start")?.addEventListener("click", handleStartSync);
+    $("#btn-sync-pause")?.addEventListener("click", handlePauseSync);
+    $("#btn-sync-stop")?.addEventListener("click", handleStopSync);
+    $("#btn-sfb-pause")?.addEventListener("click", handlePauseSync);
+    $("#btn-sfb-stop")?.addEventListener("click", handleStopSync);
+    $("#btn-sfb-open")?.addEventListener("click", () => switchNav("sync"));
+
+    ["#sync-opt-click", "#sync-opt-move", "#sync-opt-wheel", "#sync-opt-key", "#sync-opt-nav"].forEach((sel) => {
+      $(sel)?.addEventListener("change", () => {
+        const options = readSyncOptionsFromDom();
+        A.saveExtras();
+        if (state.syncLive.status?.active) pushHotSyncOptions({ options });
+      });
+    });
+    $("#sync-opt-hooks")?.addEventListener("change", () => renderSyncView());
+    ["#sync-opt-jitter-ms", "#sync-opt-jitter-px", "#sync-opt-throttle-ms"].forEach((sel) => {
+      $(sel)?.addEventListener("change", () => {
+        const options = readSyncOptionsFromDom();
+        A.saveExtras();
+        if (state.syncLive.status?.active) {
+          if (state.syncLive.optTimer) clearTimeout(state.syncLive.optTimer);
+          state.syncLive.optTimer = setTimeout(() => {
+            state.syncLive.optTimer = 0;
+            pushHotSyncOptions({ options: readSyncOptionsFromDom() });
+          }, 200);
+        }
+      });
+    });
+    $("#btn-sync-bcast-nav")?.addEventListener("click", handleBroadcastNavigate);
+    $("#btn-sync-bcast-text")?.addEventListener("click", handleBroadcastText);
+    $("#sync-bcast-url")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); handleBroadcastNavigate(); }
+    });
+    $("#sync-bcast-text")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); handleBroadcastText(); }
     });
     $("#btn-sync-copy-ws").onclick = () => {
       const ids = new Set(getSyncIds());
@@ -10649,9 +11617,19 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
     $("#upd-comp-list")?.addEventListener("click", onUpdaterCompClick);
     $("#upd-rollback-strip")?.addEventListener("click", onUpdaterCompClick);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopSyncStatusPoll();
+      } else if (cap("windowSync") && (state.syncLive.status?.active || state.health?.syncActive)) {
+        startSyncStatusPoll();
+        refreshSyncStatus(true);
+      }
+    });
     window.addEventListener("pagehide", () => {
       stopUpdaterPoll();
       stopUpdaterRestartPoll();
+      stopSyncStatusPoll();
+      if (state.syncLive.optTimer) { clearTimeout(state.syncLive.optTimer); state.syncLive.optTimer = 0; }
       const tok = $("#upd-token");
       if (tok) tok.value = "";
     });
@@ -10837,11 +11815,11 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     if (location.host) $("#st-addr").textContent = location.host;
     updateRefreshTips();
     setInterval(updateRefreshTips, 60000);
+    let portFallbackDef = "";
     try {
       const u = new URL(window.location.href);
       if (u.searchParams.get("portFallback") === "1") {
-        const defPort = u.searchParams.get("defaultPort") || "5055";
-        toast(`默认端口 ${defPort} 已被占用，当前运行在备用端口 ${location.port}（本地代理池/账号库按端口隔离，释放端口 ${defPort} 后重启即可恢复）`, "warn");
+        portFallbackDef = u.searchParams.get("defaultPort") || "5055";
         u.searchParams.delete("portFallback");
         u.searchParams.delete("defaultPort");
         window.history.replaceState(null, "", u.pathname + (u.search ? u.search : "") + u.hash);
@@ -10850,6 +11828,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       // ignore
     }
     await A.init();
+    if (portFallbackDef) {
+      toast(
+        cap("uiState")
+          ? `默认端口 ${portFallbackDef} 已被占用，当前运行在备用端口 ${location.port}（非敏感工作区配置与加密密钥库仍通过引擎 data\\ 目录共享）`
+          : `默认端口 ${portFallbackDef} 已被占用，当前运行在备用端口 ${location.port}（本地代理池/账号库按端口隔离，释放端口 ${portFallbackDef} 后重启即可恢复）`,
+        "warn"
+      );
+    }
     await refreshAll(true, false);
     setInterval(() => refreshAll(true, true), 5000);
     // Once per load, silent: rotation URLs of windows removed outside this UI leave the vault, with

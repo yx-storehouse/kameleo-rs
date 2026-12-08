@@ -324,6 +324,7 @@
               <button type="button" class="batch-btn" data-batch="folder">移到项目</button>
               <button type="button" class="batch-btn" data-batch="note">批量备注</button>
               <button type="button" class="batch-btn" data-batch="sync">加入编排</button>
+              <button type="button" class="batch-btn hidden" id="btn-batch-arrange" data-batch="arrange">平铺窗口</button>
             </div>
             <div class="batch-seg hidden" id="batch-recycle-grp">
               <button type="button" class="batch-btn" data-batch="restore"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>批量恢复</span></button>
@@ -442,11 +443,11 @@
         <!-- VIEW 6: Multi-Window Orchestration -->
         <section class="page-view" id="pv-sync">
           <div class="tabs-bar">
-            <div class="page-head"><h2 class="page-title">多窗编排</h2><p class="page-sub">勾选窗口后批量启停、检测代理与自动化接入</p></div>
+            <div class="page-head"><h2 class="page-title">多窗编排</h2><p class="page-sub">勾选窗口后一键平铺排列、跨窗键鼠群控同步、广播网址文本或批量启停</p></div>
             <div class="tabs-spacer"></div>
             <div class="page-actions">
-              <button class="btn sm" id="btn-sync-batch-start"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg><span>批量启动已选</span></button>
-              <button class="btn danger sm" id="btn-sync-batch-stop"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>批量关闭已选</span></button>
+              <button type="button" class="btn sm" id="btn-sync-batch-start"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg><span>批量启动已选</span></button>
+              <button type="button" class="btn danger sm" id="btn-sync-batch-stop"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>批量关闭已选</span></button>
             </div>
           </div>
           <div class="subview-body">
@@ -454,24 +455,182 @@
               <div class="sync-panel">
                 <div class="sync-head">
                   <span>编排窗口 (<span id="sync-checked-cnt">0</span>)</span>
-                  <button class="btn xs soft" id="btn-sync-select-open">勾选已打开</button>
+                  <button type="button" class="btn xs soft" id="btn-sync-select-open">勾选已打开</button>
                 </div>
+                <div class="sync-list-tip">勾选参与编排的窗口；运行中窗口可设为主控或快速聚焦</div>
                 <div class="sync-list" id="sync-win-list"></div>
               </div>
-              <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
-                <div class="sec-card">
+              <div class="sync-cards-col">
+                <!-- Card 1: One-Click Window Arrangement -->
+                <div class="sec-card" id="sync-arrange-card">
+                  <div class="sec-title">
+                    <span class="sync-card-hd"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg><span>窗口排列 / 一键平铺</span></span>
+                    <span class="chip muted" id="sync-arr-monitor-chip">自动检测显示器</span>
+                  </div>
+                  <div class="sync-degraded-note hidden" id="sync-arr-degraded" role="status">当前引擎版本不支持窗口排列功能，请升级至 v2.3.0+（仅限 Windows 桌面窗口）</div>
+                  <div class="sync-card-body" id="sync-arr-controls">
+                    <div class="sync-layout-grid" role="radiogroup" aria-label="排列方式">
+                      <button type="button" class="sync-preset-btn is-active" id="btn-arr-layout-grid" data-sync-layout="grid" aria-pressed="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.2"/></svg>
+                        <span>自动网格</span>
+                      </button>
+                      <button type="button" class="sync-preset-btn" id="btn-arr-layout-horizontal" data-sync-layout="horizontal" aria-pressed="false">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="5" height="16" rx="1"/><rect x="9.5" y="4" width="5" height="16" rx="1"/><rect x="16" y="4" width="5" height="16" rx="1"/></svg>
+                        <span>横向并排</span>
+                      </button>
+                      <button type="button" class="sync-preset-btn" id="btn-arr-layout-vertical" data-sync-layout="vertical" aria-pressed="false">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="5" rx="1"/><rect x="4" y="9.5" width="16" height="5" rx="1"/><rect x="4" y="16" width="16" height="5" rx="1"/></svg>
+                        <span>纵向堆叠</span>
+                      </button>
+                      <button type="button" class="sync-preset-btn" id="btn-arr-layout-cascade" data-sync-layout="cascade" aria-pressed="false">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="12" height="10" rx="1.2"/><path d="M7 16v1a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1"/><path d="M11 20h9a1 1 0 0 0 1-1v-8"/></svg>
+                        <span>阶梯层叠</span>
+                      </button>
+                    </div>
+                    <div class="sync-param-row">
+                      <label class="sync-param sync-param-mon">
+                        <span>显示器</span>
+                        <div class="sync-mon-wrap">
+                          <select class="input sm" id="sync-arr-monitor" aria-label="目标显示器">
+                            <option value="0">主显示器 (0)</option>
+                            <option value="active">跟随首个窗口</option>
+                          </select>
+                          <button type="button" class="btn xs ghost" id="btn-sync-arr-refresh-mon" aria-label="刷新显示器列表" data-tip="刷新显示器列表">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                          </button>
+                        </div>
+                      </label>
+                      <label class="sync-param">
+                        <span>列数</span>
+                        <select class="input sm" id="sync-arr-cols" aria-label="网格列数">
+                          <option value="">自动</option>
+                          <option value="1">1 列</option>
+                          <option value="2">2 列</option>
+                          <option value="3">3 列</option>
+                          <option value="4">4 列</option>
+                          <option value="5">5 列</option>
+                          <option value="6">6 列</option>
+                          <option value="7">7 列</option>
+                          <option value="8">8 列</option>
+                        </select>
+                      </label>
+                      <label class="sync-param">
+                        <span>间距 (px)</span>
+                        <input type="number" class="input sm sync-num-input" id="sync-arr-gap" min="0" max="64" step="1" value="8" />
+                      </label>
+                      <label class="sync-param">
+                        <span>边距 (px)</span>
+                        <input type="number" class="input sm sync-num-input" id="sync-arr-padding" min="0" max="200" step="1" value="0" />
+                      </label>
+                    </div>
+                    <div class="sync-card-foot">
+                      <div class="sync-foot-checks">
+                        <label class="chk"><input type="checkbox" id="sync-arr-restore" checked /> <span>恢复最小化</span></label>
+                        <label class="chk"><input type="checkbox" id="sync-arr-fill-last" /> <span>末行铺满</span></label>
+                      </div>
+                      <button type="button" class="btn primary sm" id="btn-sync-arrange-apply">一键排列已选</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Card 2: Multi-Window Mouse/Keyboard Synchronizer -->
+                <div class="sec-card" id="sync-ctrl-card">
+                  <div class="sec-title">
+                    <span class="sync-card-hd"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/><path d="M13 13l6 6"/></svg><span>跨窗键鼠群控同步</span></span>
+                    <span class="status-chip" id="sync-live-chip">未启动</span>
+                  </div>
+                  <div class="sync-degraded-note hidden" id="sync-ctrl-degraded" role="status">当前引擎版本不支持此功能，请升级至 v2.3.0+</div>
+                  <div class="sync-card-body" id="sync-ctrl-controls">
+                    <div class="sync-master-strip" id="sync-master-bar">
+                      <span class="sync-master-item"><strong>主控：</strong><span id="sync-master-lbl">未指定（在左侧点击「设为主控」）</span></span>
+                      <span class="sync-master-sep" aria-hidden="true">·</span>
+                      <span class="sync-master-item" id="sync-slave-lbl">从窗 0 个</span>
+                      <span class="sync-stats-lbl hidden" id="sync-stats-lbl"></span>
+                    </div>
+                    <div class="sync-ctrl-actions">
+                      <button type="button" class="btn primary sm" id="btn-sync-start">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg>
+                        <span>开始同步</span>
+                      </button>
+                      <button type="button" class="btn sm hidden" id="btn-sync-pause">暂停同步</button>
+                      <button type="button" class="btn danger sm" id="btn-sync-stop" disabled>停止同步</button>
+                      <span class="sync-hotkey-hint" id="sync-hotkey-hint">
+                        <span class="kbd" id="sync-stop-hk">Ctrl+Alt+Shift+S</span> 紧急停止 · <span class="kbd" id="sync-pause-hk">Ctrl+Alt+Shift+P</span> 暂停
+                      </span>
+                    </div>
+                    <div class="sync-toggle-grid">
+                      <label class="chk"><input type="checkbox" id="sync-opt-click" checked /> <span>鼠标点击</span></label>
+                      <label class="chk"><input type="checkbox" id="sync-opt-move" checked /> <span>鼠标移动</span></label>
+                      <label class="chk"><input type="checkbox" id="sync-opt-wheel" checked /> <span>滚轮滚动</span></label>
+                      <label class="chk"><input type="checkbox" id="sync-opt-key" checked /> <span>键盘输入</span></label>
+                      <label class="chk"><input type="checkbox" id="sync-opt-nav" /> <span>自动同步主窗网址跳转</span></label>
+                      <label class="chk"><input type="checkbox" id="sync-opt-hooks" checked /> <span>启用桌面键鼠钩子</span></label>
+                    </div>
+                    <div class="sync-jitter-row">
+                      <label class="sync-param">
+                        <span>随机延迟 (ms, 0–500)</span>
+                        <input type="number" class="input sm sync-num-input" id="sync-opt-jitter-ms" min="0" max="500" step="5" value="35" />
+                      </label>
+                      <label class="sync-param">
+                        <span>坐标抖动 (px, 0–12)</span>
+                        <input type="number" class="input sm sync-num-input" id="sync-opt-jitter-px" min="0" max="12" step="1" value="2" />
+                      </label>
+                      <label class="sync-param">
+                        <span>移动节流 (ms, 16–200)</span>
+                        <input type="number" class="input sm sync-num-input" id="sync-opt-throttle-ms" min="16" max="200" step="1" value="33" />
+                      </label>
+                    </div>
+                    <div class="sync-slaves-wrap hidden" id="sync-slaves-wrap">
+                      <div class="sync-slaves-hd">从窗连接状态（每 1.5s 刷新）</div>
+                      <div class="sync-slaves-list" id="sync-slaves-list"></div>
+                    </div>
+                    <div class="sync-note">
+                      仅在主控窗口位于前台且点击网页内容区时捕获，零 JS 注入、不启用 Runtime.enable。Firefox / Junglefox 使用原生 Juggler 协议分发事件；若同时连接外部 Playwright 可能冲突。
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Card 3: Broadcast URL / Tabs / IME Text -->
+                <div class="sec-card" id="sync-bcast-card">
+                  <div class="sec-title">
+                    <span class="sync-card-hd"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>广播网址 / 标签页 / 文本</span></span>
+                    <span class="chip muted">IME 友好</span>
+                  </div>
+                  <div class="sync-degraded-note hidden" id="sync-bcast-degraded" role="status">当前引擎版本不支持此功能，请升级至 v2.3.0+</div>
+                  <div class="sync-card-body" id="sync-bcast-controls">
+                    <div class="sync-bcast-row">
+                      <input type="text" class="input sm sync-bcast-input" id="sync-bcast-url" placeholder="https://example.com（仅支持 http / https / about:blank）" autocomplete="off" />
+                      <button type="button" class="btn sm soft" id="btn-sync-bcast-nav">广播打开网址</button>
+                    </div>
+                    <div class="sync-tab-row">
+                      <button type="button" class="btn xs" data-sync-tab="new">新建标签</button>
+                      <button type="button" class="btn xs" data-sync-tab="back">后退</button>
+                      <button type="button" class="btn xs" data-sync-tab="forward">前进</button>
+                      <button type="button" class="btn xs" data-sync-tab="reload">刷新</button>
+                      <button type="button" class="btn xs danger" data-sync-tab="close">关闭当前标签</button>
+                      <label class="chk sync-inc-master"><input type="checkbox" id="sync-bcast-inc-master" checked /> <span>含主控窗</span></label>
+                    </div>
+                    <div class="sync-bcast-row">
+                      <input type="text" class="input sm sync-bcast-input" id="sync-bcast-text" placeholder="输入中文 / 日文 / 英文文本，直插到各窗口焦点输入框..." autocomplete="off" />
+                      <button type="button" class="btn sm soft" id="btn-sync-bcast-text">同步输入文本</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Card 4: Existing Batch Actions & Automation Access (all selectors preserved) -->
+                <div class="sec-card" id="sync-batch-card">
                   <div class="sec-title"><span>批量操作与自动化接入</span><span class="status-chip" id="sync-status-pill">就绪</span></div>
                   <div class="sync-actions-grid">
-                    <button class="sync-tile" data-sync-act="startAll"><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg>启动选中窗口</strong><small>并发调用 /start</small></button>
-                    <button class="sync-tile" data-sync-act="stopAll"><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>关闭选中窗口</strong><small>优雅 Browser.close</small></button>
-                    <button class="sync-tile" data-sync-act="testProxies"><strong><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M.64 6.43A11 11 0 0 1 9.15 3.66M13.5 5.07A11 11 0 0 1 15.36 6.43M3.58 9.7A6.6 6.6 0 0 1 6.86 8.1M11.81 9.21A6.6 6.6 0 0 1 13.06 10.36M7 13.2l4.4-9.06"/></svg>检测选中代理</strong><small>并发测活 + GeoIP</small></button>
+                    <button type="button" class="sync-tile" data-sync-act="startAll"><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15a.6.6 0 0 0 .9.5l12-7.5a.6.6 0 0 0 0-1l-12-7.5a.6.6 0 0 0-.9.5z"/></svg>启动选中窗口</strong><small>并发调用 /start</small></button>
+                    <button type="button" class="sync-tile" data-sync-act="stopAll"><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>关闭选中窗口</strong><small>优雅 Browser.close</small></button>
+                    <button type="button" class="sync-tile" data-sync-act="testProxies"><strong><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M.64 6.43A11 11 0 0 1 9.15 3.66M13.5 5.07A11 11 0 0 1 15.36 6.43M3.58 9.7A6.6 6.6 0 0 1 6.86 8.1M11.81 9.21A6.6 6.6 0 0 1 13.06 10.36M7 13.2l4.4-9.06"/></svg>检测选中代理</strong><small>并发测活 + GeoIP</small></button>
                   </div>
-                  <div style="font-size:12px;color:var(--text-3);line-height:1.6">
-                    提示：跨窗口键鼠群控或自定义多窗自动化脚本可通过右侧 <strong>CDP 网关</strong> 使用 Playwright / Puppeteer / Juggler WebSocket 精确驱动已选中的全部运行中窗口。
+                  <div class="sync-note">
+                    提示：如需编写自定义多窗自动化脚本，也可通过 <strong>CDP 网关</strong> 使用 Playwright / Puppeteer / Juggler WebSocket 驱动已选中的全部运行中窗口。
                   </div>
-                  <div style="display:flex;gap:8px">
-                    <button class="btn sm soft" id="btn-sync-copy-ws">复制全部已选运行中 WS 地址</button>
-                    <button class="btn sm" id="btn-sync-goto-cdp">前往 CDP 网关</button>
+                  <div class="sync-batch-foot">
+                    <button type="button" class="btn sm soft" id="btn-sync-copy-ws">复制全部已选运行中 WS 地址</button>
+                    <button type="button" class="btn sm" id="btn-sync-goto-cdp">前往 CDP 网关</button>
                   </div>
                 </div>
               </div>
@@ -676,6 +835,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
       </button>
       <div class="ctx-submenu" role="menu">
         <button type="button" class="ctx-item" data-ctx="toggle-run" role="menuitem"><span id="ctx-run-lbl">打开窗口</span></button>
+        <button type="button" class="ctx-item hidden" id="ctx-focus-win" data-ctx="focus-win" role="menuitem"><span>置于前台</span></button>
         <button type="button" class="ctx-item" data-ctx="inspect" role="menuitem"><span>查看指纹与详情</span></button>
         <button type="button" class="ctx-item" data-ctx="upgrade-kernel" role="menuitem"><span>自动跟随最新内核</span></button>
         <button type="button" class="ctx-item" data-ctx="add-sync" role="menuitem"><span>加入多窗编排</span></button>
@@ -1388,6 +1548,19 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
       </div>
       <div class="d-foot"><div class="d-foot-right"><button type="button" class="btn" id="btn-confirm-cancel">取消</button><button type="button" class="btn danger solid" id="btn-confirm-ok">确认</button></div></div>
     </div>
+  </div>
+
+  <!-- Global Floating Multi-Window Sync Indicator Bar (visible only while syncActive === true) -->
+  <div class="sync-float-bar" id="sync-float-bar" role="region" aria-label="键鼠同步状态">
+    <span class="sync-float-dot" id="sfb-dot" aria-hidden="true"></span>
+    <div class="sync-float-info">
+      <strong class="sync-float-master truncate" id="sfb-master">同步中</strong>
+      <span class="sync-float-meta" id="sfb-meta">0 从窗</span>
+    </div>
+    <button type="button" class="sync-float-btn" id="btn-sfb-pause">暂停</button>
+    <button type="button" class="sync-float-btn is-danger" id="btn-sfb-stop">停止同步</button>
+    <button type="button" class="sync-float-btn" id="btn-sfb-open">面板</button>
+    <span class="sync-float-hk" id="sfb-hotkey">Ctrl+Alt+Shift+S</span>
   </div>
 
   <div class="toast-stack" id="toast" aria-live="polite"></div>

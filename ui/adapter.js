@@ -9,6 +9,7 @@
 
   const API_TOKEN = document.querySelector('meta[name="kameleo-token"]')?.content || "";
   const LS_EXTRAS_KEY = "kameleo_roxy_ui_extras_v1";
+  const LS_UISTATE_META_KEY = "kameleo_roxy_uistate_meta_v1";
 
   // Remove bootstrap `?token=...` from the URL bar / browser history once captured from <meta>
   try {
@@ -980,6 +981,70 @@
     };
   }
 
+  // Default preferences for one-click window arrangement and multi-window input synchronizer (v2.3.0+).
+  const VALID_ARRANGE_LAYOUTS = new Set(["grid", "horizontal", "vertical", "cascade"]);
+  const DEFAULT_SYNC_ARRANGE = Object.freeze({
+    layout: "grid",
+    cols: null,
+    rows: null,
+    gap: 8,
+    padding: 0,
+    monitorIndex: 0,
+    monitorMode: "index",
+    fillLastRow: false,
+    restoreMinimized: true,
+    bringToFront: false,
+    compensateDwmBorder: true,
+  });
+  const DEFAULT_SYNC_OPTIONS = Object.freeze({
+    mouseClick: true,
+    mouseMove: true,
+    mouseWheel: true,
+    keyboard: true,
+    navigation: false,
+    jitterDelayMs: 35,
+    jitterPx: 2,
+    moveThrottleMs: 33,
+  });
+  function clampInt(val, min, max, fallback) {
+    if (val === null || val === undefined || val === "") return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  }
+  function sanitizeSyncArrange(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_SYNC_ARRANGE };
+    const layout = typeof raw.layout === "string" && VALID_ARRANGE_LAYOUTS.has(raw.layout) ? raw.layout : DEFAULT_SYNC_ARRANGE.layout;
+    const colsNum = raw.cols === null || raw.cols === undefined || raw.cols === "" ? null : clampInt(raw.cols, 1, 16, null);
+    const rowsNum = raw.rows === null || raw.rows === undefined || raw.rows === "" ? null : clampInt(raw.rows, 1, 16, null);
+    return {
+      layout,
+      cols: colsNum,
+      rows: rowsNum,
+      gap: clampInt(raw.gap, 0, 64, DEFAULT_SYNC_ARRANGE.gap),
+      padding: clampInt(raw.padding, 0, 200, DEFAULT_SYNC_ARRANGE.padding),
+      monitorIndex: clampInt(raw.monitorIndex, 0, 64, DEFAULT_SYNC_ARRANGE.monitorIndex),
+      monitorMode: raw.monitorMode === "active" ? "active" : "index",
+      fillLastRow: Boolean(raw.fillLastRow),
+      restoreMinimized: typeof raw.restoreMinimized === "boolean" ? raw.restoreMinimized : DEFAULT_SYNC_ARRANGE.restoreMinimized,
+      bringToFront: Boolean(raw.bringToFront),
+      compensateDwmBorder: typeof raw.compensateDwmBorder === "boolean" ? raw.compensateDwmBorder : DEFAULT_SYNC_ARRANGE.compensateDwmBorder,
+    };
+  }
+  function sanitizeSyncOptions(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_SYNC_OPTIONS };
+    return {
+      mouseClick: typeof raw.mouseClick === "boolean" ? raw.mouseClick : DEFAULT_SYNC_OPTIONS.mouseClick,
+      mouseMove: typeof raw.mouseMove === "boolean" ? raw.mouseMove : DEFAULT_SYNC_OPTIONS.mouseMove,
+      mouseWheel: typeof raw.mouseWheel === "boolean" ? raw.mouseWheel : DEFAULT_SYNC_OPTIONS.mouseWheel,
+      keyboard: typeof raw.keyboard === "boolean" ? raw.keyboard : DEFAULT_SYNC_OPTIONS.keyboard,
+      navigation: typeof raw.navigation === "boolean" ? raw.navigation : DEFAULT_SYNC_OPTIONS.navigation,
+      jitterDelayMs: clampInt(raw.jitterDelayMs, 0, 500, DEFAULT_SYNC_OPTIONS.jitterDelayMs),
+      jitterPx: clampInt(raw.jitterPx, 0, 12, DEFAULT_SYNC_OPTIONS.jitterPx),
+      moveThrottleMs: clampInt(raw.moveThrottleMs, 16, 200, DEFAULT_SYNC_OPTIONS.moveThrottleMs),
+    };
+  }
+
   // Clean production defaults (migrating legacy favorites/theme if present)
   function buildDefaultExtras() {
     let legacyFavs = [];
@@ -1019,7 +1084,7 @@
       ],
       extensions: [],
       customFolders: [],
-      sync: { active: false, masterId: "", selectedIds: [] },
+      sync: { active: false, masterId: "", selectedIds: [], arrange: { ...DEFAULT_SYNC_ARRANGE }, options: { ...DEFAULT_SYNC_OPTIONS } },
       liveRecycleCache: [],
       refreshRoute: "auto",
     };
@@ -1107,6 +1172,8 @@
         active: Boolean(syncRaw.active),
         masterId: normId(syncRaw.masterId),
         selectedIds: idArr(syncRaw.selectedIds),
+        arrange: sanitizeSyncArrange(syncRaw.arrange),
+        options: sanitizeSyncOptions(syncRaw.options),
       },
       // Config-only snapshots kept by the UI before the engine had a recycle bin (read-only legacy:
       // shown as 仅配置快照, restorable through POST /api/profiles; no new ones are added while the
@@ -1390,11 +1457,21 @@
   // A window deleted elsewhere is adopted too: the once-per-load prune deletes its entry from the
   // vault and forgets the record. Called whenever vault.known is read from the engine (fetchVault),
   // after a merge (mergeAfterConflict) and on reloadExtras. Returns the number of records made.
-  function adoptWindowRefreshUrls(ex) {
+  // Cross-browser SQLite ui_state helpers (declared before adoptWindowRefreshUrls/currentMarks to
+  // avoid TDZ during early writeExtras()). Always empty on engines without health.uiState (<= v2.2.0).
+  const pendingRemoteMarks = new Set(); // server vaultMarks for existing empty slots awaiting vault fetch
+  const remotelyRemovedSlots = new Map(); // vaultKey -> stale vault.known value at remote ui_state delete
+
+  function adoptWindowRefreshUrls(ex, skipKeys = null) {
     if (!ex || typeof ex !== "object") return 0;
     let n = 0;
     for (const [k, v] of vault.known) {
       if (typeof v !== "string" || !v || vault.prune.has(k) || vault.retire.has(k)) continue;
+      if (skipKeys && skipKeys.has(k)) continue;
+      if (ex === extras && remotelyRemovedSlots.has(k)) {
+        if (remotelyRemovedSlots.get(k) === v) continue;
+        remotelyRemovedSlots.delete(k); // newer value written elsewhere -> allow adopting
+      }
       let p = null;
       try { p = JSON.parse(k); } catch {}
       if (!Array.isArray(p) || p.length !== 3 || p[0] !== "pmeta" || p[2] !== "refreshUrl") continue;
@@ -1420,7 +1497,8 @@
   function currentMarks(ex) {
     const out = new Set();
     for (const s of secretSlots(ex)) {
-      if (slotHolds(s, s.obj[s.field]) || (vault.state !== "ready" && vault.marks.has(s.key)) || (s.key === vault.qpLostKey)) out.add(s.key);
+      const keepRemote = ex === extras && pendingRemoteMarks.has(s.key) && !vault.cleared.has(s.key) && !vault.prune.has(s.key);
+      if (slotHolds(s, s.obj[s.field]) || (vault.state !== "ready" && vault.marks.has(s.key)) || (s.key === vault.qpLostKey) || keepRemote) out.add(s.key);
     }
     return out;
   }
@@ -1636,6 +1714,13 @@
     } catch {}
   }
 
+  // Snapshot pre-boot localStorage presence BEFORE loadExtras() or app.js writes anything.
+  let hadLocalExtras = false;
+  let hadLegacyLocalKeys = false;
+  try {
+    hadLocalExtras = Boolean(localStorage.getItem(LS_EXTRAS_KEY));
+    hadLegacyLocalKeys = localStorage.getItem("km_theme") !== null || localStorage.getItem("km_favorites") !== null;
+  } catch {}
   let extras = loadExtras();
   // The 刷新代理 IP route as this tab last read it from the stored extras or wrote it there
   // (syncStoredRoute).
@@ -1658,6 +1743,1261 @@
   if (qpSlotMinted) {
     // The new slot id must survive a reload (the vault entry is written under it).
     try { writeExtras(); } catch {}
+  }
+
+  // --------------------------------------------------------------------------
+  // SQLite non-secret UI state persistence (/api/ui-state, engine v2.3.0+, health.uiState)
+  // NEVER reuses storageCopy(): storageCopy keeps unmigrated vault.legacy & qpLegacyText plaintext
+  // in localStorage until vault.bin confirms migration. remoteUiStateCopy() unconditionally strips
+  // ALL secrets, embedded proxy credentials/[refreshUrl], otpauth:// URIs, recursive denylist keys,
+  // vaultEpoch, and local-only vaultTombs / vaultTombsFp without any side effects.
+  // --------------------------------------------------------------------------
+  const UI_STATE_DENY_KEYS = new Set([
+    "password", "passwd", "pwd", "proxypassword",
+    "secret", "secret2fa", "totpsecret", "otpsecret",
+    "refreshurl", "proxyrefreshurl", "rotationurl",
+    "apikey", "apitoken", "accesstoken", "refreshtoken", "bearertoken", "updatetoken",
+    "privatekey", "passphrase", "authorization", "authheader",
+    "vaultepoch", "vaultdata", "vaulttombsfp",
+  ]);
+  const UI_STATE_MARK_KINDS = new Set(["acct", "pool", "pmeta", "qp", "snap"]);
+  const UI_STATE_MARK_FIELDS = new Set(["password", "secret2fa", "refreshUrl", "proxyPassword", "proxyRefreshUrl"]);
+  const UI_STATE_MAX_MARKS = 8192;
+  const UI_STATE_MAX_DEPTH = 32;
+  const UI_STATE_KEEPALIVE_BYTES = 60000;
+  const UI_STATE_DEBOUNCE_MS = 250;
+  const UI_STATE_MAX_CONFLICTS = 6;
+  const HEX_32_RE = /^[0-9a-f]{32}$/;
+  const REFRESH_GROUP_GLOBAL_RE = /\[\s*https?:\/\/[^\]]*\]/gi;
+  const REFRESH_GROUP_TEST_RE = /\[\s*https?:\/\/[^\]]*\]/i;
+  const SCHEME_PREFIX_RE = /^([a-z][a-z0-9+.-]*):\/\//i;
+  const RFC3339_PREFIX_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/;
+  const OTPAUTH_RE = /otpauth:\/\//i;
+  const UI_STATE_ID_ARRAYS = ["accounts", "proxyPool", "bookmarks", "extensions", "savedViews", "liveRecycleCache"];
+  const UI_STATE_SETS = ["favorites", "customFolders"];
+  const UI_STATE_MAPS = ["windowColors", "tagColors", "proxyMeta", "proxyGeoCache"];
+  const UI_STATE_SCALARS = [
+    "theme", "density", "sidebarCollapsed", "showNotes", "skipRecycleConfirm",
+    "colWidthsV2", "colWidthsV3", "pageSize", "columns", "quickPrefs", "refreshRoute",
+  ];
+
+  function normDenyKey(k) {
+    return String(k || "").replace(/[_-]/g, "").toLowerCase();
+  }
+
+  function isValidPortSeg(seg) {
+    if (typeof seg !== "string" || !/^\d{1,5}$/.test(seg)) return false;
+    const n = Number(seg);
+    return Number.isInteger(n) && n >= 1 && n <= 65535;
+  }
+
+  function isPlausibleHostSeg(seg) {
+    const t = String(seg || "").trim();
+    if (!t) return false;
+    if (t.startsWith("[") && t.endsWith("]") && t.length >= 4) return isValidIpv6(t.slice(1, -1));
+    if (isValidIpv4(t)) return true;
+    if (t.toLowerCase() === "localhost") return true;
+    return t.includes(".") && isValidProxyHost(t);
+  }
+
+  function authorityPasswordSpan(rest) {
+    if (typeof rest !== "string" || !rest) return null;
+    // 1. Standard RFC 3986 authority segment before first /, ?, #.
+    const cut = rest.search(/[/?#]/);
+    const auth = cut >= 0 ? rest.slice(0, cut) : rest;
+    const at = auth.lastIndexOf("@");
+    if (at >= 0) {
+      const uinfo = auth.slice(0, at);
+      const col = uinfo.indexOf(":");
+      if (col >= 0 && uinfo.slice(col + 1).length > 0) return { at, col };
+    }
+    // 2. Passwords containing unencoded /, ?, #, or spaces: scan @ right-to-left where suffix begins with host:port or [ipv6]:port.
+    for (let i = rest.lastIndexOf("@"); i >= 0; i = rest.lastIndexOf("@", i - 1)) {
+      const suffix = rest.slice(i + 1).split(/[\s{[]/, 1)[0];
+      if (!suffix || !splitHostPortStrict(suffix).valid) continue;
+      const uinfo = rest.slice(0, i);
+      const col = uinfo.indexOf(":");
+      if (col >= 0 && uinfo.slice(col + 1).length > 0) {
+        // Ignore a scheme delimiter like "prefix http://user" (not a user:pass colon).
+        if (uinfo.slice(col, col + 3) === "://" && /(?:^|\s)[a-z][a-z0-9+.-]*$/i.test(uinfo.slice(0, col))) {
+          const afterScheme = uinfo.slice(col + 3);
+          const col2 = afterScheme.indexOf(":");
+          if (col2 >= 0 && afterScheme.slice(col2 + 1).length > 0) return { at: i, col: col + 3 + col2 };
+          continue;
+        }
+        return { at: i, col };
+      }
+    }
+    return null;
+  }
+
+  function splitColonProxySecret(rest) {
+    if (typeof rest !== "string" || !rest) return null;
+    if (RFC3339_PREFIX_RE.test(rest) || isValidIpv6(rest)) return null;
+    // 1. [ipv6]:port:user:pass
+    if (rest.startsWith("[")) {
+      const close = rest.indexOf("]");
+      if (close > 1 && isValidIpv6(rest.slice(1, close)) && rest[close + 1] === ":") {
+        const after = rest.slice(close + 2).split(":");
+        if (after.length >= 3 && isValidPortSeg(after[0]) && after.slice(2).join(":").length > 0) {
+          return { host: rest.slice(0, close + 1), port: after[0], user: after[1] };
+        }
+      }
+      return null;
+    }
+    // 2. user:pass:[ipv6]:port
+    const lb = rest.lastIndexOf(":[");
+    if (lb > 0) {
+      const rb = rest.indexOf("]:", lb + 2);
+      if (rb > lb + 2 && isValidIpv6(rest.slice(lb + 2, rb))) {
+        const portPart = rest.slice(rb + 2).split(/[/?#]/, 1)[0];
+        if (isValidPortSeg(portPart)) {
+          const up = rest.slice(0, lb);
+          const col = up.indexOf(":");
+          if (col >= 0 && up.slice(col + 1).length > 0) {
+            return { host: rest.slice(lb + 1, rb + 1), port: portPart, user: up.slice(0, col) };
+          }
+        }
+      }
+    }
+    const segs = rest.split(":");
+    if (segs.length < 4) return null;
+    // 3. host:port:user:pass (with or without scheme://)
+    if (segs[0].length > 0 && isValidPortSeg(segs[1]) && segs.slice(3).join(":").length > 0) {
+      return { host: segs[0], port: segs[1], user: segs[2] };
+    }
+    // 4. user:pass:host:port (including passwords containing colons when tail is plausible host:port)
+    const lastPort = segs[segs.length - 1].split(/[/?#]/, 1)[0];
+    const prevHost = segs[segs.length - 2];
+    if (isValidPortSeg(lastPort) && isPlausibleHostSeg(prevHost)) {
+      const passPart = segs.slice(1, segs.length - 2).join(":");
+      if (passPart.length > 0) {
+        return { host: prevHost, port: lastPort, user: segs[0] };
+      }
+    }
+    return null;
+  }
+
+  function proxyHasEmbeddedSecret(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    if (REFRESH_GROUP_TEST_RE.test(s)) return true;
+    if (OTPAUTH_RE.test(s)) return true;
+    const smFull = SCHEME_PREFIX_RE.exec(s);
+    const restFull = smFull ? s.slice(smFull[0].length) : s;
+    if (authorityPasswordSpan(restFull)) return true;
+    const noteCut = s.indexOf("{");
+    const core = (noteCut >= 0 ? s.slice(0, noteCut) : s).trim();
+    const head = core.split(/\s/, 1)[0];
+    const smCore = SCHEME_PREFIX_RE.exec(core);
+    const restCore = smCore ? core.slice(smCore[0].length) : core;
+    if (authorityPasswordSpan(restCore)) return true;
+    const smHead = SCHEME_PREFIX_RE.exec(head);
+    const restHead = smHead ? head.slice(smHead[0].length) : head;
+    if (authorityPasswordSpan(restHead)) return true;
+    if (smHead) {
+      try {
+        const u = new URL(head);
+        if (u.password && u.password.length > 0) return true;
+      } catch {}
+    }
+    if (splitColonProxySecret(restHead)) return true;
+    if (restCore !== restHead && splitColonProxySecret(restCore)) return true;
+    return false;
+  }
+
+  function stripProxySecretForRemote(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    let out = splitProxyPassword(trimmed).text;
+    out = out.replace(REFRESH_GROUP_GLOBAL_RE, "").replace(/\s{2,}/g, " ").trim();
+    if (OTPAUTH_RE.test(out)) return "";
+    if (proxyHasEmbeddedSecret(out)) {
+      const smFull = SCHEME_PREFIX_RE.exec(out);
+      const pfxFull = smFull ? smFull[0] : "";
+      const restFull = smFull ? out.slice(pfxFull.length) : out;
+      const spanFull = authorityPasswordSpan(restFull);
+      if (spanFull) {
+        const user = restFull.slice(0, spanFull.col).trim();
+        const afterAt = restFull.slice(spanFull.at + 1).trim();
+        out = `${pfxFull}${user ? `${user}@` : ""}${afterAt}`.trim();
+      } else {
+        const noteIdx = out.indexOf("{");
+        const core = (noteIdx >= 0 ? out.slice(0, noteIdx) : out).trim();
+        const noteTail = noteIdx >= 0 ? ` ${out.slice(noteIdx).trim()}` : "";
+        const sm = SCHEME_PREFIX_RE.exec(core);
+        const pfx = sm ? sm[0] : "";
+        const rest = sm ? core.slice(pfx.length) : core;
+        const span = authorityPasswordSpan(rest);
+        if (span) {
+          const user = rest.slice(0, span.col).trim();
+          const hostPart = rest.slice(span.at + 1).trim();
+          out = `${pfx}${user ? `${user}@` : ""}${hostPart}${noteTail}`.trim();
+        }
+      }
+    }
+    if (proxyHasEmbeddedSecret(out)) {
+      const noteIdx = out.indexOf("{");
+      const core = (noteIdx >= 0 ? out.slice(0, noteIdx) : out).trim();
+      const noteTail = noteIdx >= 0 ? ` ${out.slice(noteIdx).trim()}` : "";
+      const sm = SCHEME_PREFIX_RE.exec(core);
+      const pfx = sm ? sm[0] : "";
+      const rest = sm ? core.slice(pfx.length) : core;
+      const colInfo = splitColonProxySecret(rest.split(/\s/, 1)[0]) || splitColonProxySecret(rest);
+      if (colInfo) {
+        const userPart = colInfo.user ? `${encodeURIComponent(colInfo.user)}@` : "";
+        out = `${pfx}${userPart}${colInfo.host}:${colInfo.port}${noteTail}`.trim();
+      }
+    }
+    if (proxyHasEmbeddedSecret(out)) return "";
+    return out;
+  }
+
+  function isValidVaultMark(k) {
+    if (typeof k !== "string" || !k || OTPAUTH_RE.test(k)) return false;
+    let parsed = null;
+    try { parsed = JSON.parse(k); } catch { return false; }
+    if (!Array.isArray(parsed) || parsed.length !== 3) return false;
+    const [kind, id, field] = parsed;
+    if (typeof kind !== "string" || typeof id !== "string" || typeof field !== "string") return false;
+    if (!UI_STATE_MARK_KINDS.has(kind) || !UI_STATE_MARK_FIELDS.has(field)) return false;
+    if (!id || id.length > 512) return false;
+    if (JSON.stringify([kind, id, field]) !== k) return false;
+    if (kind === "qp") {
+      const sp = id.indexOf(" ");
+      if (sp > 0 && QP_SLOT_RE.test(id.slice(0, sp))) {
+        if (proxyHasEmbeddedSecret(id.slice(sp + 1))) return false;
+      } else if (proxyHasEmbeddedSecret(id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function normalizeMarkForRemote(k) {
+    if (isValidVaultMark(k)) return k;
+    if (typeof k !== "string" || !k || OTPAUTH_RE.test(k)) return "";
+    let parsed = null;
+    try { parsed = JSON.parse(k); } catch { return ""; }
+    if (!Array.isArray(parsed) || parsed.length !== 3) return "";
+    const [kind, id, field] = parsed;
+    if (kind !== "qp" || typeof id !== "string" || !UI_STATE_MARK_FIELDS.has(field)) return "";
+    const sp = id.indexOf(" ");
+    if (sp > 0 && QP_SLOT_RE.test(id.slice(0, sp))) {
+      const cleanProxy = stripProxySecretForRemote(id.slice(sp + 1));
+      if (!cleanProxy) return "";
+      const norm = JSON.stringify(["qp", `${id.slice(0, sp)} ${cleanProxy}`, field]);
+      return isValidVaultMark(norm) ? norm : "";
+    }
+    return "";
+  }
+
+  function stripSecretsDeep(node, depth = 0) {
+    if (depth > UI_STATE_MAX_DEPTH || node === null || node === undefined) return node;
+    if (typeof node === "string") return OTPAUTH_RE.test(node) ? "" : node;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        node[i] = stripSecretsDeep(node[i], depth + 1);
+      }
+      return node;
+    }
+    if (typeof node === "object") {
+      for (const k of Object.keys(node)) {
+        if (UI_STATE_DENY_KEYS.has(normDenyKey(k)) || OTPAUTH_RE.test(k)) {
+          delete node[k];
+          continue;
+        }
+        const v = node[k];
+        if (typeof v === "string") {
+          if (OTPAUTH_RE.test(v)) node[k] = "";
+        } else if (v && typeof v === "object") {
+          stripSecretsDeep(v, depth + 1);
+        }
+      }
+    }
+    return node;
+  }
+
+  function collectMarksNonMutating(ex) {
+    const out = new Set();
+    const pushMark = (k) => {
+      const m = normalizeMarkForRemote(k);
+      if (m) out.add(m);
+    };
+    const isLive = ex === extras;
+    const holdLiveMark = (k) => isLive && (
+      (vault.state !== "ready" && vault.marks.has(k)) ||
+      (pendingRemoteMarks.has(k) && !vault.cleared.has(k) && !vault.prune.has(k))
+    );
+    if (isLive && vault.marks) {
+      for (const k of vault.marks) {
+        if (vault.state !== "ready" || k === vault.qpLostKey) pushMark(k);
+      }
+    }
+    if (!isLive && Array.isArray(ex?.vaultMarks)) {
+      ex.vaultMarks.forEach(pushMark);
+    }
+    const qp = ex?.quickPrefs;
+    if (qp && typeof qp === "object" && typeof qp.proxy === "string" && qp.proxy.trim() && QP_SLOT_RE.test(String(qp.pwSlot || ""))) {
+      const cleanProxy = stripProxySecretForRemote(qp.proxy);
+      if (cleanProxy) {
+        const sp = splitProxyPassword(qp.proxy);
+        const pwKey = JSON.stringify(["qp", `${qp.pwSlot} ${cleanProxy}`, "proxyPassword"]);
+        const rfKey = JSON.stringify(["qp", `${qp.pwSlot} ${cleanProxy}`, "proxyRefreshUrl"]);
+        if ((typeof qp.proxyPassword === "string" && qp.proxyPassword) || sp.password || holdLiveMark(pwKey) || (isLive && vault.qpLostKey === pwKey)) {
+          pushMark(pwKey);
+        }
+        if ((typeof qp.proxyRefreshUrl === "string" && qp.proxyRefreshUrl) || sp.refreshUrl || holdLiveMark(rfKey)) {
+          pushMark(rfKey);
+        }
+      }
+    }
+    if (Array.isArray(ex?.accounts)) {
+      for (const a of ex.accounts) {
+        if (!a || typeof a !== "object" || typeof a.id !== "string" || !a.id) continue;
+        for (const f of ["password", "secret2fa"]) {
+          const k = JSON.stringify(["acct", a.id, f]);
+          if ((typeof a[f] === "string" && a[f]) || holdLiveMark(k)) pushMark(k);
+        }
+      }
+    }
+    if (Array.isArray(ex?.proxyPool)) {
+      for (const p of ex.proxyPool) {
+        if (!p || typeof p !== "object" || typeof p.id !== "string" || !p.id) continue;
+        for (const f of ["password", "refreshUrl"]) {
+          const k = JSON.stringify(["pool", p.id, f]);
+          if ((typeof p[f] === "string" && p[f]) || holdLiveMark(k)) pushMark(k);
+        }
+      }
+    }
+    const pm = ex?.proxyMeta;
+    if (pm && typeof pm === "object" && !Array.isArray(pm)) {
+      for (const id of Object.keys(pm)) {
+        const m = pm[id];
+        if (!m || typeof m !== "object" || Array.isArray(m) || !id) continue;
+        const k = JSON.stringify(["pmeta", id, "refreshUrl"]);
+        if ((typeof m.refreshUrl === "string" && m.refreshUrl) || holdLiveMark(k)) pushMark(k);
+      }
+    }
+    if (Array.isArray(ex?.liveRecycleCache)) {
+      for (const s of ex.liveRecycleCache) {
+        if (!s || typeof s !== "object" || typeof s.id !== "string" || !s.id || !s.proxy || typeof s.proxy !== "object") continue;
+        const k = JSON.stringify(["snap", s.id, "password"]);
+        if ((typeof s.proxy.password === "string" && s.proxy.password) || holdLiveMark(k)) pushMark(k);
+      }
+    }
+    return Array.from(out).sort().slice(0, UI_STATE_MAX_MARKS);
+  }
+
+  // Strictly side-effect-free remote copy for PUT /api/ui-state.
+  // Ignores vault.legacy and qpLegacyText; never mutates ex, vault, or localStorage.
+  function remoteUiStateCopy(ex) {
+    if (!ex || typeof ex !== "object" || Array.isArray(ex)) return {};
+    const copy = JSON.parse(JSON.stringify(ex));
+    delete copy.vaultMarks;
+    delete copy.vaultTombs;
+    delete copy.vaultTombsFp;
+    delete copy.vaultEpoch;
+    delete copy.vaultData;
+
+    // 1. Unconditionally delete every secret slot (ignoring vault.legacy completely).
+    for (const s of secretSlots(copy)) {
+      if (hasOwn(s.obj, s.field)) delete s.obj[s.field];
+    }
+
+    // 2. Unconditionally scrub known containers (including malformed items without id).
+    if (copy.quickPrefs && typeof copy.quickPrefs === "object" && !Array.isArray(copy.quickPrefs)) {
+      delete copy.quickPrefs.proxyPassword;
+      delete copy.quickPrefs.proxyRefreshUrl;
+      if (typeof copy.quickPrefs.proxy === "string") {
+        copy.quickPrefs.proxy = stripProxySecretForRemote(copy.quickPrefs.proxy);
+      } else {
+        copy.quickPrefs.proxy = "";
+      }
+      if (hasOwn(copy.quickPrefs, "pwSlot") && !QP_SLOT_RE.test(String(copy.quickPrefs.pwSlot || ""))) {
+        delete copy.quickPrefs.pwSlot;
+      }
+    }
+    if (Array.isArray(copy.accounts)) {
+      for (const a of copy.accounts) {
+        if (!a || typeof a !== "object") continue;
+        delete a.password;
+        delete a.secret2fa;
+      }
+    }
+    if (Array.isArray(copy.proxyPool)) {
+      for (const p of copy.proxyPool) {
+        if (!p || typeof p !== "object") continue;
+        delete p.password;
+        delete p.refreshUrl;
+        for (const pf of ["raw", "url", "endpoint", "proxy", "host"]) {
+          if (typeof p[pf] === "string" && proxyHasEmbeddedSecret(p[pf])) p[pf] = stripProxySecretForRemote(p[pf]);
+        }
+      }
+    }
+    if (copy.proxyMeta && typeof copy.proxyMeta === "object" && !Array.isArray(copy.proxyMeta)) {
+      for (const k of Object.keys(copy.proxyMeta)) {
+        const m = copy.proxyMeta[k];
+        if (typeof m === "string") {
+          copy.proxyMeta[k] = proxyHasEmbeddedSecret(m) ? stripProxySecretForRemote(m) : m;
+          continue;
+        }
+        if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+        delete m.refreshUrl;
+        for (const mk of Object.keys(m)) {
+          if (typeof m[mk] === "string" && proxyHasEmbeddedSecret(m[mk])) {
+            m[mk] = stripProxySecretForRemote(m[mk]);
+          }
+        }
+      }
+    }
+    if (Array.isArray(copy.liveRecycleCache)) {
+      for (const s of copy.liveRecycleCache) {
+        if (!s || typeof s !== "object") continue;
+        if (typeof s.proxy === "string") {
+          s.proxy = proxyHasEmbeddedSecret(s.proxy) ? stripProxySecretForRemote(s.proxy) : s.proxy;
+          continue;
+        }
+        if (!s.proxy || typeof s.proxy !== "object" || Array.isArray(s.proxy)) continue;
+        delete s.proxy.password;
+        delete s.proxy.refreshUrl;
+        for (const pf of ["raw", "url", "endpoint", "proxy", "host"]) {
+          if (typeof s.proxy[pf] === "string" && proxyHasEmbeddedSecret(s.proxy[pf])) {
+            s.proxy[pf] = stripProxySecretForRemote(s.proxy[pf]);
+          }
+        }
+      }
+    }
+    if (copy.sync && typeof copy.sync === "object" && !Array.isArray(copy.sync)) {
+      copy.sync.active = false;
+    } else {
+      copy.sync = { active: false, masterId: "", selectedIds: [], arrange: { ...DEFAULT_SYNC_ARRANGE }, options: { ...DEFAULT_SYNC_OPTIONS } };
+    }
+
+    // 3. Recursive normalized key denylist + otpauth:// sweep at every object depth.
+    stripSecretsDeep(copy, 0);
+
+    // 4. Validated 3-tuple vaultMarks (key names only, zero secret values).
+    const marks = collectMarksNonMutating(ex);
+    if (ex === extras) {
+      if (vault.marksKnown || marks.length) copy.vaultMarks = marks;
+    } else if (Array.isArray(ex.vaultMarks) || marks.length) {
+      copy.vaultMarks = marks;
+    }
+    return copy;
+  }
+
+  function stableJson(val) {
+    if (val === null || typeof val !== "object") return JSON.stringify(val);
+    if (Array.isArray(val)) return `[${val.map((x) => (x === undefined ? "null" : stableJson(x))).join(",")}]`;
+    const keys = Object.keys(val).filter((k) => val[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(",")}}`;
+  }
+
+  function defaultCompareSig(remote) {
+    const c = JSON.parse(JSON.stringify(remote || {}));
+    if (c.quickPrefs && typeof c.quickPrefs === "object") delete c.quickPrefs.pwSlot;
+    if (Array.isArray(c.vaultMarks) && c.vaultMarks.length === 0) delete c.vaultMarks;
+    return stableJson(c);
+  }
+
+  const bootRemoteCopy = remoteUiStateCopy(extras);
+  const defaultUiCompareSig = (() => {
+    const prevLegacy = qpLegacyText;
+    try {
+      const def = buildDefaultExtras();
+      def.theme = "light";
+      def.favorites = [];
+      return defaultCompareSig(remoteUiStateCopy(def));
+    } finally {
+      qpLegacyText = prevLegacy;
+    }
+  })();
+
+  const uiState = {
+    state: "idle", // idle | loading | ready | unavailable | error
+    version: 0,
+    epoch: null,
+    rev: null,
+    updatedAt: null,
+    baseData: null,
+    syncedSig: "",
+    busy: false,
+    pending: false,
+    timer: 0,
+    conflicts: 0,
+    conflictTimer: 0,
+    loadPromise: null,
+    pullPromise: null,
+    lastErr: "",
+    wentBackWarned: false,
+  };
+
+  function uiStateEvent(level, changed = false, message = "") {
+    try {
+      window.dispatchEvent(new CustomEvent("kameleo:ui-state", {
+        detail: {
+          level,
+          changed: Boolean(changed),
+          message,
+          version: uiState.version,
+          epoch: uiState.epoch,
+          rev: uiState.rev,
+          state: uiState.state,
+        },
+      }));
+    } catch {}
+  }
+
+  function readUiStateMeta() {
+    try {
+      const raw = localStorage.getItem(LS_UISTATE_META_KEY);
+      if (!raw) return null;
+      const m = JSON.parse(raw);
+      if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+      const version = Number(m.version);
+      if (!Number.isInteger(version) || version < 0) return null;
+      const epoch = typeof m.epoch === "string" && m.epoch ? m.epoch : null;
+      const rev = typeof m.rev === "string" && HEX_32_RE.test(m.rev) ? m.rev : null;
+      return { epoch, version, rev };
+    } catch {
+      return null;
+    }
+  }
+
+  function writeUiStateMeta(epoch, version, rev) {
+    try {
+      localStorage.setItem(LS_UISTATE_META_KEY, JSON.stringify({
+        epoch: typeof epoch === "string" && epoch ? epoch : null,
+        version: Number.isInteger(Number(version)) ? Number(version) : 0,
+        rev: typeof rev === "string" && HEX_32_RE.test(rev) ? rev : null,
+      }));
+    } catch {}
+  }
+
+  function sanitizeExtrasIsolated(raw) {
+    const prevLegacy = qpLegacyText;
+    try {
+      return sanitizeExtras(raw);
+    } finally {
+      qpLegacyText = prevLegacy;
+    }
+  }
+
+  function normalizeServerUiState(srvData, fallbackPwSlot = "") {
+    const src = srvData && typeof srvData === "object" && !Array.isArray(srvData) ? deepClone(srvData) : {};
+    const rawMarks = Array.isArray(src.vaultMarks) ? src.vaultMarks.map(normalizeMarkForRemote).filter(Boolean) : null;
+    const srvSlot = src.quickPrefs && typeof src.quickPrefs === "object" && QP_SLOT_RE.test(String(src.quickPrefs.pwSlot || ""))
+      ? src.quickPrefs.pwSlot
+      : "";
+    const san = sanitizeExtrasIsolated(src);
+    if (!srvSlot && QP_SLOT_RE.test(String(fallbackPwSlot || ""))) {
+      san.quickPrefs.pwSlot = fallbackPwSlot;
+    }
+    const clean = remoteUiStateCopy(san);
+    clean.vaultMarks = rawMarks ? Array.from(new Set(rawMarks)).sort().slice(0, UI_STATE_MAX_MARKS) : [];
+    clean.sync.active = false;
+    return clean;
+  }
+
+  function mergeIdArrayUnion(localArr, serverArr, preferLocal) {
+    const l = Array.isArray(localArr) ? localArr : [];
+    const s = Array.isArray(serverArr) ? serverArr : [];
+    const primary = preferLocal ? l : s;
+    const secondary = preferLocal ? s : l;
+    const out = [];
+    const seen = new Set();
+    for (const it of primary) {
+      if (!it || typeof it !== "object") continue;
+      const id = typeof it.id === "string" && it.id ? it.id : "";
+      if (id) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      out.push(deepClone(it));
+    }
+    for (const it of secondary) {
+      if (!it || typeof it !== "object") continue;
+      const id = typeof it.id === "string" && it.id ? it.id : "";
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      out.push(deepClone(it));
+    }
+    return out;
+  }
+
+  function mergeIdArrayThreeWay(baseArr, localArr, serverArr) {
+    const toMap = (arr) => {
+      const m = new Map();
+      const order = [];
+      for (const it of (Array.isArray(arr) ? arr : [])) {
+        if (!it || typeof it !== "object" || typeof it.id !== "string" || !it.id) continue;
+        if (!m.has(it.id)) order.push(it.id);
+        m.set(it.id, it);
+      }
+      return { m, order };
+    };
+    const b = toMap(baseArr);
+    const l = toMap(localArr);
+    const s = toMap(serverArr);
+    const out = [];
+    const emitted = new Set();
+    for (const id of s.order) {
+      const si = s.m.get(id);
+      const bi = b.m.get(id);
+      const li = l.m.get(id);
+      if (li) {
+        const pick = bi && stableJson(li) === stableJson(bi) ? si : li;
+        out.push(deepClone(pick));
+        emitted.add(id);
+      } else if (!bi) {
+        out.push(deepClone(si));
+        emitted.add(id);
+      } else if (stableJson(si) !== stableJson(bi)) {
+        out.push(deepClone(si));
+        emitted.add(id);
+      }
+      // else: removed locally & unchanged on server -> drop
+    }
+    for (const id of l.order) {
+      if (emitted.has(id)) continue;
+      const li = l.m.get(id);
+      const bi = b.m.get(id);
+      if (!bi || stableJson(li) !== stableJson(bi)) {
+        out.push(deepClone(li));
+        emitted.add(id);
+      }
+      // else: deleted on server & unchanged locally -> drop
+    }
+    return out;
+  }
+
+  function mergeMapUnion(localMap, serverMap, preferLocal) {
+    const out = Object.create(null);
+    const l = localMap && typeof localMap === "object" && !Array.isArray(localMap) ? localMap : {};
+    const s = serverMap && typeof serverMap === "object" && !Array.isArray(serverMap) ? serverMap : {};
+    const first = preferLocal ? s : l;
+    const second = preferLocal ? l : s;
+    for (const k of Object.keys(first)) safeSetProp(out, k, deepClone(first[k]));
+    for (const k of Object.keys(second)) safeSetProp(out, k, deepClone(second[k]));
+    return out;
+  }
+
+  function mergeMapThreeWay(baseMap, localMap, serverMap) {
+    const b = baseMap && typeof baseMap === "object" && !Array.isArray(baseMap) ? baseMap : {};
+    const l = localMap && typeof localMap === "object" && !Array.isArray(localMap) ? localMap : {};
+    const s = serverMap && typeof serverMap === "object" && !Array.isArray(serverMap) ? serverMap : {};
+    const out = Object.create(null);
+    const keys = new Set([...Object.keys(s), ...Object.keys(l)]);
+    for (const k of keys) {
+      const inB = hasOwn(b, k);
+      const inL = hasOwn(l, k);
+      const inS = hasOwn(s, k);
+      if (inL && inS) {
+        safeSetProp(out, k, deepClone(inB && stableJson(l[k]) === stableJson(b[k]) ? s[k] : l[k]));
+      } else if (inL) {
+        if (!inB || stableJson(l[k]) !== stableJson(b[k])) safeSetProp(out, k, deepClone(l[k]));
+      } else if (inS) {
+        if (!inB || stableJson(s[k]) !== stableJson(b[k])) safeSetProp(out, k, deepClone(s[k]));
+      }
+    }
+    return out;
+  }
+
+  function mergeSetUnion(localArr, serverArr, lower = false) {
+    const norm = (x) => (typeof x === "string" ? (lower ? normId(x) : x.trim()) : "");
+    const out = [];
+    const seen = new Set();
+    for (const arr of [serverArr, localArr]) {
+      for (const raw of (Array.isArray(arr) ? arr : [])) {
+        const v = norm(raw);
+        if (!v || seen.has(v)) continue;
+        seen.add(v);
+        out.push(v);
+      }
+    }
+    return out;
+  }
+
+  function mergeSetThreeWay(baseArr, localArr, serverArr, lower = false) {
+    const norm = (x) => (typeof x === "string" ? (lower ? normId(x) : x.trim()) : "");
+    const toSet = (arr) => new Set((Array.isArray(arr) ? arr : []).map(norm).filter(Boolean));
+    const b = toSet(baseArr);
+    const l = toSet(localArr);
+    const s = toSet(serverArr);
+    const out = [];
+    const seen = new Set();
+    const add = (v) => { if (v && !seen.has(v)) { seen.add(v); out.push(v); } };
+    for (const v of s) {
+      if (!(b.has(v) && !l.has(v))) add(v);
+    }
+    for (const v of l) {
+      if (!b.has(v)) add(v);
+    }
+    return out;
+  }
+
+  function mergeSyncThreeWay(baseSync, localSync, serverSync) {
+    const b = baseSync && typeof baseSync === "object" ? baseSync : {};
+    const l = localSync && typeof localSync === "object" ? localSync : {};
+    const s = serverSync && typeof serverSync === "object" ? serverSync : {};
+    const pick = (k, fb) => (stableJson(l[k]) !== stableJson(b[k]) ? deepClone(l[k] !== undefined ? l[k] : fb) : deepClone(s[k] !== undefined ? s[k] : (l[k] !== undefined ? l[k] : fb)));
+    return {
+      active: false,
+      masterId: normId(pick("masterId", "")),
+      selectedIds: mergeSetThreeWay(b.selectedIds, l.selectedIds, s.selectedIds, true),
+      arrange: sanitizeSyncArrange(pick("arrange", DEFAULT_SYNC_ARRANGE)),
+      options: sanitizeSyncOptions(pick("options", DEFAULT_SYNC_OPTIONS)),
+    };
+  }
+
+  function unionMergeUiState(local, server, { preferLocal = false } = {}) {
+    const l = local && typeof local === "object" ? local : {};
+    const s = server && typeof server === "object" ? server : {};
+    const out = {};
+    for (const k of UI_STATE_SCALARS) {
+      if (k === "quickPrefs" && !preferLocal) {
+        const sProxy = String(s.quickPrefs?.proxy || "").trim();
+        const lProxy = String(l.quickPrefs?.proxy || "").trim();
+        out.quickPrefs = deepClone(!sProxy && lProxy ? l.quickPrefs : (s.quickPrefs !== undefined ? s.quickPrefs : l.quickPrefs));
+      } else if (preferLocal) {
+        out[k] = deepClone(l[k] !== undefined ? l[k] : s[k]);
+      } else {
+        out[k] = deepClone(s[k] !== undefined ? s[k] : l[k]);
+      }
+    }
+    for (const k of UI_STATE_ID_ARRAYS) out[k] = mergeIdArrayUnion(l[k], s[k], preferLocal);
+    for (const k of UI_STATE_SETS) out[k] = mergeSetUnion(l[k], s[k], k === "favorites");
+    for (const k of UI_STATE_MAPS) out[k] = mergeMapUnion(l[k], s[k], preferLocal);
+    const baseSync = preferLocal ? (l.sync || s.sync) : (s.sync || l.sync);
+    out.sync = {
+      active: false,
+      masterId: normId(baseSync?.masterId || (preferLocal ? s.sync?.masterId : l.sync?.masterId) || ""),
+      selectedIds: mergeSetUnion(l.sync?.selectedIds, s.sync?.selectedIds, true),
+      arrange: sanitizeSyncArrange(baseSync?.arrange),
+      options: sanitizeSyncOptions(baseSync?.options),
+    };
+    const mergedMarks = mergeSetUnion(l.vaultMarks, s.vaultMarks, false).map(normalizeMarkForRemote).filter(Boolean);
+    out.vaultMarks = Array.from(new Set(mergedMarks)).sort().slice(0, UI_STATE_MAX_MARKS);
+    return out;
+  }
+
+  function threeWayMergeUiState(base, local, server) {
+    if (!base || typeof base !== "object") return unionMergeUiState(local, server, { preferLocal: true });
+    const l = local && typeof local === "object" ? local : {};
+    const s = server && typeof server === "object" ? server : {};
+    const out = {};
+    for (const k of UI_STATE_SCALARS) {
+      if (stableJson(l[k]) !== stableJson(base[k])) {
+        out[k] = deepClone(l[k]);
+      } else {
+        out[k] = deepClone(s[k] !== undefined ? s[k] : l[k]);
+      }
+    }
+    for (const k of UI_STATE_ID_ARRAYS) out[k] = mergeIdArrayThreeWay(base[k], l[k], s[k]);
+    for (const k of UI_STATE_SETS) out[k] = mergeSetThreeWay(base[k], l[k], s[k], k === "favorites");
+    for (const k of UI_STATE_MAPS) out[k] = mergeMapThreeWay(base[k], l[k], s[k]);
+    out.sync = mergeSyncThreeWay(base.sync, l.sync, s.sync);
+    const marks = mergeSetThreeWay(base.vaultMarks, l.vaultMarks, s.vaultMarks, false).map(normalizeMarkForRemote).filter(Boolean);
+    out.vaultMarks = Array.from(new Set(marks)).sort().slice(0, UI_STATE_MAX_MARKS);
+    return out;
+  }
+
+  // Applies a merged non-secret snapshot into in-memory `extras` WITHOUT wiping in-memory secrets,
+  // WITHOUT minting vault tombstones or resurrecting remotely deleted proxyMeta entries, and
+  // preserving incoming server vaultMarks for empty slots until a vault refresh settles (preventing
+  // cross-browser vaultMarks ping-pong writes).
+  function applyMergedUiState(mergedRemote, { rawServerMarks = null } = {}) {
+    const prevSlots = new Set(secretSlots(extras).map((s) => s.key));
+    const memSecrets = collectSecrets(extras);
+    const prevSig = stableJson(remoteUiStateCopy(extras));
+
+    const nextExtras = sanitizeExtrasIsolated(deepClone(mergedRemote));
+    nextExtras.sync.active = false;
+    const nextSlots = new Set(secretSlots(nextExtras).map((s) => s.key));
+
+    // Items removed by a remote ui_state merge MUST NOT mint local vault.own tombstones or be
+    // resurrected from a stale local vault.known before /api/vault catches up.
+    const removedSlots = new Set();
+    for (const k of prevSlots) {
+      if (!nextSlots.has(k)) {
+        removedSlots.add(k);
+        dropTomb(k);
+        vault.seen.delete(k);
+        vault.localSlots.delete(k);
+        pendingRemoteMarks.delete(k);
+        remotelyRemovedSlots.set(k, vault.known.get(k));
+      }
+    }
+    for (const k of nextSlots) remotelyRemovedSlots.delete(k);
+
+    extras = nextExtras;
+    const rawServerMarkSet = Array.isArray(rawServerMarks)
+      ? new Set(rawServerMarks.map(normalizeMarkForRemote).filter(Boolean))
+      : null;
+    if (rawServerMarkSet) {
+      for (const norm of rawServerMarkSet) vault.marks.add(norm);
+      vault.marksKnown = true;
+    }
+    const mergedMarkList = Array.isArray(mergedRemote?.vaultMarks)
+      ? mergedRemote.vaultMarks.map(normalizeMarkForRemote).filter(Boolean)
+      : [];
+    for (const norm of mergedMarkList) vault.marks.add(norm);
+
+    // Preserve in-memory plaintext secrets first, then restore known vault secrets (skipping removedSlots).
+    applySecrets(extras, memSecrets);
+    applySecrets(extras, vault.known, (k) => vault.cleared.has(k));
+    adoptWindowRefreshUrls(extras, removedSlots);
+    const afterSlots = new Set(secretSlots(extras).map((s) => s.key));
+    const afterSecrets = collectSecrets(extras);
+    vault.seen = afterSlots;
+
+    // Reconcile pendingRemoteMarks so an already-ready browser doesn't wipe another browser's new
+    // vaultMarks (breaking secretPending() and causing an infinite 5s ui_state write loop).
+    for (const k of Array.from(pendingRemoteMarks)) {
+      if (!afterSlots.has(k) || afterSecrets.has(k) || vault.cleared.has(k) || vault.prune.has(k) || (rawServerMarkSet !== null && !rawServerMarkSet.has(k))) {
+        pendingRemoteMarks.delete(k);
+      }
+    }
+    let unseenMarks = false;
+    const incomingMarks = rawServerMarkSet ? [...rawServerMarkSet, ...mergedMarkList] : mergedMarkList;
+    for (const norm of incomingMarks) {
+      if (afterSlots.has(norm) && !afterSecrets.has(norm) && !vault.cleared.has(norm) && !vault.prune.has(norm)) {
+        if (!pendingRemoteMarks.has(norm)) unseenMarks = true;
+        pendingRemoteMarks.add(norm);
+      }
+    }
+
+    try {
+      writeExtras();
+      localStorage.setItem("km_theme", extras.theme || "light");
+      localStorage.setItem("km_favorites", JSON.stringify(extras.favorites || []));
+    } catch {}
+
+    // Non-blocking vault refresh when unseen server marks arrive on an already-ready page.
+    if (unseenMarks && vault.state === "ready" && !vault.busy && !vault.loadPromise) {
+      Promise.resolve().then(() => {
+        if (vault.state === "ready" && !vault.busy && !vault.loadPromise && pendingRemoteMarks.size > 0) {
+          initVault().catch(() => {});
+        }
+      });
+    }
+    return stableJson(remoteUiStateCopy(extras)) !== prevSig;
+  }
+
+  function resetUiStateForDowngrade() {
+    if (uiState.timer) { clearTimeout(uiState.timer); uiState.timer = 0; }
+    if (uiState.conflictTimer) { clearTimeout(uiState.conflictTimer); uiState.conflictTimer = 0; }
+    pendingRemoteMarks.clear();
+    remotelyRemovedSlots.clear();
+    uiState.state = "idle";
+    uiState.busy = false;
+    uiState.pending = false;
+    uiState.conflicts = 0;
+  }
+
+  function scheduleUiStateSync(delayMs = UI_STATE_DEBOUNCE_MS) {
+    if (!engineCap("uiState")) return;
+    if (uiState.state === "unavailable") return;
+    if (uiState.state !== "ready") {
+      uiState.pending = true;
+      return;
+    }
+    if (uiState.timer) clearTimeout(uiState.timer);
+    uiState.timer = setTimeout(() => {
+      uiState.timer = 0;
+      pushUiState().catch(() => {});
+    }, Math.max(0, Number(delayMs) || 0));
+  }
+
+  function utf8ByteLen(str) {
+    try {
+      if (typeof TextEncoder === "function") return new TextEncoder().encode(str).length;
+    } catch {}
+    return str.length * 3;
+  }
+
+  async function pushUiState({ initial = false } = {}) {
+    if (!engineCap("uiState") || uiState.state !== "ready") return false;
+    if (uiState.busy) {
+      uiState.pending = true;
+      return false;
+    }
+    if (uiState.timer) { clearTimeout(uiState.timer); uiState.timer = 0; }
+    if (uiState.conflictTimer) { clearTimeout(uiState.conflictTimer); uiState.conflictTimer = 0; }
+
+    uiState.busy = true;
+    try {
+      // Loop handles 1 immediate conflict retry cleanly (subsequent retries use exponential backoff).
+      for (let attempt = 0; attempt < 2; attempt++) {
+        uiState.pending = false;
+        const payload = remoteUiStateCopy(extras);
+        const sig = stableJson(payload);
+        if (!initial && sig === uiState.syncedSig) return true;
+
+        const baseVersion = uiState.version;
+        const baseRev = baseVersion === 0 ? null : uiState.rev;
+        try {
+          const res = await apiFetch("/api/ui-state", {
+            method: "PUT",
+            json: { baseVersion, baseRev, data: payload },
+          });
+          uiState.version = Number(res?.version) || (baseVersion + 1);
+          uiState.epoch = typeof res?.epoch === "string" && res.epoch ? res.epoch : uiState.epoch;
+          uiState.rev = typeof res?.rev === "string" && HEX_32_RE.test(res.rev) ? res.rev : null;
+          uiState.updatedAt = typeof res?.updatedAt === "string" ? res.updatedAt : null;
+          uiState.baseData = deepClone(payload);
+          uiState.syncedSig = sig;
+          uiState.conflicts = 0;
+          uiState.lastErr = "";
+          writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+          return true;
+        } catch (e) {
+          if (e?.status === 409) {
+            const srv = await apiFetch("/api/ui-state");
+            const srvVer = Number(srv?.version) || 0;
+            const srvEpoch = typeof srv?.epoch === "string" && srv.epoch ? srv.epoch : null;
+            const srvRev = typeof srv?.rev === "string" && HEX_32_RE.test(srv.rev) ? srv.rev : null;
+            const curLocal = remoteUiStateCopy(extras);
+            const wentBack = Boolean(
+              (uiState.epoch && srvEpoch && uiState.epoch !== srvEpoch) ||
+              (uiState.version > 0 && srvVer < uiState.version)
+            );
+            let changed = false;
+            if (srvVer === 0) {
+              uiState.version = 0;
+              uiState.epoch = null;
+              uiState.rev = null;
+              uiState.updatedAt = null;
+              uiState.baseData = {};
+              uiState.syncedSig = "";
+              writeUiStateMeta(null, 0, null);
+            } else {
+              const srvNorm = normalizeServerUiState(srv?.data, curLocal.quickPrefs?.pwSlot);
+              let merged;
+              if (wentBack) {
+                merged = unionMergeUiState(curLocal, srvNorm, { preferLocal: true });
+              } else if (baseVersion === 0 && srvVer > 0) {
+                merged = unionMergeUiState(curLocal, srvNorm, { preferLocal: hadLocalExtras });
+              } else {
+                merged = threeWayMergeUiState(uiState.baseData, curLocal, srvNorm);
+              }
+              changed = applyMergedUiState(merged, { rawServerMarks: srv?.data?.vaultMarks });
+              uiState.version = srvVer;
+              uiState.epoch = srvEpoch;
+              uiState.rev = srvRev;
+              uiState.updatedAt = typeof srv?.updatedAt === "string" ? srv.updatedAt : null;
+              uiState.baseData = deepClone(srvNorm);
+              uiState.syncedSig = stableJson(srvNorm);
+              writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+            }
+            if (wentBack && !uiState.wentBackWarned) {
+              uiState.wentBackWarned = true;
+              uiStateEvent("warn", changed, "检测到本地工作区数据库已重置或回退到旧版本，已自动保留并合并当前页面的非敏感配置");
+            } else if (changed) {
+              uiStateEvent("changed", true);
+            }
+            initial = false;
+            const afterSig = stableJson(remoteUiStateCopy(extras));
+            if (afterSig === uiState.syncedSig) {
+              uiState.conflicts = 0;
+              return true;
+            }
+            uiState.conflicts++;
+            if (uiState.conflicts === 1 && attempt === 0) {
+              continue; // immediate first retry
+            }
+            if (uiState.conflicts <= UI_STATE_MAX_CONFLICTS) {
+              const backoff = Math.min(8000, 150 * Math.pow(2, Math.max(0, uiState.conflicts - 2)));
+              uiState.conflictTimer = setTimeout(() => {
+                uiState.conflictTimer = 0;
+                pushUiState().catch(() => {});
+              }, backoff);
+            } else {
+              uiState.lastErr = "ui_state_conflict_limit";
+              uiStateEvent("err", false, "工作区配置同步冲突次数过多，将在下次修改时重试");
+            }
+            return false;
+          }
+          if (e?.status === 404 || e?.status === 405) {
+            uiState.state = "unavailable";
+            return false;
+          }
+          if (e?.status === 400 && e?.data?.code === "ui_state_secret_rejected") {
+            uiState.lastErr = "ui_state_secret_rejected";
+            uiStateEvent("err", false, "同步已拦截敏感字段（密码/密钥仅保存在加密存储中）");
+            return false;
+          }
+          if (e?.status === 413) {
+            uiState.lastErr = "ui_state_too_large";
+            uiStateEvent("warn", false, "工作区非敏感配置超过 4 MiB 同步上限，仅保存在当前浏览器");
+            return false;
+          }
+          uiState.lastErr = String(e?.data?.code || e?.message || "sync_error");
+          return false;
+        }
+      }
+      return false;
+    } finally {
+      uiState.busy = false;
+      if (uiState.pending && uiState.state === "ready" && !uiState.conflictTimer) {
+        uiState.pending = false;
+        scheduleUiStateSync(UI_STATE_DEBOUNCE_MS);
+      }
+    }
+  }
+
+  async function pullUiStateUpdate() {
+    if (!engineCap("uiState") || uiState.state !== "ready" || uiState.busy) return false;
+    if (uiState.pullPromise) return uiState.pullPromise;
+    uiState.pullPromise = (async () => {
+      try {
+        const srv = await apiFetch("/api/ui-state");
+        if (!srv || typeof srv !== "object" || Array.isArray(srv)) return false;
+        const srvVer = Number(srv.version) || 0;
+        const srvEpoch = typeof srv.epoch === "string" && srv.epoch ? srv.epoch : null;
+        const srvRev = typeof srv.rev === "string" && HEX_32_RE.test(srv.rev) ? srv.rev : null;
+        if (srvVer === uiState.version && srvRev === uiState.rev && srvEpoch === uiState.epoch) return false;
+        const curLocal = remoteUiStateCopy(extras);
+        const wentBack = Boolean(
+          (uiState.epoch && srvEpoch && uiState.epoch !== srvEpoch) ||
+          (uiState.version > 0 && srvVer < uiState.version)
+        );
+        if (srvVer === 0) {
+          if (wentBack) {
+            uiState.version = 0;
+            uiState.epoch = null;
+            uiState.rev = null;
+            uiState.updatedAt = null;
+            uiState.baseData = {};
+            uiState.syncedSig = "";
+            writeUiStateMeta(null, 0, null);
+            if (!uiState.wentBackWarned) {
+              uiState.wentBackWarned = true;
+              uiStateEvent("warn", false, "检测到本地工作区数据库已重置，已自动保留并重新同步当前页面的非敏感配置");
+            }
+            scheduleUiStateSync(0);
+          }
+          return false;
+        }
+        const srvNorm = normalizeServerUiState(srv.data, curLocal.quickPrefs?.pwSlot);
+        const merged = wentBack
+          ? unionMergeUiState(curLocal, srvNorm, { preferLocal: true })
+          : threeWayMergeUiState(uiState.baseData, curLocal, srvNorm);
+        const changed = applyMergedUiState(merged, { rawServerMarks: srv.data?.vaultMarks });
+        uiState.version = srvVer;
+        uiState.epoch = srvEpoch;
+        uiState.rev = srvRev;
+        uiState.updatedAt = typeof srv.updatedAt === "string" ? srv.updatedAt : null;
+        uiState.baseData = deepClone(srvNorm);
+        uiState.syncedSig = stableJson(srvNorm);
+        writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+        if (wentBack && !uiState.wentBackWarned) {
+          uiState.wentBackWarned = true;
+          uiStateEvent("warn", changed, "检测到本地工作区数据库已重置或回退到旧版本，已自动保留并合并当前页面的非敏感配置");
+        } else if (changed) {
+          uiStateEvent("changed", true);
+        }
+        if (stableJson(remoteUiStateCopy(extras)) !== uiState.syncedSig) {
+          scheduleUiStateSync(wentBack ? 0 : UI_STATE_DEBOUNCE_MS);
+        }
+        return changed;
+      } catch {
+        return false;
+      } finally {
+        uiState.pullPromise = null;
+      }
+    })();
+    return uiState.pullPromise;
+  }
+
+  function initUiState() {
+    if (!engineCap("uiState")) return Promise.resolve(uiState.state);
+    if (uiState.loadPromise) return uiState.loadPromise;
+    uiState.state = "loading";
+    uiState.loadPromise = (async () => {
+      let res;
+      try {
+        res = await apiFetch("/api/ui-state");
+      } catch (e) {
+        if (e?.status === 404 || e?.status === 405) {
+          uiState.state = "unavailable";
+        } else {
+          uiState.state = "error";
+          uiState.lastErr = String(e?.data?.code || e?.message || "load_error");
+        }
+        return uiState.state;
+      }
+      if (!res || typeof res !== "object" || Array.isArray(res)) {
+        uiState.state = "error";
+        uiState.lastErr = "invalid_response";
+        return uiState.state;
+      }
+      const srvVer = Number(res.version) || 0;
+      const srvEpoch = typeof res.epoch === "string" && res.epoch ? res.epoch : null;
+      const srvRev = typeof res.rev === "string" && HEX_32_RE.test(res.rev) ? res.rev : null;
+      const curLocal = remoteUiStateCopy(extras);
+      const meta = readUiStateMeta();
+
+      if (srvVer === 0) {
+        // Case A: Server empty
+        const editedSinceBoot = stableJson(curLocal) !== stableJson(bootRemoteCopy);
+        const nonDefault = defaultCompareSig(curLocal) !== defaultUiCompareSig;
+        const dbWasReset = Boolean(meta && meta.version > 0);
+        if (hadLocalExtras || hadLegacyLocalKeys || editedSinceBoot || nonDefault || dbWasReset) {
+          uiState.version = 0;
+          uiState.epoch = null;
+          uiState.rev = null;
+          uiState.updatedAt = null;
+          uiState.baseData = {};
+          uiState.syncedSig = "";
+          uiState.state = "ready";
+          await pushUiState({ initial: true });
+          if (dbWasReset && !uiState.wentBackWarned) {
+            uiState.wentBackWarned = true;
+            uiStateEvent("warn", false, "检测到本地工作区数据库已重置，已自动恢复并同步当前页面的非敏感配置");
+          } else {
+            uiStateEvent("ready", false);
+          }
+        } else {
+          // Completely fresh install: stay at version 0 without an unnecessary DB write.
+          uiState.version = 0;
+          uiState.epoch = null;
+          uiState.rev = null;
+          uiState.updatedAt = null;
+          uiState.baseData = deepClone(curLocal);
+          uiState.syncedSig = stableJson(curLocal);
+          uiState.state = "ready";
+          uiStateEvent("ready", false);
+        }
+        return uiState.state;
+      }
+
+      const srvNorm = normalizeServerUiState(res.data, curLocal.quickPrefs?.pwSlot);
+      const srvSig = stableJson(srvNorm);
+
+      if (!hadLocalExtras) {
+        // Case B: Server populated, fresh browser / cleared cache
+        const merged = threeWayMergeUiState(bootRemoteCopy, curLocal, srvNorm);
+        const changed = applyMergedUiState(merged, { rawServerMarks: res.data?.vaultMarks });
+        uiState.version = srvVer;
+        uiState.epoch = srvEpoch;
+        uiState.rev = srvRev;
+        uiState.updatedAt = typeof res.updatedAt === "string" ? res.updatedAt : null;
+        uiState.baseData = deepClone(srvNorm);
+        uiState.syncedSig = srvSig;
+        uiState.state = "ready";
+        writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+        if (stableJson(remoteUiStateCopy(extras)) !== uiState.syncedSig) scheduleUiStateSync(0);
+        uiStateEvent("ready", changed);
+        return uiState.state;
+      }
+
+      if (!meta) {
+        // Case C: Second browser with pre-existing localStorage (non-destructive first-time union merge)
+        const merged = unionMergeUiState(curLocal, srvNorm, { preferLocal: false });
+        const changed = applyMergedUiState(merged, { rawServerMarks: res.data?.vaultMarks });
+        uiState.version = srvVer;
+        uiState.epoch = srvEpoch;
+        uiState.rev = srvRev;
+        uiState.updatedAt = typeof res.updatedAt === "string" ? res.updatedAt : null;
+        uiState.baseData = deepClone(srvNorm);
+        uiState.syncedSig = srvSig;
+        uiState.state = "ready";
+        writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+        if (stableJson(remoteUiStateCopy(extras)) !== uiState.syncedSig) scheduleUiStateSync(0);
+        uiStateEvent("ready", changed);
+        return uiState.state;
+      }
+
+      // Case D: Normal reload with saved meta
+      const wentBack = Boolean(
+        (meta.epoch && srvEpoch && meta.epoch !== srvEpoch) ||
+        srvVer < meta.version
+      );
+      if (wentBack) {
+        const merged = unionMergeUiState(curLocal, srvNorm, { preferLocal: true });
+        const changed = applyMergedUiState(merged, { rawServerMarks: res.data?.vaultMarks });
+        uiState.version = srvVer;
+        uiState.epoch = srvEpoch;
+        uiState.rev = srvRev;
+        uiState.updatedAt = typeof res.updatedAt === "string" ? res.updatedAt : null;
+        uiState.baseData = deepClone(srvNorm);
+        uiState.syncedSig = srvSig;
+        uiState.state = "ready";
+        writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+        scheduleUiStateSync(0);
+        if (!uiState.wentBackWarned) {
+          uiState.wentBackWarned = true;
+          uiStateEvent("warn", changed, "检测到本地工作区数据库已重置或回退到旧版本，已自动保留并合并当前页面的非敏感配置");
+        } else {
+          uiStateEvent("ready", changed);
+        }
+        return uiState.state;
+      }
+
+      // Same epoch and srvVer >= meta.version
+      let merged;
+      if (srvVer === meta.version && (!meta.rev || !srvRev || meta.rev === srvRev)) {
+        // Server unchanged since last sync: keep unsaved local edits (e.g. crash before PUT landed).
+        merged = curLocal;
+        if (Array.isArray(srvNorm.vaultMarks) && srvNorm.vaultMarks.length) {
+          merged = deepClone(curLocal);
+          merged.vaultMarks = Array.from(new Set([...(curLocal.vaultMarks || []), ...srvNorm.vaultMarks])).sort().slice(0, UI_STATE_MAX_MARKS);
+        }
+      } else {
+        // Server advanced while closed: adopt server overlaid with any edits made during async boot.
+        merged = threeWayMergeUiState(bootRemoteCopy, curLocal, srvNorm);
+      }
+      const changed = applyMergedUiState(merged, { rawServerMarks: res.data?.vaultMarks });
+      uiState.version = srvVer;
+      uiState.epoch = srvEpoch;
+      uiState.rev = srvRev;
+      uiState.updatedAt = typeof res.updatedAt === "string" ? res.updatedAt : null;
+      uiState.baseData = deepClone(srvNorm);
+      uiState.syncedSig = srvSig;
+      uiState.state = "ready";
+      writeUiStateMeta(uiState.epoch, uiState.version, uiState.rev);
+      if (stableJson(remoteUiStateCopy(extras)) !== uiState.syncedSig) scheduleUiStateSync(0);
+      uiStateEvent("ready", changed);
+      return uiState.state;
+    })().finally(() => {
+      uiState.loadPromise = null;
+      if (uiState.pending && uiState.state === "ready" && !uiState.busy) {
+        uiState.pending = false;
+        scheduleUiStateSync(UI_STATE_DEBOUNCE_MS);
+      }
+    });
+    return uiState.loadPromise;
+  }
+
+  async function flushUiState() {
+    if (!engineCap("uiState")) return false;
+    if (uiState.loadPromise) await uiState.loadPromise;
+    if (uiState.state === "idle" || uiState.state === "error") await initUiState();
+    if (uiState.state !== "ready") return false;
+    if (uiState.timer) { clearTimeout(uiState.timer); uiState.timer = 0; }
+    return await pushUiState();
+  }
+
+  function getUiStateStatus() {
+    const supported = engineCap("uiState");
+    let dirty = false;
+    if (supported && uiState.state === "ready") {
+      try { dirty = stableJson(remoteUiStateCopy(extras)) !== uiState.syncedSig; } catch {}
+    }
+    return {
+      state: uiState.state,
+      supported,
+      version: uiState.version,
+      epoch: uiState.epoch,
+      rev: uiState.rev,
+      updatedAt: uiState.updatedAt,
+      dirty,
+      busy: uiState.busy,
+      lastErr: uiState.lastErr,
+    };
   }
 
   // The secret of field `field` of item `id` ("qp" slot | "acct" id | "pool" id | "pmeta" window id |
@@ -1738,7 +3078,10 @@
       } catch {}
       ok = false;
     }
-    if (sync) scheduleVaultSync();
+    if (sync) {
+      scheduleVaultSync();
+      scheduleUiStateSync();
+    }
     return ok;
   }
 
@@ -2348,7 +3691,14 @@
       else applySecrets(extras, vault.known);
       adoptEndpointQp();
       noteSeenVault();
-      noteSeenMap(collectSecrets(extras));
+      const loadedSecrets = collectSecrets(extras);
+      noteSeenMap(loadedSecrets);
+      for (const k of Array.from(pendingRemoteMarks)) {
+        if (loadedSecrets.has(k) || vault.cleared.has(k) || vault.prune.has(k)) pendingRemoteMarks.delete(k);
+      }
+      for (const [k, oldV] of Array.from(remotelyRemovedSlots.entries())) {
+        if (!vault.known.has(k) || vault.known.get(k) !== oldV) remotelyRemovedSlots.delete(k);
+      }
       const qs = qpSlotOf(extras);
       vault.qpLostKey = qs && !slotHolds(qs, qs.obj[qs.field]) && vault.marks.has(qs.key) && !vault.known.has(qs.key) ? qs.key : "";
       vault.state = "ready";
@@ -2356,6 +3706,7 @@
       vault.noVault = false;
       await pushVault(); // writes only what differs (the migration, tombstones, changes made meanwhile)
       persistMarks();
+      if (engineCap("uiState") && uiState.state === "ready") scheduleUiStateSync();
       if (wasWarned && vault.state === "ready") {
         vault.warned = false; // a later outage is reported again
         vaultEvent("restored", "加密存储已恢复连接，已载入保存的密码和 2FA 密钥");
@@ -2366,16 +3717,33 @@
     return vault.loadPromise;
   }
 
-  // A page closing with an unsaved secret change still sends it (keepalive; no conflict retry).
+  // A page closing with an unsaved secret or non-secret UI state change still sends it (keepalive; no conflict retry).
   window.addEventListener("pagehide", () => {
-    if (vault.state !== "ready" || vault.busy) return;
-    if (secretsSig(collectSecrets(extras)) === vault.syncedSig) return;
-    try {
-      const { next } = nextVaultEntries();
-      const headers = { "Content-Type": "application/json" };
-      if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
-      fetch("/api/vault", { method: "PUT", keepalive: true, headers, body: JSON.stringify(vaultPutBody(vault.version, next)) }).catch(() => {});
-    } catch {}
+    if (vault.state === "ready" && !vault.busy && secretsSig(collectSecrets(extras)) !== vault.syncedSig) {
+      try {
+        const { next } = nextVaultEntries();
+        const headers = { "Content-Type": "application/json" };
+        if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
+        fetch("/api/vault", { method: "PUT", keepalive: true, headers, body: JSON.stringify(vaultPutBody(vault.version, next)) }).catch(() => {});
+      } catch {}
+    }
+    if (engineCap("uiState") && uiState.state === "ready" && !uiState.busy) {
+      try {
+        const payload = remoteUiStateCopy(extras);
+        if (stableJson(payload) !== uiState.syncedSig) {
+          const body = JSON.stringify({
+            baseVersion: uiState.version,
+            baseRev: uiState.version === 0 ? null : uiState.rev,
+            data: payload,
+          });
+          if (utf8ByteLen(body) <= UI_STATE_KEEPALIVE_BYTES) {
+            const headers = { "Content-Type": "application/json" };
+            if (API_TOKEN) headers["X-Kameleo-Token"] = API_TOKEN;
+            fetch("/api/ui-state", { method: "PUT", keepalive: true, headers, body }).catch(() => {});
+          }
+        }
+      } catch {}
+    }
   });
 
   // Tabs of one origin share the stored extras, but each keeps its own copy in memory and every save
@@ -2438,7 +3806,17 @@
     };
   }
 
+  let initStarted = false;
   async function init() {
+    initStarted = true;
+    try {
+      await getHealth();
+    } catch {
+      // Offline / unreachable: stay in localStorage-only mode; a later health poll picks up uiState.
+    }
+    if (engineCap("uiState")) {
+      try { await initUiState(); } catch {}
+    }
     initVault();
     return "live";
   }
@@ -2451,8 +3829,24 @@
   // instead (probing /api/tools/refresh-proxy would really call a provider's rotation URL).
   // vaultRev (2.1.5+): the vault answers carry rev / epoch (see noteVaultRev).
   // updater (2.2.0+): modular online updater (/api/update/*) and DELETE /api/kernels/{id}.
-  const ENGINE_CAP_FLAGS = Object.freeze(["profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy", "vaultRev", "updater"]);
-  const engineCaps = { known: false, profileIdSnapshot: false, proxyRefresh: false, profileLastOpenedAt: false, proxyRefreshSystemProxy: false, vaultRev: false, updater: false };
+  // uiState / windowArrange / windowSync (2.3.0+): SQLite non-secret UI state, Win32 window tiling,
+  // and hybrid multi-window input synchronizer.
+  const ENGINE_CAP_FLAGS = Object.freeze([
+    "profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy",
+    "vaultRev", "updater", "uiState", "windowArrange", "windowSync",
+  ]);
+  const engineCaps = {
+    known: false,
+    profileIdSnapshot: false,
+    proxyRefresh: false,
+    profileLastOpenedAt: false,
+    proxyRefreshSystemProxy: false,
+    vaultRev: false,
+    updater: false,
+    uiState: false,
+    windowArrange: false,
+    windowSync: false,
+  };
   async function getHealth() {
     const res = await apiFetch("/api/health");
     // An odd answer (not the health object) keeps what the last good one said.
@@ -2462,6 +3856,16 @@
       // An engine without it (an older build swapped in) never gets a baseRev, and the lineage of
       // what this page holds is unknown from now on.
       if (!engineCaps.vaultRev) forgetVaultRev();
+      if (!engineCaps.uiState) {
+        if (uiState.state !== "idle") resetUiStateForDowngrade();
+      } else if (uiState.state === "ready" && !uiState.busy && !uiState.loadPromise && !uiState.pullPromise) {
+        const sv = Number(res.uiStateVersion);
+        if (Number.isInteger(sv) && sv >= 0 && sv !== uiState.version) {
+          pullUiStateUpdate().catch(() => {});
+        }
+      } else if ((uiState.state === "error" || (initStarted && uiState.state === "idle")) && !uiState.loadPromise) {
+        initUiState().catch(() => {});
+      }
     }
     return res;
   }
@@ -3396,6 +4800,121 @@
     return await apiFetch("/api/update/restart", { method: "POST", json: {} });
   }
 
+  // One-click Win32 window arrangement & focus (engine v2.3.0+, health.windowArrange).
+  async function listMonitors() {
+    return await apiFetch("/api/windows/monitors");
+  }
+  async function listWindows() {
+    return await apiFetch("/api/windows");
+  }
+  async function arrangeWindows(opts = {}) {
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const body = {};
+    if (Array.isArray(o.profileIds)) {
+      body.profileIds = Array.from(new Set(o.profileIds.map(normId).filter(Boolean))).slice(0, 256);
+    }
+    if (typeof o.layout === "string" && VALID_ARRANGE_LAYOUTS.has(o.layout)) body.layout = o.layout;
+    if (hasOwn(o, "cols")) body.cols = o.cols === null || o.cols === "" ? null : clampInt(o.cols, 1, 16, null);
+    if (hasOwn(o, "rows")) body.rows = o.rows === null || o.rows === "" ? null : clampInt(o.rows, 1, 16, null);
+    if (hasOwn(o, "gap")) body.gap = clampInt(o.gap, 0, 64, DEFAULT_SYNC_ARRANGE.gap);
+    if (hasOwn(o, "padding")) body.padding = clampInt(o.padding, 0, 200, DEFAULT_SYNC_ARRANGE.padding);
+    if (hasOwn(o, "monitorIndex")) body.monitorIndex = clampInt(o.monitorIndex, 0, 64, 0);
+    if (o.monitorMode === "active" || o.monitorMode === "index") body.monitorMode = o.monitorMode;
+    if (hasOwn(o, "fillLastRow")) body.fillLastRow = Boolean(o.fillLastRow);
+    if (hasOwn(o, "restoreMinimized")) body.restoreMinimized = Boolean(o.restoreMinimized);
+    if (hasOwn(o, "bringToFront")) body.bringToFront = Boolean(o.bringToFront);
+    if (hasOwn(o, "compensateDwmBorder")) body.compensateDwmBorder = Boolean(o.compensateDwmBorder);
+    if (hasOwn(o, "includeSecondary")) body.includeSecondary = Boolean(o.includeSecondary);
+    if (hasOwn(o, "cascadeOffsetX")) body.cascadeOffsetX = clampInt(o.cascadeOffsetX, 12, 120, 36);
+    if (hasOwn(o, "cascadeOffsetY")) body.cascadeOffsetY = clampInt(o.cascadeOffsetY, 12, 120, 36);
+    return await apiFetch("/api/windows/arrange", { method: "POST", json: body });
+  }
+  async function focusWindow(id) {
+    const cleanId = normId(id);
+    if (!cleanId) throw new Error("缺少窗口 ID");
+    return await apiFetch(`/api/windows/${encodeURIComponent(cleanId)}/focus`, { method: "POST", json: {} });
+  }
+
+  // Multi-window mouse/keyboard/navigation synchronizer (engine v2.3.0+, health.windowSync).
+  async function getSyncStatus(opts = {}) {
+    const fetchOpts = opts && Number(opts.timeoutMs) > 0 ? { timeoutMs: Number(opts.timeoutMs) } : {};
+    return await apiFetch("/api/sync/status", fetchOpts);
+  }
+  async function startSync(opts = {}) {
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const masterId = normId(o.masterId);
+    if (!masterId) throw new Error("请先指定主控窗口");
+    const slaveIds = Array.from(new Set(
+      (Array.isArray(o.slaveIds) ? o.slaveIds : []).map(normId).filter((x) => x && x !== masterId)
+    )).slice(0, 64);
+    const body = { masterId, slaveIds };
+    if (typeof o.captureHooks === "boolean") body.captureHooks = o.captureHooks;
+    if (o.options && typeof o.options === "object") body.options = sanitizeSyncOptions(o.options);
+    return await apiFetch("/api/sync/start", { method: "POST", json: body });
+  }
+  async function stopSync() {
+    return await apiFetch("/api/sync/stop", { method: "POST", json: {} });
+  }
+  async function pauseSync(paused) {
+    const body = paused === undefined ? {} : { paused: Boolean(paused) };
+    return await apiFetch("/api/sync/pause", { method: "POST", json: body });
+  }
+  function sanitizeSyncOptionsPatch(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out = {};
+    for (const bk of ["mouseClick", "mouseMove", "mouseWheel", "keyboard", "navigation"]) {
+      if (hasOwn(raw, bk) && raw[bk] !== undefined) out[bk] = Boolean(raw[bk]);
+    }
+    if (hasOwn(raw, "jitterDelayMs") && raw.jitterDelayMs !== undefined) out.jitterDelayMs = clampInt(raw.jitterDelayMs, 0, 500, DEFAULT_SYNC_OPTIONS.jitterDelayMs);
+    if (hasOwn(raw, "jitterPx") && raw.jitterPx !== undefined) out.jitterPx = clampInt(raw.jitterPx, 0, 12, DEFAULT_SYNC_OPTIONS.jitterPx);
+    if (hasOwn(raw, "moveThrottleMs") && raw.moveThrottleMs !== undefined) out.moveThrottleMs = clampInt(raw.moveThrottleMs, 16, 200, DEFAULT_SYNC_OPTIONS.moveThrottleMs);
+    return out;
+  }
+  async function updateSyncOptions(patch = {}) {
+    const p = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+    const body = {};
+    if (p.options && typeof p.options === "object") body.options = sanitizeSyncOptionsPatch(p.options);
+    if (Array.isArray(p.slaveIds)) {
+      body.slaveIds = Array.from(new Set(p.slaveIds.map(normId).filter(Boolean))).slice(0, 64);
+    }
+    return await apiFetch("/api/sync/options", { method: "PATCH", json: body });
+  }
+  async function dispatchSyncEvent(ev = {}) {
+    const body = ev && typeof ev === "object" && !Array.isArray(ev) ? ev : {};
+    return await apiFetch("/api/sync/dispatch", { method: "POST", json: body });
+  }
+  const SYNC_BROADCAST_MAX_PROFILES = 65; // MAX_SLAVES (64) + master (1)
+  async function broadcastSyncText(opts = {}) {
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const body = { text: typeof o.text === "string" ? o.text : String(o.text ?? "") };
+    if (Array.isArray(o.profileIds)) {
+      body.profileIds = Array.from(new Set(o.profileIds.map(normId).filter(Boolean))).slice(0, SYNC_BROADCAST_MAX_PROFILES);
+    }
+    if (typeof o.includeMaster === "boolean") body.includeMaster = o.includeMaster;
+    return await apiFetch("/api/sync/text", { method: "POST", json: body });
+  }
+  async function broadcastSyncNavigate(opts = {}) {
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const body = { url: String(o.url ?? "").trim() };
+    if (Array.isArray(o.profileIds)) {
+      body.profileIds = Array.from(new Set(o.profileIds.map(normId).filter(Boolean))).slice(0, SYNC_BROADCAST_MAX_PROFILES);
+    }
+    if (typeof o.includeMaster === "boolean") body.includeMaster = o.includeMaster;
+    return await apiFetch("/api/sync/navigate", { method: "POST", json: body });
+  }
+  async function broadcastSyncTab(opts = {}) {
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const body = { action: String(o.action ?? "").trim() };
+    if (typeof o.url === "string" && o.url.trim()) body.url = o.url.trim();
+    if (hasOwn(o, "index") && o.index !== null && o.index !== undefined) body.index = clampInt(o.index, 0, 512, 0);
+    if (typeof o.ignoreCache === "boolean") body.ignoreCache = o.ignoreCache;
+    if (Array.isArray(o.profileIds)) {
+      body.profileIds = Array.from(new Set(o.profileIds.map(normId).filter(Boolean))).slice(0, SYNC_BROADCAST_MAX_PROFILES);
+    }
+    if (typeof o.includeMaster === "boolean") body.includeMaster = o.includeMaster;
+    return await apiFetch("/api/sync/tab", { method: "POST", json: body });
+  }
+
   function cacheProxyGeo(profileId, geo) {
     if (!extras.proxyGeoCache || typeof extras.proxyGeoCache !== "object") {
       extras.proxyGeoCache = Object.create(null);
@@ -3463,6 +4982,23 @@
     getVaultState,
     initVault,
     ensureVault,
+    getUiStateStatus,
+    initUiState,
+    flushUiState,
+    remoteUiStateCopy,
+    listMonitors,
+    listWindows,
+    arrangeWindows,
+    focusWindow,
+    getSyncStatus,
+    startSync,
+    stopSync,
+    pauseSync,
+    updateSyncOptions,
+    dispatchSyncEvent,
+    broadcastSyncText,
+    broadcastSyncNavigate,
+    broadcastSyncTab,
     pruneOrphanWindowSecrets,
     secretPending,
     quickProxyPending,
