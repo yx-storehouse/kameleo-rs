@@ -7283,10 +7283,16 @@ const token = process.env.KAMELEO_API_TOKEN || "";
 const profileId = process.env.KAMELEO_PROFILE_ID;
 const wsUrl = process.env.KAMELEO_CDP_WS_URL;
 
-console.log("Profile:", profileId, "Protocol:", process.env.KAMELEO_PROTOCOL, "WS:", wsUrl);
-const headers = token ? { "X-Kameleo-Token": token } : {};
-const resp = await fetch(\`\${base}/cdp/\${profileId}/json/version\`, { headers });
-console.log("Version:", await resp.json());
+(async () => {
+  console.log("Profile:", profileId, "Protocol:", process.env.KAMELEO_PROTOCOL, "WS:", wsUrl);
+  const headers = token ? { "X-Kameleo-Token": token } : {};
+  const resp = await fetch(\`\${base}/cdp/\${profileId}/json/version\`, { headers });
+  if (!resp.ok) throw new Error(\`HTTP \${resp.status}\`);
+  console.log("Version:", await resp.json());
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
 `,
   });
 
