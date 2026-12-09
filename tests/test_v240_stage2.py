@@ -580,7 +580,7 @@ def main() -> int:
             "health-v240-flags",
             c == 200
             and isinstance(health, dict)
-            and health.get("version") == "2.4.0"
+            and health.get("version") == "2.4.1"
             and health.get("debugPipe") is (os.name == "nt")
             and health.get("defaultDebugTransport") == ("pipe" if os.name == "nt" else "port")
             and health.get("pwBridge") is True
@@ -1022,6 +1022,64 @@ with ks.StealthCdpSession.from_env() as s:
                 f"state={ndone.get('state')}, logs={njoined!r}",
             )
             http_json(base_main, "DELETE", f"/api/scripts/{nsid}", token=tok_main)
+
+            # Verify UI SCRIPT_STARTER_CODE.node runs cleanly as CommonJS (Node 18/20 compat:
+            # --no-experimental-detect-module forbids bare top-level await in script.js).
+            node_starter_extract = (
+                "const fs = require('fs');\n"
+                "const src = fs.readFileSync(process.argv[1], 'utf8');\n"
+                "const m = src.match(/const SCRIPT_STARTER_CODE = Object\\.freeze\\(\\{[\\s\\S]*?node:\\s*(`(?:\\\\.|[^`\\\\])*`)/);\n"
+                "if (!m) process.exit(2);\n"
+                "process.stdout.write(eval(m[1]));\n"
+            )
+            ext_r = subprocess.run(
+                ["node", "-e", node_starter_extract, str(ROOT / "ui" / "app.js")],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=NO_WINDOW,
+            )
+            starter_dir = make_temp_dir("km_v240_nodestarter_")
+            starter_js = starter_dir / "script.js"
+            starter_js.write_text(ext_r.stdout, encoding="utf-8", newline="\n")
+            starter_env = os.environ.copy()
+            starter_env.update(
+                {
+                    "KAMELEO_BASE_URL": base_main,
+                    "KAMELEO_API_TOKEN": tok_main,
+                    "KAMELEO_PROFILE_ID": cid,
+                    "KAMELEO_CDP_WS_URL": f"ws://127.0.0.1:{port_main}/cdp/{cid}",
+                    "KAMELEO_PROTOCOL": "cdp",
+                }
+            )
+            chk_r = subprocess.run(
+                ["node", "--no-experimental-detect-module", "--check", str(starter_js)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=NO_WINDOW,
+            )
+            run_r = subprocess.run(
+                ["node", "--no-experimental-detect-module", str(starter_js)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=starter_env,
+                timeout=15,
+                creationflags=NO_WINDOW,
+            )
+            check(
+                "scripts-node-starter-cjs-compat",
+                ext_r.returncode == 0
+                and "(async () => {" in ext_r.stdout
+                and chk_r.returncode == 0
+                and run_r.returncode == 0
+                and "Version:" in run_r.stdout
+                and "webSocketDebuggerUrl" in run_r.stdout,
+                f"ext={ext_r.returncode}, chk={chk_r.returncode} {chk_r.stderr[:120]!r}, run={run_r.returncode} {run_r.stdout[:120]!r} {run_r.stderr[:120]!r}",
+            )
         else:
             print("  [INFO] Node runtime not present on host; skipping live Node check")
 
@@ -1141,7 +1199,7 @@ with ks.StealthCdpSession.from_env() as s:
         stop_engine_proc(proc_main, base_main, tok_main)
         proc_main = None
 
-        strict_token = f"kmtok_v240_{uuid.uuid4().hex}+special/val!()="
+        strict_token = f"kmtok_v240_{uuid.uuid4().hex}+special/val~*!()[];="
         data_jf = make_temp_dir("km_v240_jf_")
         proc_jf, base_jf, port_jf, _ = start_engine_proc(
             engine_exe, data_jf, env_extra={"KAMELEO_API_TOKEN": strict_token}
@@ -1243,21 +1301,31 @@ with ks.StealthCdpSession.from_env() as s:
                     replayed_pages >= 1 and t2_before == "JF-Ping" and val2 == "ok-stage2",
                     f"pages={replayed_pages}, title={t2_before!r}, body={val2!r}",
                 )
-                # Also verify non-alphanumeric (+, /, =) URL-encoded & chunk-split token redaction
-                # in Script Runner against a running Junglefox pipe profile!
+                # Also verify non-alphanumeric (+, /, =, ~, *, !, (), [], ;) URL-encoded & chunk-split
+                # token redaction (RFC 3986, urllib.parse.quote, encodeURIComponent, WHATWG URLSearchParams,
+                # and JS encodeURI) in Script Runner against a running Junglefox pipe profile!
                 enc_script_code = (
-                    "import os, sys, time, urllib.parse\n"
+                    "import os, re, sys, time, urllib.parse\n"
                     "t = os.environ['KAMELEO_API_TOKEN']\n"
                     "e_up = urllib.parse.quote(t, safe='')\n"
                     "e_slash = urllib.parse.quote(t)\n"
                     "e_js = urllib.parse.quote(t, safe=\"!'()*\")\n"
+                    "e_form_up = urllib.parse.quote_plus(t, safe='*').replace('~', '%7E')\n"
+                    "e_form_lo = re.sub(r'%[0-9A-F]{2}', lambda m: m.group(0).lower(), e_form_up)\n"
+                    "e_uri = urllib.parse.quote(t, safe=\";,/?:@&=+$#!'()*~-._\")\n"
                     "h = len(e_up) // 2\n"
+                    "hf = len(e_form_up) // 2\n"
                     "sys.stdout.write('RAW=' + t + '\\n')\n"
                     "sys.stdout.write('ENC_SPLIT=' + e_up[:h]); sys.stdout.flush()\n"
                     "time.sleep(0.06)\n"
                     "sys.stdout.write(e_up[h:] + '=END\\n'); sys.stdout.flush()\n"
+                    "sys.stdout.write('FORM_SPLIT=' + e_form_up[:hf]); sys.stdout.flush()\n"
+                    "time.sleep(0.06)\n"
+                    "sys.stdout.write(e_form_up[hf:] + '=FEND\\n'); sys.stdout.flush()\n"
                     "print('ENC_SLASH=' + e_slash, flush=True)\n"
                     "print('ENC_JS=' + e_js, flush=True)\n"
+                    "print('ENC_FORM_LO=' + e_form_lo, flush=True)\n"
+                    "print('ENC_URI=' + e_uri, flush=True)\n"
                     "print('JF_PROTO=' + os.environ.get('KAMELEO_PROTOCOL', ''), flush=True)\n"
                     "print('JF_TRANS=' + os.environ.get('KAMELEO_DEBUG_TRANSPORT', ''), flush=True)\n"
                 )
@@ -1274,24 +1342,55 @@ with ks.StealthCdpSession.from_env() as s:
                 strict_enc = urllib.parse.quote(strict_token, safe="")
                 strict_slash = urllib.parse.quote(strict_token)
                 strict_js = urllib.parse.quote(strict_token, safe="!'()*")
+                strict_form_up = urllib.parse.quote_plus(strict_token, safe="*").replace("~", "%7E")
+                strict_form_lo = re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), strict_form_up)
+                strict_uri = urllib.parse.quote(strict_token, safe=";,/?:@&=+$#!'()*~-._")
                 check(
                     "scripts-urlencoded-chunk-split-redaction",
-                    len({strict_token, strict_enc, strict_slash, strict_js}) == 4
+                    len({strict_token, strict_enc, strict_slash, strict_js, strict_form_up, strict_form_lo, strict_uri}) == 7
                     and jdone.get("state") == "completed"
-                    and strict_token not in jjoined
-                    and strict_enc not in jjoined
-                    and strict_slash not in jjoined
-                    and strict_js not in jjoined
+                    and all(v not in jjoined for v in (strict_token, strict_enc, strict_slash, strict_js, strict_form_up, strict_form_lo, strict_uri))
                     and "RAW=[REDACTED_TOKEN]" in jjoined
                     and "ENC_SPLIT=[REDACTED_TOKEN]=END" in jjoined
+                    and "FORM_SPLIT=[REDACTED_TOKEN]=FEND" in jjoined
                     and "ENC_SLASH=[REDACTED_TOKEN]" in jjoined
                     and "ENC_JS=[REDACTED_TOKEN]" in jjoined
+                    and "ENC_FORM_LO=[REDACTED_TOKEN]" in jjoined
+                    and "ENC_URI=[REDACTED_TOKEN]" in jjoined
                     and "JF_PROTO=juggler" in jjoined
                     and "JF_TRANS=pipe" in jjoined
                     and not (data_jf / ".script_tmp" / jrun["id"]).exists(),
                     f"state={jdone.get('state')}, logs={jjoined!r}",
                 )
                 http_json(base_jf, "DELETE", f"/api/scripts/{jsc['id']}", token=strict_token)
+
+                if node_ok:
+                    js_enc_code = (
+                        "const t = process.env.KAMELEO_API_TOKEN;\n"
+                        "console.log('USP=' + new URLSearchParams({ token: t }).toString());\n"
+                        "console.log('EURI=' + encodeURI(t));\n"
+                        "console.log('EUIC=' + encodeURIComponent(t));\n"
+                    )
+                    _, _, jnsc = http_json(
+                        base_jf, "POST", "/api/scripts", token=strict_token,
+                        body={"name": "JfNodeEncRedact", "language": "node", "code": js_enc_code, "timeoutSecs": 20},
+                    )
+                    _, _, jnrun = http_json(
+                        base_jf, "POST", f"/api/scripts/{jnsc['id']}/run", token=strict_token,
+                        body={"profileIds": [jid]},
+                    )
+                    jndone, jnlogs = poll_script_run(base_jf, strict_token, jnrun["id"], timeout=20.0)
+                    jnjoined = "\n".join(str(e.get("text", "")) for e in jnlogs)
+                    check(
+                        "scripts-node-urlsearchparams-encodeuri-redaction",
+                        jndone.get("state") == "completed"
+                        and all(v not in jnjoined for v in (strict_token, strict_form_up, strict_uri, strict_js))
+                        and "USP=token=[REDACTED_TOKEN]" in jnjoined
+                        and "EURI=[REDACTED_TOKEN]" in jnjoined
+                        and "EUIC=[REDACTED_TOKEN]" in jnjoined,
+                        f"state={jndone.get('state')}, logs={jnjoined!r}",
+                    )
+                    http_json(base_jf, "DELETE", f"/api/scripts/{jnsc['id']}", token=strict_token)
 
                 # B3a: --pw-bridge --stdio bounded clean exit on Browser.close even while stdin stays open
                 stdio_env = os.environ.copy()
@@ -1376,6 +1475,118 @@ with ks.StealthCdpSession.from_env() as s:
                 and strict_token not in combined_err
                 and urllib.parse.quote(strict_token, safe="") not in combined_err,
                 f"rc_rem={r_rem.returncode}, rc_tok={r_rawtok.returncode}, err={combined_err[:300]!r}",
+            )
+            # --pw-bridge rejects ?token= (and case/percent-encoded variants) in CLI URL with redacted error
+            qtok_results = {}
+            qtok_err_all = ""
+            qtok_val = urllib.parse.quote(strict_token, safe="")
+            for qlabel, qurl in (
+                ("token", f"ws://127.0.0.1:{port_jf}/playwright/abc?token={qtok_val}"),
+                ("upper", f"ws://127.0.0.1:{port_jf}/playwright/abc?x=1&TOKEN={qtok_val}"),
+                ("pct", f"ws://127.0.0.1:{port_jf}/playwright/abc?%74oken={qtok_val}"),
+                ("access-hyphen", f"ws://127.0.0.1:{port_jf}/playwright/abc?access-token={qtok_val}"),
+                ("x-kameleo", f"ws://127.0.0.1:{port_jf}/playwright/abc?x-kameleo-token={qtok_val}"),
+            ):
+                rq = subprocess.run(
+                    [str(engine_exe), "--pw-bridge", qurl, "--stdio"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=NO_WINDOW,
+                )
+                qout = rq.stdout + rq.stderr
+                qtok_err_all += qout
+                qtok_results[qlabel] = (rq.returncode, "?[REDACTED]" in qout)
+            # Duplicate target URL where first URL carried ?token= must also be rejected without leak.
+            rdup = subprocess.run(
+                [
+                    str(engine_exe),
+                    "--pw-bridge",
+                    f"ws://127.0.0.1:{port_jf}/playwright/abc?token={qtok_val}",
+                    "--target",
+                    f"ws://127.0.0.1:{port_jf}/playwright/abc",
+                    "--stdio",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=NO_WINDOW,
+            )
+            dup_out = rdup.stdout + rdup.stderr
+            qtok_err_all += dup_out
+            qtok_results["dup-url"] = (rdup.returncode, "?[REDACTED]" in dup_out)
+            # Fallback redaction on unparseable URL with `@` in userinfo must not leak password.
+            rbad_at = subprocess.run(
+                [
+                    str(engine_exe),
+                    "--pw-bridge",
+                    f"ws://alice@corp:{strict_token}@127.0.0.1:99999/playwright/abc",
+                    "--stdio",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=NO_WINDOW,
+            )
+            bad_at_out = rbad_at.stdout + rbad_at.stderr
+            qtok_err_all += bad_at_out
+            qtok_results["double-at"] = (rbad_at.returncode, strict_token not in bad_at_out)
+            check(
+                "pw-bridge-rejects-query-token-no-leak",
+                all(rc != 0 and has_red for rc, has_red in qtok_results.values())
+                and strict_token not in qtok_err_all
+                and qtok_val not in qtok_err_all,
+                f"res={qtok_results}, err={qtok_err_all[:300]!r}",
+            )
+            # --pw-bridge wss:// attempts real rustls TLS handshake (never "TLS support not compiled in")
+            plain_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            plain_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            plain_srv.bind(("127.0.0.1", 0))
+            plain_srv.listen(2)
+            plain_port = plain_srv.getsockname()[1]
+
+            def _serve_plain_once() -> None:
+                try:
+                    plain_srv.settimeout(5.0)
+                    c, _ = plain_srv.accept()
+                    with c:
+                        c.settimeout(2.0)
+                        try:
+                            c.recv(512)
+                        except OSError:
+                            pass
+                        c.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
+
+            t_plain = threading.Thread(target=_serve_plain_once, daemon=True)
+            t_plain.start()
+            try:
+                wss_env = os.environ.copy()
+                wss_env["KAMELEO_API_TOKEN"] = strict_token
+                rwss = subprocess.run(
+                    [str(engine_exe), "--pw-bridge", f"wss://127.0.0.1:{plain_port}/playwright/abc", "--stdio"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=wss_env,
+                    timeout=10,
+                    creationflags=NO_WINDOW,
+                )
+                wss_err = rwss.stdout + rwss.stderr
+            finally:
+                plain_srv.close()
+                t_plain.join(timeout=2.0)
+            check(
+                "pw-bridge-wss-tls-compiled-in",
+                rwss.returncode != 0
+                and "tls handshake failed" in wss_err.lower()
+                and "not compiled in" not in wss_err.lower()
+                and strict_token not in wss_err,
+                f"rc={rwss.returncode}, err={wss_err[:300]!r}",
             )
             # B3b: --token-file rejects UNC, device, NT namespace, and directory paths
             bad_tf_rcs = {}

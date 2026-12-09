@@ -29,6 +29,12 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+# Reuse the exact rustls/tokio-rustls/webpki-roots crates reqwest already builds (`wss://` in pw_bridge.rs):
+# zero new crates downloaded or compiled (tokio-tungstenite 0.26's built-in feature expects webpki-roots 0.26).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true

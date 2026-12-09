@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 __all__ = [
     "__version__",
@@ -921,6 +921,7 @@ class StealthCdpSession:
         self._next_id = 1
         self._events: deque[dict[str, Any]] = deque(maxlen=2048)
         self._main_frame_id: str | None = None
+        self._last_loader_id: str | None = None
         self._isolated_contexts: dict[str, int] = {}
         self._mouse_x = 0.0
         self._mouse_y = 0.0
@@ -1005,6 +1006,7 @@ class StealthCdpSession:
     def close(self) -> None:
         self._isolated_contexts.clear()
         self._main_frame_id = None
+        self._last_loader_id = None
         if self._owns_ws:
             self.ws.close()
 
@@ -1029,6 +1031,9 @@ class StealthCdpSession:
                 self._isolated_contexts.clear()
                 if isinstance(fid, str) and fid:
                     self._main_frame_id = fid
+                lid = frame.get("loaderId")
+                if isinstance(lid, str) and lid:
+                    self._last_loader_id = lid
             elif isinstance(fid, str):
                 self._isolated_contexts.pop(fid, None)
         elif method in ("Page.documentOpened", "Page.frameDetached"):
@@ -1038,6 +1043,7 @@ class StealthCdpSession:
         elif method == "Target.detachedFromTarget":
             if params.get("sessionId") == self.session_id:
                 self.session_id = None
+                self._last_loader_id = None
                 self.invalidate_isolated_world()
 
     def send(
@@ -1168,29 +1174,49 @@ class StealthCdpSession:
             raise KameleoError("Target.attachToTarget did not return a sessionId")
         self.target_id = chosen
         self.session_id = sid
+        self._last_loader_id = None
         self.invalidate_isolated_world()
         return sid
 
-    def get_main_frame_id(self, *, refresh: bool = False) -> str:
+    def get_main_frame_id(
+        self, *, refresh: bool = False, timeout: float | None = None
+    ) -> str:
         if not refresh and self._main_frame_id:
             return self._main_frame_id
-        tree = self.send("Page.getFrameTree")
+        tree = self.send("Page.getFrameTree", timeout=timeout)
         frame = (tree.get("frameTree") or {}).get("frame") or {}
         fid = frame.get("id")
         if not isinstance(fid, str) or not fid:
             raise KameleoError("Page.getFrameTree returned no main frame id")
         self._main_frame_id = fid
+        lid = frame.get("loaderId")
+        if isinstance(lid, str) and lid:
+            self._last_loader_id = lid
         return fid
 
     def ensure_isolated_world(
-        self, frame_id: str | None = None, *, refresh: bool = False
+        self,
+        frame_id: str | None = None,
+        *,
+        refresh: bool = False,
+        timeout: float | None = None,
     ) -> int:
         """Return (or create) an isolated V8 executionContextId for ``frame_id``.
 
         Uses Chromium's exact historical parameter spelling
         ``grantUniveralAccess=True`` (without the ``s``).
         """
-        fid = frame_id or self.get_main_frame_id(refresh=refresh)
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+        def _rem() -> float | None:
+            if deadline is None:
+                return None
+            r = deadline - time.monotonic()
+            if r <= 0:
+                raise TimeoutError("Timed out creating isolated execution world")
+            return r
+
+        fid = frame_id or self.get_main_frame_id(refresh=refresh, timeout=_rem())
         if not refresh and fid in self._isolated_contexts:
             return self._isolated_contexts[fid]
         res = self.send(
@@ -1200,6 +1226,7 @@ class StealthCdpSession:
                 "worldName": self.world_name,
                 "grantUniveralAccess": True,
             },
+            timeout=_rem(),
         )
         ctx_id = res.get("executionContextId")
         if not isinstance(ctx_id, int):
@@ -1217,8 +1244,20 @@ class StealthCdpSession:
         timeout: float | None = None,
     ) -> Any:
         """Evaluate ``expression`` inside an isolated world (zero ``Runtime.enable``)."""
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+        def _rem() -> float | None:
+            if deadline is None:
+                return None
+            r = deadline - time.monotonic()
+            if r <= 0:
+                raise TimeoutError("Timed out evaluating isolated expression")
+            return r
+
         for attempt in range(2):
-            ctx_id = self.ensure_isolated_world(frame_id=frame_id, refresh=(attempt > 0))
+            ctx_id = self.ensure_isolated_world(
+                frame_id=frame_id, refresh=(attempt > 0), timeout=_rem()
+            )
             try:
                 res = self.send(
                     "Runtime.evaluate",
@@ -1228,7 +1267,7 @@ class StealthCdpSession:
                         "awaitPromise": bool(await_promise),
                         "returnByValue": bool(return_by_value),
                     },
-                    timeout=timeout,
+                    timeout=_rem(),
                 )
             except CdpError as exc:
                 if attempt == 0 and _is_stale_context_error(exc):
@@ -1256,8 +1295,20 @@ class StealthCdpSession:
     ) -> Any:
         """Invoke a JS function declaration in the isolated world with safe JSON args."""
         encoded_args = [_encode_call_arg(a) for a in args]
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+        def _rem() -> float | None:
+            if deadline is None:
+                return None
+            r = deadline - time.monotonic()
+            if r <= 0:
+                raise TimeoutError("Timed out invoking isolated function")
+            return r
+
         for attempt in range(2):
-            ctx_id = self.ensure_isolated_world(frame_id=frame_id, refresh=(attempt > 0))
+            ctx_id = self.ensure_isolated_world(
+                frame_id=frame_id, refresh=(attempt > 0), timeout=_rem()
+            )
             object_id: str | None = None
             try:
                 anchor = self.send(
@@ -1267,7 +1318,7 @@ class StealthCdpSession:
                         "contextId": ctx_id,
                         "returnByValue": False,
                     },
-                    timeout=timeout,
+                    timeout=_rem(),
                 )
                 object_id = (anchor.get("result") or {}).get("objectId")
                 if not isinstance(object_id, str) or not object_id:
@@ -1281,7 +1332,7 @@ class StealthCdpSession:
                         "awaitPromise": bool(await_promise),
                         "returnByValue": bool(return_by_value),
                     },
-                    timeout=timeout,
+                    timeout=_rem(),
                 )
             except CdpError as exc:
                 if attempt == 0 and _is_stale_context_error(exc):
@@ -1342,42 +1393,119 @@ class StealthCdpSession:
         """Navigate the attached page target and invalidate cached isolated worlds."""
         deadline = time.monotonic() + float(timeout)
         self.invalidate_isolated_world()
-        res = self.send("Page.navigate", {"url": url}, timeout=timeout)
+
+        prev_loader: str | None = self._last_loader_id
+        if wait_load:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}")
+            try:
+                pre_tree = self.send("Page.getFrameTree", timeout=rem)
+                pre_frame = (pre_tree.get("frameTree") or {}).get("frame") or {}
+                raw_prev = pre_frame.get("loaderId")
+                if isinstance(raw_prev, str) and raw_prev:
+                    prev_loader = raw_prev
+                    self._last_loader_id = raw_prev
+                elif prev_loader is None:
+                    prev_loader = ""
+            except CdpError:
+                # Keep previously observed `_last_loader_id` (or None if never observed).
+                pass
+            except TimeoutError as exc:
+                raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}") from exc
+
+        nav_rem = deadline - time.monotonic()
+        if nav_rem <= 0:
+            raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}")
+        try:
+            res = self.send("Page.navigate", {"url": url}, timeout=nav_rem)
+        except TimeoutError as exc:
+            raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}") from exc
         err_text = res.get("errorText")
         if err_text:
             raise CdpError(None, f"Navigation failed: {err_text}", method="Page.navigate")
 
         target_loader = res.get("loaderId")
+        has_target_loader = isinstance(target_loader, str) and bool(target_loader)
         nav_frame = res.get("frameId")
         if isinstance(nav_frame, str) and nav_frame:
             self._main_frame_id = nav_frame
 
-        if wait_load:
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}")
-                try:
-                    if isinstance(target_loader, str) and target_loader:
-                        tree = self.send("Page.getFrameTree", timeout=min(rem, 5.0))
-                        frame = (tree.get("frameTree") or {}).get("frame") or {}
-                        cur_loader = frame.get("loaderId")
-                        if cur_loader and cur_loader != target_loader:
-                            # Wait for the new document loader to commit.
-                            time.sleep(0.03)
-                            continue
-                    # Always refresh isolated world while waiting for navigation settle.
-                    state = self.eval_isolated(
-                        "document.readyState",
-                        await_promise=False,
-                        timeout=min(rem, 5.0),
-                    )
-                    if state == "complete":
+        if not wait_load:
+            self._last_loader_id = None
+            return res
+
+        committed = not has_target_loader
+        last_loader: str | None = None
+        first_other_loader: str | None = None
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}")
+            try:
+                cur_loader: str | None = None
+                if has_target_loader:
+                    tree = self.send("Page.getFrameTree", timeout=rem)
+                    frame = (tree.get("frameTree") or {}).get("frame") or {}
+                    raw_cur = frame.get("loaderId")
+                    if isinstance(raw_cur, str) and raw_cur:
+                        cur_loader = raw_cur
+                        self._last_loader_id = cur_loader
+                    if not cur_loader:
+                        # Transient empty loaderId during frame/process swap: keep polling.
+                        time.sleep(0.03)
+                        continue
+                    if cur_loader == target_loader:
+                        committed = True
+                    elif prev_loader is not None and cur_loader != prev_loader:
+                        # Client-side redirect (location.replace / <meta refresh>) replaced
+                        # target_loader with a fresh document loader distinct from prev_loader.
+                        committed = True
+                    elif prev_loader is None and not committed:
+                        if first_other_loader is None:
+                            first_other_loader = cur_loader
+                        elif cur_loader != first_other_loader:
+                            committed = True
+                    if not committed:
+                        # Wait for the new document loader to commit.
+                        time.sleep(0.03)
+                        continue
+                    if last_loader is not None and cur_loader != last_loader:
                         self.invalidate_isolated_world()
-                        break
-                except CdpError:
+                    last_loader = cur_loader
+                # Evaluate readiness in isolated world (invalidated on loader transition).
+                rem_eval = deadline - time.monotonic()
+                if rem_eval <= 0:
+                    raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}")
+                state = self.eval_isolated(
+                    "document.readyState",
+                    await_promise=False,
+                    timeout=rem_eval,
+                )
+                if state == "complete":
+                    if has_target_loader and cur_loader:
+                        rem_chk = deadline - time.monotonic()
+                        if rem_chk > 0:
+                            tree2 = self.send("Page.getFrameTree", timeout=rem_chk)
+                            frame2 = (tree2.get("frameTree") or {}).get("frame") or {}
+                            cur_loader2 = frame2.get("loaderId")
+                            if not isinstance(cur_loader2, str) or not cur_loader2:
+                                self.invalidate_isolated_world()
+                                time.sleep(0.03)
+                                continue
+                            self._last_loader_id = cur_loader2
+                            if cur_loader2 != cur_loader:
+                                last_loader = cur_loader2
+                                self.invalidate_isolated_world()
+                                time.sleep(0.03)
+                                continue
                     self.invalidate_isolated_world()
-                time.sleep(0.04)
+                    break
+            except TimeoutError as exc:
+                raise TimeoutError(f"Timed out waiting for page load: {_redact_url(url)}") from exc
+            except CdpError:
+                self.invalidate_isolated_world()
+            time.sleep(0.04)
         return res
 
     def title(self) -> str:

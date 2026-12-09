@@ -340,7 +340,7 @@ class TestSdkPackagingAndPurity(unittest.TestCase):
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            self.assertEqual(mod.__version__, "2.4.0")
+            self.assertEqual(mod.__version__, "2.4.1")
 
             old = os.environ.pop("KAMELEO_ENGINE_EXE", None)
             try:
@@ -666,6 +666,242 @@ class TestMockCdpStealthSession(unittest.TestCase):
         self.assertEqual(len(wheels), 6)
         self.assertAlmostEqual(sum(w["deltaY"] for w in wheels), 360.0, places=2)
         self.assertAlmostEqual(sum(w["deltaX"] for w in wheels), -45.0, places=2)
+
+    def test_navigate_handles_client_side_redirects(self) -> None:
+        """Verify navigate(wait_load=True) handles JS/<meta refresh> loaderId transitions."""
+        scenarios: list[tuple[str, list[str | Exception], str, list[str], int]] = [
+            # (name, getFrameTree sequence [pre, poll1, ...], target_loader, readyState sequence, min_polls)
+            (
+                "slow-commit-waits-past-prev-loader",
+                ["ldr-1", "ldr-1", "ldr-1", "ldr-2", "ldr-2", "ldr-2"],
+                "ldr-2",
+                ["loading", "complete"],
+                5,
+            ),
+            (
+                "redirect-after-target-committed",
+                ["ldr-1", "ldr-2", "ldr-3", "ldr-3", "ldr-3"],
+                "ldr-2",
+                ["interactive", "loading", "complete"],
+                5,
+            ),
+            (
+                "instant-redirect-skips-target-loader",
+                ["ldr-1", "ldr-3", "ldr-3", "ldr-3"],
+                "ldr-2",
+                ["loading", "complete"],
+                4,
+            ),
+            (
+                "mid-eval-loader-swap-retries",
+                ["ldr-1", "ldr-2", "ldr-3", "ldr-3", "ldr-3"],
+                "ldr-2",
+                ["complete", "complete"],
+                5,
+            ),
+            (
+                "pre-tree-error-fallback-detects-transition",
+                [RuntimeError("transient"), "ldr-1", "ldr-3", "ldr-3"],
+                "ldr-2",
+                ["complete"],
+                4,
+            ),
+            (
+                "transient-empty-loader-during-swap-does-not-exit-early",
+                ["ldr-1", "", "ldr-2", "ldr-2", "ldr-2"],
+                "ldr-2",
+                ["loading", "complete"],
+                5,
+            ),
+            (
+                "empty-loader-on-stability-recheck-retries",
+                ["ldr-1", "ldr-2", "", "ldr-3", "ldr-3"],
+                "ldr-2",
+                ["complete", "complete"],
+                5,
+            ),
+        ]
+
+        for name, tree_seq, target_loader, state_seq, min_tree_calls in scenarios:
+            with self.subTest(scenario=name):
+                tree_idx = [0]
+                state_idx = [0]
+                ctx_seq = [100]
+
+                def make_handler(
+                    t_seq: list[str | Exception] = tree_seq,
+                    t_ldr: str = target_loader,
+                    s_seq: list[str] = state_seq,
+                    t_i: list[int] = tree_idx,
+                    s_i: list[int] = state_idx,
+                    c_i: list[int] = ctx_seq,
+                ) -> Callable[[socket.socket, str, dict[str, str]], None]:
+                    def handler(conn: socket.socket, _path: str, _hdrs: dict[str, str]) -> None:
+                        while True:
+                            try:
+                                _fin, op, _m, _mk, payload = _ws_recv_client_frame(conn)
+                            except EOFError:
+                                break
+                            if op == 0x08:
+                                conn.sendall(_ws_build_server_frame(0x08, struct.pack("!H", 1000)))
+                                break
+                            req = json.loads(payload.decode("utf-8"))
+                            resp: dict[str, Any] = {"id": req["id"]}
+                            if req.get("sessionId"):
+                                resp["sessionId"] = req["sessionId"]
+                            m = req["method"]
+                            if m == "Target.getTargets":
+                                resp["result"] = {
+                                    "targetInfos": [
+                                        {"targetId": "page-1", "type": "page", "url": "about:blank"}
+                                    ]
+                                }
+                            elif m == "Target.attachToTarget":
+                                resp["result"] = {"sessionId": "sess-1"}
+                            elif m == "Page.navigate":
+                                resp["result"] = {"frameId": "f-main", "loaderId": t_ldr}
+                            elif m == "Page.getFrameTree":
+                                pos = min(t_i[0], len(t_seq) - 1)
+                                t_i[0] += 1
+                                entry = t_seq[pos]
+                                if isinstance(entry, Exception):
+                                    resp["error"] = {"code": -32000, "message": str(entry)}
+                                else:
+                                    resp["result"] = {
+                                        "frameTree": {"frame": {"id": "f-main", "loaderId": entry}}
+                                    }
+                            elif m == "Page.createIsolatedWorld":
+                                c_i[0] += 1
+                                resp["result"] = {"executionContextId": c_i[0]}
+                            elif m == "Runtime.evaluate":
+                                pos = min(s_i[0], len(s_seq) - 1)
+                                s_i[0] += 1
+                                resp["result"] = {
+                                    "result": {"type": "string", "value": s_seq[pos]}
+                                }
+                            else:
+                                resp["error"] = {"code": -32601, "message": f"unexpected {m}"}
+                            conn.sendall(
+                                _ws_build_server_frame(0x01, json.dumps(resp).encode("utf-8"), fin=True)
+                            )
+
+                    return handler
+
+                with _OneShotWsServer(make_handler()) as srv:
+                    with ks.StealthCdpSession.connect(srv.url, timeout=5.0) as cdp:
+                        out = cdp.navigate("https://example.test/start", wait_load=True, timeout=3.0)
+                        self.assertEqual(out.get("loaderId"), target_loader)
+                self.assertIsNone(srv.error)
+                self.assertGreaterEqual(tree_idx[0], min_tree_calls)
+                self.assertEqual(state_idx[0], len(state_seq))
+
+        # Regression: pre_tree error after a prior navigation still uses cached `_last_loader_id`
+        # so an instant redirect (skipping target_loader before poll 1) commits instead of timing out.
+        seq_tree: list[str | Exception] = [
+            "ldr-0", "ldr-1", "ldr-1",  # 1st navigate: completes on ldr-1
+            RuntimeError("transient"), "ldr-3", "ldr-3",  # 2nd navigate: pre_tree fails, already on ldr-3
+        ]
+        seq_nav = ["ldr-1", "ldr-2"]
+        t_pos, n_pos, c_pos = [0], [0], [200]
+
+        def cached_prev_handler(conn: socket.socket, _path: str, _hdrs: dict[str, str]) -> None:
+            while True:
+                try:
+                    _fin, op, _m, _mk, payload = _ws_recv_client_frame(conn)
+                except EOFError:
+                    break
+                if op == 0x08:
+                    conn.sendall(_ws_build_server_frame(0x08, struct.pack("!H", 1000)))
+                    break
+                req = json.loads(payload.decode("utf-8"))
+                resp: dict[str, Any] = {"id": req["id"]}
+                if req.get("sessionId"):
+                    resp["sessionId"] = req["sessionId"]
+                m = req["method"]
+                if m == "Target.getTargets":
+                    resp["result"] = {
+                        "targetInfos": [{"targetId": "page-1", "type": "page", "url": "about:blank"}]
+                    }
+                elif m == "Target.attachToTarget":
+                    resp["result"] = {"sessionId": "sess-1"}
+                elif m == "Page.navigate":
+                    idx = min(n_pos[0], len(seq_nav) - 1)
+                    n_pos[0] += 1
+                    resp["result"] = {"frameId": "f-main", "loaderId": seq_nav[idx]}
+                elif m == "Page.getFrameTree":
+                    idx = min(t_pos[0], len(seq_tree) - 1)
+                    t_pos[0] += 1
+                    ent = seq_tree[idx]
+                    if isinstance(ent, Exception):
+                        resp["error"] = {"code": -32000, "message": str(ent)}
+                    else:
+                        resp["result"] = {"frameTree": {"frame": {"id": "f-main", "loaderId": ent}}}
+                elif m == "Page.createIsolatedWorld":
+                    c_pos[0] += 1
+                    resp["result"] = {"executionContextId": c_pos[0]}
+                elif m == "Runtime.evaluate":
+                    resp["result"] = {"result": {"type": "string", "value": "complete"}}
+                conn.sendall(
+                    _ws_build_server_frame(0x01, json.dumps(resp).encode("utf-8"), fin=True)
+                )
+
+        with _OneShotWsServer(cached_prev_handler) as srv:
+            with ks.StealthCdpSession.connect(srv.url, timeout=5.0) as cdp:
+                cdp.navigate("https://example.test/one", wait_load=True, timeout=2.0)
+                cdp.navigate("https://example.test/two", wait_load=True, timeout=2.0)
+        self.assertIsNone(srv.error)
+
+        # Regression: navigate(timeout=...) must propagate timeout into Page.createIsolatedWorld.
+        stop_iso = threading.Event()
+
+        def slow_iso_handler(conn: socket.socket, _path: str, _hdrs: dict[str, str]) -> None:
+            while not stop_iso.is_set():
+                try:
+                    _fin, op, _m, _mk, payload = _ws_recv_client_frame(conn)
+                except (EOFError, OSError):
+                    break
+                if op == 0x08:
+                    try:
+                        conn.sendall(_ws_build_server_frame(0x08, struct.pack("!H", 1000)))
+                    except OSError:
+                        pass
+                    break
+                req = json.loads(payload.decode("utf-8"))
+                resp: dict[str, Any] = {"id": req["id"]}
+                if req.get("sessionId"):
+                    resp["sessionId"] = req["sessionId"]
+                m = req["method"]
+                if m == "Target.getTargets":
+                    resp["result"] = {
+                        "targetInfos": [{"targetId": "page-1", "type": "page", "url": "about:blank"}]
+                    }
+                elif m == "Target.attachToTarget":
+                    resp["result"] = {"sessionId": "sess-1"}
+                elif m == "Page.navigate":
+                    resp["result"] = {"frameId": "f-main", "loaderId": "ldr-2"}
+                elif m == "Page.getFrameTree":
+                    resp["result"] = {"frameTree": {"frame": {"id": "f-main", "loaderId": "ldr-2"}}}
+                elif m == "Page.createIsolatedWorld":
+                    stop_iso.wait(2.0)
+                    resp["result"] = {"executionContextId": 99}
+                try:
+                    conn.sendall(
+                        _ws_build_server_frame(0x01, json.dumps(resp).encode("utf-8"), fin=True)
+                    )
+                except OSError:
+                    break
+
+        try:
+            with _OneShotWsServer(slow_iso_handler) as srv:
+                t0 = time.monotonic()
+                with ks.StealthCdpSession.connect(srv.url, timeout=5.0) as cdp:
+                    with self.assertRaises(TimeoutError):
+                        cdp.navigate("https://example.test/slow-iso", wait_load=True, timeout=0.35)
+                elapsed = time.monotonic() - t0
+                stop_iso.set()
+                self.assertLess(elapsed, 1.2, f"navigate ignored timeout in createIsolatedWorld ({elapsed:.2f}s)")
+        finally:
+            stop_iso.set()
 
 
 class TestBezierTrajectory(unittest.TestCase):
@@ -1026,21 +1262,63 @@ class TestLiveChroma158StealthProbe(unittest.TestCase):
 </html>
 """.encode("utf-8")
 
+        redir_js_html = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>JS Redirect</title>"
+            "<script>location.replace('/redir-dest?via=js');</script></head>"
+            "<body><img src='/slow-res'></body></html>"
+        ).encode("utf-8")
+        redir_meta_html = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Meta Redirect</title>"
+            "<meta http-equiv='refresh' content='0;url=/redir-dest?via=meta'></head>"
+            "<body><img src='/slow-res'></body></html>"
+        ).encode("utf-8")
+        redir_dest_html = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Redirect Destination</title></head>"
+            "<body><h1 id='done'>REDIRECT_OK</h1></body></html>"
+        ).encode("utf-8")
+        stop_slow = threading.Event()
+
         class ProbeHandler(BaseHTTPRequestHandler):
             def log_message(self, *_args: Any) -> None:
                 pass
 
             def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(probe_html)))
-                self.end_headers()
-                self.wfile.write(probe_html)
+                if self.path == "/redir-js":
+                    body = redir_js_html
+                elif self.path == "/redir-meta":
+                    body = redir_meta_html
+                elif self.path.startswith("/redir-dest"):
+                    body = redir_dest_html
+                elif self.path == "/slow-res":
+                    # Hold initial page before window `load` so client-side redirect commits mid-load.
+                    stop_slow.wait(timeout=2.5)
+                    body = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/gif")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except OSError:
+                        pass
+                    return
+                else:
+                    body = probe_html
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
 
         http_srv = ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler)
         http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
         http_thread.start()
         page_url = f"http://127.0.0.1:{http_srv.server_port}/probe"
+        redir_js_url = f"http://127.0.0.1:{http_srv.server_port}/redir-js"
+        redir_meta_url = f"http://127.0.0.1:{http_srv.server_port}/redir-meta"
 
         user_data_dir = Path(tempfile.mkdtemp(prefix="kameleo_v240_c158_"))
         job = _Win32KillOnCloseJob()
@@ -1155,6 +1433,22 @@ class TestLiveChroma158StealthProbe(unittest.TestCase):
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertGreater(len(png), 200)
 
+                # Regression: client-side JS location.replace() and <meta refresh> before load,
+                # plus same-document #hash navigation (no loaderId) and about:blank.
+                cdp.navigate(redir_js_url, wait_load=True, timeout=10.0)
+                self.assertEqual(cdp.title(), "Redirect Destination")
+                self.assertIn("via=js", cdp.url())
+
+                cdp.navigate(f"{cdp.url()}#done", wait_load=True, timeout=5.0)
+                self.assertTrue(cdp.url().endswith("#done"))
+
+                cdp.navigate(redir_meta_url, wait_load=True, timeout=10.0)
+                self.assertEqual(cdp.title(), "Redirect Destination")
+                self.assertIn("via=meta", cdp.url())
+
+                cdp.navigate("about:blank", wait_load=True, timeout=5.0)
+                self.assertEqual(cdp.url(), "about:blank")
+
                 self.assertNotIn("Runtime.enable", cdp.sent_methods)
 
                 # Ask Chrome to exit cleanly before terminating our spawned PID.
@@ -1174,6 +1468,7 @@ class TestLiveChroma158StealthProbe(unittest.TestCase):
                         proc.kill()
                         proc.wait(timeout=3.0)
             job.close()
+            stop_slow.set()
             http_srv.shutdown()
             http_srv.server_close()
             http_thread.join(timeout=2.0)

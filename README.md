@@ -1,4 +1,4 @@
-# Kameleo Local Rust Edition (`kameleo-rs`) v2.4.0
+# Kameleo Local Rust Edition (`kameleo-rs`) v2.4.1
 
 **100% Pure Rust** 本地离线防指纹浏览器桌面客户端与控制面（零外部 `proxy.exe`、零 `7z.exe`、零云端账号校验、无并发上限、不依赖原版 Kameleo 安装目录），内置 `c.db` 777 真实硬件指纹库解析与 **Chroma 158 + Junglefox 158** 双引擎防指纹内核编排，采用 **Roxy 01 浅色 / 护眼柔暗 / 深邃极夜** 三主题原生 Web UI 与静态链接 CRT（`+crt-static`，零 `VCRUNTIME140.dll` 依赖）。
 
@@ -24,7 +24,7 @@
   - **混合式抗检测多窗键鼠群控同步（`/api/sync/*`）**：主控端采用无锁 Win32 `WH_MOUSE_LL`/`WH_KEYBOARD_LL` 低级钩子（仅捕获前台主控内容视口、跳过注入标志、`Ctrl+Alt+Shift+S` 紧急停止 / `P` 暂停），从控端经由持久 CDP / Juggler WebSocket 原生分发（**零 JS 注入、零 `Runtime.enable`**，保证 `isTrusted === true`），支持跨分辨率归一化映射、Juggler 修饰键映射、成对按下/抬起坐标抖动、随机延迟、移动合并及 URL/标签页/CJK IME 文本广播。
 - **自动化、隐身 SDK 与无端口调试通道（v2.4.0）**：
   - **无端口 Debug Pipe 传输（Windows 默认 `"pipe"`）**：Chroma 158（`--remote-debugging-pipe`）与 Junglefox 158（`-juggler-pipe`）通过 Win32 `STARTUPINFOEXW`（`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + 49 字节 MSVC CRT `lpReserved2` FD 3/4 + `CREATE_SUSPENDED` + `KillOnCloseJob`）启动，**零监听 TCP 端口**、无 `DevToolsActivePort`；Chroma 经 `Target.attachToBrowserTarget` 实现多客户端会话隔离（跨会话访问拒绝 `-32001`），Junglefox 经 `JugglerPipeMux` 影子状态缓存与 `Page.ready` 重放支持安全重连与并发控制。支持按窗口 `browserSettings.debugTransport`（`"pipe"` / `"port"`，不可信 `.kprofile.zip` 导入自动剥离）与 `KAMELEO_DEBUG_TRANSPORT` 全局覆盖，`/cdp/{id}/json/version` 与 `/json/list` 在 Pipe 模式下自动合成，多窗同步 `window_sync` 无缝复用 `BrowserChannel`。
-  - **内置 Junglefox Playwright 管道桥（`kameleo-engine.exe --pw-bridge`）**：免额外 `pw-bridge.exe`，支持全参数扫描、`--keep-open` 默认保活（关闭 Playwright 保持浏览器运行）、`--forward-close`、`--token-file` / `KAMELEO_API_TOKEN` 鉴权（拒绝明文 `--token` 参数与非回环目标），配合 `/playwright/{id}` 同源强守卫别名路由原生对接 `firefox.launch_persistent_context(..., no_viewport=True)`。
+  - **内置 Junglefox Playwright 管道桥（`kameleo-engine.exe --pw-bridge`）**：免额外 `pw-bridge.exe`，支持全参数扫描、`--keep-open` 默认保活（关闭 Playwright 保持浏览器运行）、`--forward-close`、`ws://` / `wss://`（`rustls` + `webpki-roots`）、`--token-file` / `KAMELEO_API_TOKEN` 鉴权（拒绝明文 `--token` 参数、`?token=` 查询参数与非回环目标），配合 `/playwright/{id}` 同源强守卫别名路由原生对接 `firefox.launch_persistent_context(..., no_viewport=True)`。
   - **内置本地脚本运行器（`/api/scripts/*`）**：SQLite WAL 持久化脚本管理（500 条 / 512 KiB 上限）与 5 套内置启动模板，支持 Python / Node 运行时自动探测（过滤 WindowsApps 占位符）、属主专用 DACL 临时目录（`data\.script_tmp\<runId>`，禁止重解析点，启动与结束自动清理）、每目标独立 `KillOnCloseJob` 进程树超时/取消回收、跨块边界 `TokenRedactor` 原始与 URL 编码令牌脱敏、增量 `?since=<seq>` 日志轮询，以及强制令牌鉴权与非回环绑定默认禁用（`403 script_runner_disabled_remote`，需显式 `--allow-remote-scripts` 或 `KAMELEO_ALLOW_REMOTE_SCRIPTS=1`）。
   - **零依赖隐身 Python SDK 与指南**：纯标准库 `sdk/python/kameleo_stealth.py`（便携包位于 `sdk/kameleo_stealth.py`，全程不调用 `Runtime.enable`，基于隔离世界 `Page.createIsolatedWorld` 与拟人三次贝塞尔键鼠输入保持 `isTrusted === true`），配套 Roxy UI 「CDP 网关」6 语言示例 + 脚本工作台，详见 [docs/automation_stealth.md](docs/automation_stealth.md)。
 - **模块化在线更新（默认完全离线）**：
@@ -66,7 +66,7 @@ kameleo-rs/
 需安装 Visual Studio 2022 Build Tools（C++ 桌面开发）与 Rust 1.85+（`stable-x86_64-pc-windows-msvc`）：
 
 ```powershell
-# 1. 运行全部 Rust 单元测试（557 项：kameleo-core 279 / kameleo-server 219 / kameleo-proxy 58 / kameleo-desktop 1）
+# 1. 运行全部 Rust 单元测试（561 项：kameleo-core 279 / kameleo-server 223 / kameleo-proxy 58 / kameleo-desktop 1）
 cargo test --workspace
 
 # 2. 编译静态 CRT Release（产出 target\release\Kameleo.exe 与 kameleo-engine.exe）

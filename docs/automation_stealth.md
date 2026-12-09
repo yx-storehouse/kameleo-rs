@@ -194,9 +194,9 @@ asyncio.run(main(cdp_port=9222))
   - 必须传 `no_viewport=True`，否则 Playwright 会发送 `Browser.setDefaultViewport` 覆盖 Kameleo 伪装的视口尺寸。
 - **默认 `--keep-open`**：`ctx.close()` 时桥接器拦截 `Browser.close`（支持负数 `id` 如 `-9999`）并本地回复成功，断开后 **Junglefox 配置保持运行**，后续可再次重连；若需断开时顺带关闭浏览器，请显式传入 `--forward-close`。
 - **安全限制**：
-  - **严禁**通过命令行参数传递裸 Token（`--token` 会被直接拒绝）；请使用 `KAMELEO_API_TOKEN` 环境变量或 `--token-file <path>`（最大 4 KiB，拒绝控制字符）。
-  - 仅允许 `ws://` / `wss://` 且路径限定为 `/playwright/{id}` 或 `/cdp/{id}`；默认仅允许回环主机（`127.0.0.0/8`、`localhost`、`[::1]`），远程目标需显式设置 `KAMELEO_PW_BRIDGE_ALLOW_REMOTE=1`。
-  - 错误日志自动脱敏 `?token=...` 与用户信息，绝不回显密钥。
+  - **严禁**通过命令行参数或 URL 查询串传递裸 Token（`--token` / `-token` / `--api-token` / `--api_token` / `--access-token` / `--auth-token` / `--kameleo-token` 以及 `?token=...`、`api_token`、`api-token`、`access_token`、`access-token`、`auth_token`、`kameleo_token`、`x-kameleo-token` 均会被直接拒绝，避免泄露到 `Win32_Process.CommandLine`）；请使用 `KAMELEO_API_TOKEN` 环境变量或 `--token-file <path>`（最大 4 KiB，拒绝控制字符）。
+  - 仅允许 `ws://` / `wss://` 且路径限定为 `/playwright/{id}` 或 `/cdp/{id}`；默认仅允许回环主机（`127.0.0.0/8`、`localhost`、`[::1]`），远程目标需显式设置 `KAMELEO_PW_BRIDGE_ALLOW_REMOTE=1`。`wss://` 使用内置 `rustls`（TLS 1.2/1.3、`webpki-roots` 公共根证书库、ALPN `http/1.1`）校验服务端证书；若目标为自签名/内网证书或直连远端本地引擎，推荐先通过 SSH 本地端口转发（`ssh -L 5055:127.0.0.1:5055 ...`）再连接 `ws://127.0.0.1:5055/...`。
+  - 错误日志自动脱敏 URL 查询串（`?[REDACTED]`）、Token 与用户信息，绝不回显密钥。
 
 ### 5.1 推荐写法（使用 `kameleo_stealth.py`）
 
@@ -269,7 +269,7 @@ UI 位于 **「CDP 网关」 -> 「脚本运行器」**，支持保存 Python / 
 | `KAMELEO_PROFILE_NAME` | 当前目标配置名称（已剔除控制字符） |
 | `KAMELEO_PROFILE_IDS` | 本次运行的全部目标 ID（逗号分隔） |
 | `KAMELEO_CDP_HTTP_URL` | 目标网关 HTTP 地址（`{BASE}/cdp/{id}`） |
-| `KAMELEO_CDP_WS_URL` | 目标网关 WS 地址（`ws://.../cdp/{id}` 或 `/playwright/{id}`） |
+| `KAMELEO_CDP_WS_URL` | 目标网关 WS 地址（始终为 `ws://.../cdp/{id}`；Junglefox `--pw-bridge` 请由 `KAMELEO_BASE_URL` 与 `KAMELEO_PROFILE_ID` 拼接 `ws://.../playwright/{id}`，或直接调用 `KameleoClient.from_env().connect_firefox_playwright(...)`） |
 | `KAMELEO_PROTOCOL` | 自动化协议：`cdp`（Chroma）或 `juggler`（Junglefox） |
 | `KAMELEO_DEBUG_TRANSPORT` | 当前调试传输：`pipe` 或 `port` |
 | `KAMELEO_ENGINE_EXE` | `kameleo-engine.exe` 绝对路径（供 `--pw-bridge` 直接使用） |
@@ -281,6 +281,6 @@ UI 位于 **「CDP 网关」 -> 「脚本运行器」**，支持保存 Python / 
 
 - **强制鉴权**：所有 `/api/scripts/*` 接口强制校验 `X-Kameleo-Token`（`token_always_required = true`），返回 `Cache-Control: no-store`，严格校验 `Host` / `Origin` / `Referer` / `Sec-Fetch-Site`。
 - **远程默认关闭**：当引擎绑定非回环地址（如 `0.0.0.0`）时，脚本运行器默认 fail-closed 返回 `403 script_runner_disabled_remote`；仅在显式指定 `--allow-remote-scripts` 或 `KAMELEO_ALLOW_REMOTE_SCRIPTS=1` 后才启用。
-- **跨块 Token 脱敏**：内置滑动窗口 `TokenRedactor` 在写入日志环形缓冲前，同时替换 **原始 Token** 与 **RFC 3986 URL 编码 Token** 为 `[REDACTED_TOKEN]`（即使被拆分在相邻 `stdout`/`stderr` 读取块边界也能完整拦截）。
+- **跨块 Token 脱敏**：内置滑动窗口 `TokenRedactor` 在写入日志环形缓冲前，同时替换 **原始 Token** 与常见 URL 编码变体（RFC 3986、Python `urllib.parse.quote`、WHATWG `application/x-www-form-urlencoded` / `URLSearchParams`（含 `~` -> `%7E`/`%7e`、`*` 保留与 `+` 空格）、JS `encodeURIComponent` / `encodeURI` 的大小写十六进制形式）为 `[REDACTED_TOKEN]`（即使被拆分在相邻 `stdout`/`stderr` 读取块边界也能完整拦截）。
 - **临时目录与进程树隔离**：脚本落地在 `data\.script_tmp\<runId>\`，强制仅当前用户 + SYSTEM 的受保护 DACL 并拒绝符号链接/重解析点；每个目标进程独立加入 `KillOnCloseJob` 且带 `CREATE_NO_WINDOW`，超时、手动停止或引擎退出时自动终止整个子孙进程树并清理临时目录。
 - **容量上限**：单脚本代码 <= `512 KiB`（请求体 <= `1 MiB`）、最多保存 `500` 条脚本、最多 `8` 个并发运行批次（保留最近 `50` 条历史）；日志单目标上限 `512 KiB`、单次运行总上限 `2 MiB`。

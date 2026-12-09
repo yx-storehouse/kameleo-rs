@@ -1,0 +1,33 @@
+﻿============================================================
+  Kameleo 浏览器 · 纯 Rust 双内核离线便携版 v2.4.1 (Windows x64)
+============================================================
+
+【快速开始】
+1. 请务必先把压缩包完整解压到普通文件夹（不要在压缩包预览窗口里直接双击）。
+2. 双击目录内的  Kameleo.exe  即可直接启动！
+   - 无需安装原版 Kameleo，无需登录账号，无窗口并发限制。
+   - 无需安装 VC++ 运行库，无需外部代理工具或 7z.exe。
+   - 内置完整 777 真实硬件指纹库（c.db）+ Chroma 158 & Junglefox 158 双防指纹内核。
+
+【便携目录说明】
+- Kameleo.exe          主桌面程序（双击运行，支持系统托盘与防多开）
+- kameleo-engine.exe   无头 API / CDP 服务及内置 Playwright 管道桥（--pw-bridge）
+- sdk\kameleo_stealth.py  零第三方依赖 Python 3.10+ 隐身自动化 SDK（不发送 Runtime.enable）
+- c.db                 离线真实硬件与智能 Canvas 指纹数据库
+- kernels\             内置完整 Chroma 158（Chrome/Edge/Safari）+ Junglefox 158（Firefox）双内核
+- data\                全部环境配置、Cookie、SQLite 数据库与 WebView2 缓存
+
+  * 迁移/备份时只需复制整个文件夹（或单独备份 data\ 目录），不会在系统 C 盘留下垃圾。
+
+【使用提示】
+- 有浏览器窗口运行时，点击右上角关闭按钮会最小化到右下角系统托盘，避免误关正在跑的窗口。
+- 右键系统托盘图标可一键停止全部脚本与窗口，或选择「彻底退出 Kameleo」安全保存所有窗口 Cookie。
+- 内置纯 Rust 代理引擎，原生支持 HTTP / HTTPS / SOCKS5（TCP + RFC 1928 UDP + HTTP/3 QUIC over SOCKS5 UDP）与 SSH 隧道（TOFU 主机密钥固定），支持批量代理测活与 HTTPS GeoIP 自动同步。
+- 支持顶部一键切换「冰川浅色 Light / 护眼柔暗 Dim / 深邃极夜 Dark」三套主题，点击顶部状态栏可查看引擎自检信息。
+
+【自动化接口（可选）】
+- 主程序启动后本地接口默认监听 http://127.0.0.1:5055（Windows 默认启用无端口匿名管道调试通道，0 个浏览器回环监听端口）。
+- Chroma 窗口标准 CDP 代理地址：http://127.0.0.1:5055/cdp/<窗口ID>（零依赖隐身控制可直接引入 sdk\kameleo_stealth.py）。
+- Junglefox 窗口 Playwright 接入地址：ws://127.0.0.1:5055/playwright/<窗口ID>，通过内置 kameleo-engine.exe --pw-bridge 桥接（使用 launch_persistent_context + no_viewport=True，默认 --keep-open 断开不关窗；令牌请通过 KAMELEO_API_TOKEN 环境变量或 --token-file 传入，禁止命令行 --token 与 URL ?token=）。
+- 内置本地脚本运行器：位于界面「CDP 网关」->「脚本运行器」，支持 Python / Node.js 批量并发执行、5 套内置模板与日志 Token 自动脱敏（远程非回环绑定默认关闭，需显式 --allow-remote-scripts 开启）。
+- 也可直接运行无头模式：kameleo-engine.exe --headless-server --port 5055

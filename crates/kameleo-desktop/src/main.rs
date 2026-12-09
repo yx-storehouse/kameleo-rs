@@ -469,6 +469,7 @@ fn main() {
                         "stop_all" => {
                             let st = st_tray.clone();
                             rt_tray.spawn(async move {
+                                st.scripts.stop_all().await;
                                 st.sync.stop("stop_all").await;
                                 st.runtime.stop_all().await;
                             });

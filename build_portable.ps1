@@ -24,10 +24,30 @@ Set-Location $PSScriptRoot
 
 $cargoTomlRaw = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "Cargo.toml"), [System.Text.UTF8Encoding]::new($false))
 $verMatch = [regex]::Match($cargoTomlRaw, '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
-if (-not $verMatch.Success) {
+if (-not $verMatch.Success -or [string]::IsNullOrWhiteSpace($verMatch.Groups[1].Value)) {
     throw "无法从 Cargo.toml 解析 [workspace.package] version"
 }
 $workspaceVersion = $verMatch.Groups[1].Value.Trim()
+
+function Resolve-UsageReadmeSource {
+    param(
+        [string]$RepoRoot,
+        [string]$FallbackDir
+    )
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $tracked = Join-Path $RepoRoot "docs\使用说明.txt"
+        if (Test-Path -LiteralPath $tracked -PathType Leaf) {
+            return $tracked
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FallbackDir)) {
+        $fallback = Join-Path $FallbackDir "使用说明.txt"
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+            return $fallback
+        }
+    }
+    return $null
+}
 
 function Sync-UsageReadme {
     param(
@@ -35,26 +55,49 @@ function Sync-UsageReadme {
         [string]$DstPath,
         [string]$Version
     )
-    if (-not (Test-Path -LiteralPath $SrcPath)) { return }
+    if ([string]::IsNullOrWhiteSpace($SrcPath) -or [string]::IsNullOrWhiteSpace($DstPath) -or -not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) { return }
     $srcFull = (Resolve-Path -LiteralPath $SrcPath).ProviderPath
     $dstFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DstPath)
     $rawBytes = [System.IO.File]::ReadAllBytes($srcFull)
-    $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
-    $hasSingleBom = $hasBom -and -not ($rawBytes.Length -ge 6 -and $rawBytes[3] -eq 0xEF -and $rawBytes[4] -eq 0xBB -and $rawBytes[5] -eq 0xBF)
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    $utf8Bom = [System.Text.UTF8Encoding]::new($true)
     $text = $utf8NoBom.GetString($rawBytes).TrimStart([char]0xFEFF)
-    $primaryPat = '(?m)(Kameleo[^\r\n]*?离线便携版\s+)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
-    $fallbackPat = '(?m)^(\s*Kameleo[^\r\n]*?\s)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
-    if ([regex]::IsMatch($text, $primaryPat)) {
-        $stamped = [regex]::Replace($text, $primaryPat, "`${1}v$Version")
-    } else {
-        # Use the instance Replace(input, replacement, count) overload (static Replace's 4th arg is RegexOptions!).
-        $stamped = ([regex]$fallbackPat).Replace($text, "`${1}v$Version", 1)
+    $normalized = [regex]::Replace($text, '\r\n|\n|\r', "`r`n")
+    $stamped = $normalized
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $verTrimmed = ($Version.Trim() -replace '^[vV](?=\d)', '')
+        if (-not [string]::IsNullOrWhiteSpace($verTrimmed)) {
+            $safeVer = $verTrimmed.Replace('$', '$$')
+            $replacement = "`${1}v$safeVer"
+            $primaryPat = '(?m)(Kameleo[^\r\n]*?离线便携版\s+)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
+            $fallbackPat = '(?m)^(\s*Kameleo[^\r\n]*?\s)v\d+\.\d+\.\d+(?:[-+][^\s()]+)?'
+            if ([regex]::IsMatch($normalized, $primaryPat)) {
+                # Use the instance Replace(input, replacement, count) overload (static Replace's 4th arg is RegexOptions!).
+                $stamped = ([regex]$primaryPat).Replace($normalized, $replacement, 1)
+            } else {
+                $stamped = ([regex]$fallbackPat).Replace($normalized, $replacement, 1)
+            }
+        }
     }
+    $bomBytes = [byte[]]@(0xEF, 0xBB, 0xBF)
+    $bodyBytes = $utf8NoBom.GetBytes($stamped)
+    $expectedBytes = New-Object byte[] ($bomBytes.Length + $bodyBytes.Length)
+    [System.Buffer]::BlockCopy($bomBytes, 0, $expectedBytes, 0, $bomBytes.Length)
+    [System.Buffer]::BlockCopy($bodyBytes, 0, $expectedBytes, $bomBytes.Length, $bodyBytes.Length)
+
     $samePath = $srcFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)
-    if (-not $samePath -or -not (Test-Path $dstFull) -or $stamped -ne $text -or -not $hasSingleBom) {
-        [System.IO.File]::WriteAllText($dstFull, $stamped, $utf8Bom)
+    $needsWrite = $true
+    if (Test-Path -LiteralPath $dstFull -PathType Leaf) {
+        $existingBytes = if ($samePath) { $rawBytes } else { [System.IO.File]::ReadAllBytes($dstFull) }
+        if ($existingBytes.Length -eq $expectedBytes.Length -and [string]::Equals([System.Convert]::ToBase64String($existingBytes), [System.Convert]::ToBase64String($expectedBytes), [System.StringComparison]::Ordinal)) {
+            $needsWrite = $false
+        }
+    }
+    if ($needsWrite) {
+        $dstDir = [System.IO.Path]::GetDirectoryName($dstFull)
+        if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+            [System.IO.Directory]::CreateDirectory($dstDir) | Out-Null
+        }
+        [System.IO.File]::WriteAllBytes($dstFull, $expectedBytes)
     }
 }
 
@@ -155,6 +198,7 @@ if (-not $inPlace -and $runtimeResolved.StartsWith("$stageFull\", [System.String
 
 $sdkSrc = Join-Path $PSScriptRoot "sdk\python\kameleo_stealth.py"
 if (-not (Test-Path -LiteralPath $sdkSrc)) { throw "未找到 Python 隐身 SDK: $sdkSrc" }
+$readmeSrc = Resolve-UsageReadmeSource -RepoRoot $PSScriptRoot -FallbackDir $RuntimeDir
 
 if ($inPlace) {
     Write-Host "[INFO] -RuntimeDir 与输出目录相同，原地刷新二进制（保留 c.db / kernels / data）" -ForegroundColor Yellow
@@ -163,9 +207,8 @@ if ($inPlace) {
     Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
     Copy-Item -LiteralPath $sdkSrc -Destination "$stage\sdk\kameleo_stealth.py" -Force
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
-    $readmeInPlace = Join-Path $stage "使用说明.txt"
-    if (Test-Path $readmeInPlace) {
-        Sync-UsageReadme -SrcPath $readmeInPlace -DstPath $readmeInPlace -Version $workspaceVersion
+    if ($readmeSrc) {
+        Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $stage "使用说明.txt") -Version $workspaceVersion
     }
 } else {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -182,8 +225,9 @@ if ($inPlace) {
     }
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
 
-    $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
-    Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $stage "使用说明.txt") -Version $workspaceVersion
+    if ($readmeSrc) {
+        Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $stage "使用说明.txt") -Version $workspaceVersion
+    }
 }
 
 if ($PackAllInOne) {
@@ -220,8 +264,9 @@ if ($PackZip) {
                 Copy-Item $junglefoxDir.FullName "$cleanZipDir\kernels\$($junglefoxDir.Name)" -Recurse -Force
             }
             Set-Content -Path "$cleanZipDir\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
-            $readmeSrc = Join-Path $RuntimeDir "使用说明.txt"
-            Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $cleanZipDir "使用说明.txt") -Version $workspaceVersion
+            if ($readmeSrc) {
+                Sync-UsageReadme -SrcPath $readmeSrc -DstPath (Join-Path $cleanZipDir "使用说明.txt") -Version $workspaceVersion
+            }
             Compress-Archive -Path $cleanZipDir -DestinationPath $zipOut -CompressionLevel Optimal
         } finally {
             if (Test-Path $cleanZipRoot) { Remove-Item -Recurse -Force $cleanZipRoot }

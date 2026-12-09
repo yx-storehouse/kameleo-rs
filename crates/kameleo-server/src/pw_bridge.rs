@@ -6,7 +6,8 @@
 //! standalone `pw-bridge.exe` or external CRT DLL is required.
 //!
 //! Security invariants:
-//! - Never accepts a raw API token on the command line (only `--token-file` or
+//! - Never accepts a raw API token on the command line (neither `--token` flags
+//!   nor `?token=...` URL query parameters; only `--token-file` or
 //!   `KAMELEO_API_TOKEN`).
 //! - Never prints tokens or URL query strings (`?token=...`) to stderr/stdout.
 //! - Rejects non-loopback target hosts unless `KAMELEO_PW_BRIDGE_ALLOW_REMOTE=1`.
@@ -17,6 +18,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,7 +26,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use rustls_pki_types::ServerName;
 use serde_json::Value;
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, HOST, ORIGIN};
@@ -95,6 +99,7 @@ fn is_pw_bridge_flag(arg: &str) -> bool {
 #[inline]
 fn is_known_bridge_flag(arg: &str) -> bool {
     is_pw_bridge_flag(arg)
+        || is_raw_token_cli_flag(arg)
         || matches!(
             arg,
             "-target"
@@ -103,24 +108,29 @@ fn is_known_bridge_flag(arg: &str) -> bool {
                 | "--keep-open"
                 | "--forward-close"
                 | "--stdio"
-                | "--token"
-                | "-token"
-                | "--api-token"
         )
         || arg.starts_with("-target=")
         || arg.starts_with("--target=")
         || arg.starts_with("--token-file=")
-        || arg.starts_with("--token=")
-        || arg.starts_with("-token=")
-        || arg.starts_with("--api-token=")
 }
 
 #[inline]
 fn is_raw_token_cli_flag(arg: &str) -> bool {
-    matches!(arg, "--token" | "-token" | "--api-token")
-        || arg.starts_with("--token=")
-        || arg.starts_with("-token=")
-        || arg.starts_with("--api-token=")
+    let key = arg.split('=').next().unwrap_or(arg);
+    key.eq_ignore_ascii_case("--token")
+        || key.eq_ignore_ascii_case("-token")
+        || key.eq_ignore_ascii_case("--api-token")
+        || key.eq_ignore_ascii_case("-api-token")
+        || key.eq_ignore_ascii_case("--api_token")
+        || key.eq_ignore_ascii_case("-api_token")
+        || key.eq_ignore_ascii_case("--access-token")
+        || key.eq_ignore_ascii_case("-access-token")
+        || key.eq_ignore_ascii_case("--access_token")
+        || key.eq_ignore_ascii_case("-access_token")
+        || key.eq_ignore_ascii_case("--auth-token")
+        || key.eq_ignore_ascii_case("--auth_token")
+        || key.eq_ignore_ascii_case("--kameleo-token")
+        || key.eq_ignore_ascii_case("--kameleo_token")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +147,23 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
     let mut token_file: Option<PathBuf> = None;
     let mut keep_open = true;
     let mut use_stdio = false;
+
+    let mut set_ws_url = |candidate: String| -> Result<()> {
+        let trimmed = candidate.trim();
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if has_token_query_param(&parsed) {
+                let redacted = redact_ws_url(trimmed);
+                bail!(
+                    "refusing token query parameter in WebSocket target URL; pass --token-file <path> or set {API_TOKEN_ENV}: {redacted}"
+                );
+            }
+        }
+        if ws_url.is_some() {
+            bail!("multiple WebSocket target URLs passed to --pw-bridge");
+        }
+        ws_url = Some(candidate);
+        Ok(())
+    };
 
     let mut i = 1usize;
     while i < args.len() {
@@ -156,7 +183,7 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
             if val.trim().is_empty() {
                 bail!("--pw-bridge=<ws_url> requires a non-empty WebSocket URL");
             }
-            ws_url = Some(val.to_string());
+            set_ws_url(val.to_string())?;
             i += 1;
             continue;
         }
@@ -169,7 +196,7 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
                         .get(i + 2)
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| anyhow!("{next} requires a WebSocket URL"))?;
-                    ws_url = Some(target.clone());
+                    set_ws_url(target.clone())?;
                     i += 3;
                     continue;
                 }
@@ -180,13 +207,13 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
                     if val.trim().is_empty() {
                         bail!("-target=<ws_url> requires a non-empty WebSocket URL");
                     }
-                    ws_url = Some(val.to_string());
+                    set_ws_url(val.to_string())?;
                     i += 2;
                     continue;
                 }
                 // Consume the next argument as the URL unless it is another flag.
                 if !is_known_bridge_flag(next) && !next.starts_with('-') && next != "about:blank" {
-                    ws_url = Some(next.clone());
+                    set_ws_url(next.clone())?;
                     i += 2;
                     continue;
                 }
@@ -200,7 +227,7 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
                 .get(i + 1)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow!("{arg} requires a WebSocket URL"))?;
-            ws_url = Some(target.clone());
+            set_ws_url(target.clone())?;
             i += 2;
             continue;
         }
@@ -212,7 +239,7 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeConfig> {
             if val.trim().is_empty() {
                 bail!("-target=<ws_url> requires a non-empty WebSocket URL");
             }
-            ws_url = Some(val.to_string());
+            set_ws_url(val.to_string())?;
             i += 1;
             continue;
         }
@@ -309,11 +336,10 @@ pub(crate) fn redact_ws_url(raw: &str) -> String {
     }
     let before_q = raw.split(['?', '#']).next().unwrap_or("");
     if let Some((scheme_part, rest)) = before_q.split_once("://") {
-        let host_path = match rest.find('@') {
-            Some(at) => match rest.find('/') {
-                Some(slash) if slash < at => rest,
-                _ => &rest[at + 1..],
-            },
+        // Fail closed on unparseable URLs: strip everything up to the last `@` so
+        // userinfo credentials containing `@` or `/` can never leak in error output.
+        let host_path = match rest.rfind('@') {
+            Some(at) => &rest[at + 1..],
             None => rest,
         };
         let suffix = if raw.contains('?') { "?[REDACTED]" } else { "" };
@@ -365,6 +391,44 @@ fn raw_path_has_suspicious_encoding(raw: &str) -> bool {
         || lower.contains("%0d")
 }
 
+fn is_forbidden_token_param_key(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case("token")
+        || k.eq_ignore_ascii_case("api_token")
+        || k.eq_ignore_ascii_case("api-token")
+        || k.eq_ignore_ascii_case("access_token")
+        || k.eq_ignore_ascii_case("access-token")
+        || k.eq_ignore_ascii_case("auth_token")
+        || k.eq_ignore_ascii_case("auth-token")
+        || k.eq_ignore_ascii_case("kameleo_token")
+        || k.eq_ignore_ascii_case("kameleo-token")
+        || k.eq_ignore_ascii_case("x-kameleo-token")
+        || k.eq_ignore_ascii_case("x_kameleo_token")
+}
+
+fn has_token_query_param(parsed: &Url) -> bool {
+    if parsed
+        .query_pairs()
+        .any(|(k, _)| is_forbidden_token_param_key(&k))
+    {
+        return true;
+    }
+    if let Some(q) = parsed.query() {
+        for pair in q.split(['&', ';']) {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            if is_forbidden_token_param_key(raw_key) {
+                return true;
+            }
+            if let Some((decoded_key, _)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
+                if is_forbidden_token_param_key(&decoded_key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn validate_bridge_url(raw: &str, allow_remote: bool) -> Result<ValidatedTarget> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -386,6 +450,11 @@ fn validate_bridge_url(raw: &str, allow_remote: bool) -> Result<ValidatedTarget>
     }
     if parsed.fragment().is_some() {
         bail!("WebSocket target URL must not contain a fragment: {redacted}");
+    }
+    if has_token_query_param(&parsed) {
+        bail!(
+            "refusing token query parameter in WebSocket target URL; pass --token-file <path> or set {API_TOKEN_ENV}: {redacted}"
+        );
     }
 
     let host = parsed
@@ -1217,6 +1286,81 @@ fn write_ready_line() -> Result<()> {
     Ok(())
 }
 
+fn sanitize_connect_error(
+    raw_msg: String,
+    token: Option<&str>,
+    target: &ValidatedTarget,
+) -> String {
+    let mut msg = raw_msg;
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            msg = msg.replace(tok, "[REDACTED_TOKEN]");
+        }
+    }
+    if let Some(q) = target.url.query() {
+        if !q.is_empty() {
+            msg = msg.replace(q, "[REDACTED]");
+        }
+    }
+    msg
+}
+
+fn build_wss_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| anyhow!("failed to configure TLS protocol versions: {err}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    // RFC 6455 WebSocket upgrade requires HTTP/1.1.
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+async fn connect_wss_with_tls_config(
+    target: &ValidatedTarget,
+    ws_req: tokio_tungstenite::tungstenite::handshake::client::Request,
+    ws_cfg: WebSocketConfig,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let host = target
+        .url
+        .host()
+        .ok_or_else(|| anyhow!("WebSocket target URL missing host: {}", target.redacted))?;
+    let port = target.url.port_or_known_default().unwrap_or(443);
+    let server_name = match &host {
+        Host::Ipv4(ip) => ServerName::IpAddress(IpAddr::V4(*ip).into()),
+        Host::Ipv6(ip) => ServerName::IpAddress(IpAddr::V6(*ip).into()),
+        Host::Domain(d) => {
+            let trimmed = d.strip_suffix('.').unwrap_or(d);
+            if trimmed.is_empty() || trimmed.ends_with('.') || trimmed.contains("..") {
+                bail!("invalid TLS server name in {}", target.redacted);
+            }
+            ServerName::try_from(trimmed.to_owned())
+                .map_err(|_| anyhow!("invalid TLS server name in {}", target.redacted))?
+        }
+    };
+    let tcp = match host {
+        Host::Ipv4(ip) => TcpStream::connect(SocketAddr::from((ip, port))).await,
+        Host::Ipv6(ip) => TcpStream::connect(SocketAddr::from((ip, port))).await,
+        Host::Domain(d) => TcpStream::connect((d, port)).await,
+    }
+    .map_err(|err| anyhow!("TCP connect failed: {err}"))?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|err| anyhow!("TLS handshake failed: {err}"))?;
+    let (ws_stream, _) =
+        tokio_tungstenite::client_async_with_config(ws_req, tls_stream, Some(ws_cfg))
+            .await
+            .map_err(|err| anyhow!("WebSocket upgrade failed: {err}"))?;
+    Ok(ws_stream)
+}
+
 /// Runs the Junglefox Playwright pipe bridge until Playwright closes FD 3,
 /// intercepts `Browser.close` (under default `--keep-open`), or the WebSocket
 /// closes.
@@ -1232,38 +1376,36 @@ pub async fn run_pw_bridge(args: &[String]) -> Result<()> {
     ws_cfg.max_message_size = Some(MAX_PIPE_FRAME_BYTES);
     ws_cfg.max_frame_size = Some(MAX_PIPE_FRAME_BYTES);
 
-    let (ws_stream, _) = tokio::time::timeout(
-        WS_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out connecting to WebSocket {}", target.redacted))?
-    .map_err(|err| {
-        let mut msg = err.to_string();
-        if let Some(tok) = token.as_deref() {
-            if !tok.is_empty() {
-                msg = msg.replace(tok, "[REDACTED_TOKEN]");
-            }
-        }
-        if let Some(q) = target.url.query() {
-            if !q.is_empty() {
-                msg = msg.replace(q, "[REDACTED]");
-            }
-        }
-        if target.scheme == "wss" {
-            anyhow!(
-                "failed to connect to {} (note: wss:// requires TLS support in tokio-tungstenite): {msg}",
-                target.redacted
-            )
-        } else {
+    if target.scheme == "wss" {
+        let tls_cfg = build_wss_client_config()?;
+        let ws_stream = tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_wss_with_tls_config(&target, ws_req, ws_cfg, tls_cfg),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to WebSocket {}", target.redacted))?
+        .map_err(|err| {
+            let msg = sanitize_connect_error(err.to_string(), token.as_deref(), &target);
             anyhow!("failed to connect to {}: {msg}", target.redacted)
-        }
-    })?;
-
-    // Announce readiness immediately after HTTP 101 Switching Protocols.
-    write_ready_line()?;
-
-    pump_bridge(ws_stream, endpoints, cfg.keep_open).await
+        })?;
+        // Announce readiness immediately after HTTP 101 Switching Protocols.
+        write_ready_line()?;
+        pump_bridge(ws_stream, endpoints, cfg.keep_open).await
+    } else {
+        let (ws_stream, _) = tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to WebSocket {}", target.redacted))?
+        .map_err(|err| {
+            let msg = sanitize_connect_error(err.to_string(), token.as_deref(), &target);
+            anyhow!("failed to connect to {}: {msg}", target.redacted)
+        })?;
+        // Announce readiness immediately after HTTP 101 Switching Protocols.
+        write_ready_line()?;
+        pump_bridge(ws_stream, endpoints, cfg.keep_open).await
+    }
 }
 
 async fn pump_bridge<S>(
@@ -2111,5 +2253,445 @@ mod tests {
         h.join().unwrap();
         assert!(done_rx.try_recv().is_ok());
         assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn validate_bridge_url_rejects_token_query_params_with_redaction() {
+        let secret = "SUPER_SECRET_QUERY_TOK_9981";
+        for bad in [
+            format!("ws://127.0.0.1:5055/playwright/p1?token={secret}"),
+            format!("ws://127.0.0.1:5055/cdp/p1?TOKEN={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?foo=1&token={secret}&bar=2"),
+            format!("ws://127.0.0.1:5055/playwright/p1?%74oken={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?%54OKEN={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?a=1;token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?a=1;%74oken={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?api_token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?api-token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?access_token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?access-token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?auth_token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?auth-token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?kameleo_token={secret}"),
+            format!("ws://127.0.0.1:5055/playwright/p1?x-kameleo-token={secret}"),
+            format!("wss://127.0.0.1:8443/playwright/p1?token={secret}"),
+            "ws://127.0.0.1:5055/playwright/p1?token=".to_string(),
+            "ws://127.0.0.1:5055/playwright/p1?token".to_string(),
+        ] {
+            let err = validate_bridge_url(&bad, true)
+                .expect_err(&format!("must reject token query param in {bad}"))
+                .to_string();
+            assert!(!err.contains(secret), "error leaked query token: {err}");
+            assert!(err.contains("?[REDACTED]"), "error must redact query: {err}");
+            assert!(
+                err.contains("token-file") && err.contains(API_TOKEN_ENV),
+                "error should guide caller to safe token channels: {err}"
+            );
+        }
+
+        // Duplicate target URLs and extra raw token CLI flag spellings must never bypass redaction/rejection.
+        for bad_args in [
+            sv(&[
+                "e",
+                "--pw-bridge",
+                &format!("ws://127.0.0.1:5055/playwright/p1?token={secret}"),
+                "--target",
+                "ws://127.0.0.1:5055/playwright/p1",
+            ]),
+            sv(&[
+                "e",
+                "--pw-bridge",
+                "ws://127.0.0.1:5055/playwright/p1",
+                "--target",
+                &format!("ws://127.0.0.1:5055/playwright/p1?token={secret}"),
+            ]),
+            sv(&[
+                "e",
+                "--pw-bridge",
+                "ws://127.0.0.1:5055/playwright/p1",
+                "--target",
+                "ws://127.0.0.1:5055/playwright/p2",
+            ]),
+            sv(&[
+                "e",
+                "--pw-bridge",
+                "ws://127.0.0.1:5055/playwright/p1",
+                &format!("--api_token={secret}"),
+            ]),
+            sv(&[
+                "e",
+                "--pw-bridge",
+                "ws://127.0.0.1:5055/playwright/p1",
+                "--access-token",
+                secret,
+            ]),
+            sv(&[
+                "e",
+                "--pw-bridge",
+                "ws://127.0.0.1:5055/playwright/p1",
+                &format!("--TOKEN={secret}"),
+            ]),
+        ] {
+            let err = parse_bridge_args(&bad_args)
+                .expect_err("must reject duplicate target URL or raw token CLI flag")
+                .to_string();
+            assert!(!err.contains(secret), "CLI parse error leaked secret: {err}");
+        }
+
+        // Fallback URL redaction on unparseable URLs with `@` and `/` inside userinfo must scrub up to the LAST `@`.
+        let red = redact_ws_url(&format!(
+            "ws://alice@corp:{secret}/with/slash@127.0.0.1:99999/playwright/p1?token={secret}"
+        ));
+        assert!(!red.contains(secret), "fallback redaction leaked secret: {red}");
+        assert_eq!(red, "ws://127.0.0.1:99999/playwright/p1?[REDACTED]");
+
+        // Harmless non-secret query params remain permitted.
+        let ok = validate_bridge_url("ws://127.0.0.1:5055/playwright/p1?client=pw&v=1", false)
+            .expect("non-token query params should pass");
+        assert!(ok.redacted.ends_with("?[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn wss_connect_roundtrips_and_rejects_untrusted_cert() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.push(tag);
+            let n = body.len();
+            if n < 0x80 {
+                out.push(n as u8);
+            } else if n <= 0xFF {
+                out.push(0x81);
+                out.push(n as u8);
+            } else {
+                out.push(0x82);
+                out.push((n >> 8) as u8);
+                out.push((n & 0xFF) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn der_cat(parts: &[Vec<u8>]) -> Vec<u8> {
+            parts.iter().flat_map(|p| p.iter().copied()).collect()
+        }
+        fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+            der_tlv(0x30, &der_cat(parts))
+        }
+        fn der_bit_string(unused: u8, data: &[u8]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(data.len() + 1);
+            b.push(unused);
+            b.extend_from_slice(data);
+            der_tlv(0x03, &b)
+        }
+        fn der_cn(cn: &str) -> Vec<u8> {
+            let atv = der_seq(&[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0C, cn.as_bytes())]);
+            der_seq(&[der_tlv(0x31, &atv)])
+        }
+        fn ed25519_alg() -> Vec<u8> {
+            der_seq(&[der_tlv(0x06, &[0x2B, 0x65, 0x70])])
+        }
+        fn der_ext(oid: &[u8], critical: bool, value: Vec<u8>) -> Vec<u8> {
+            let mut parts = vec![der_tlv(0x06, oid)];
+            if critical {
+                parts.push(der_tlv(0x01, &[0xFF]));
+            }
+            parts.push(der_tlv(0x04, &value));
+            der_seq(&parts)
+        }
+        fn sign_cert(
+            serial: u8,
+            issuer_cn: &str,
+            subject_cn: &str,
+            subject_pub: &[u8; 32],
+            issuer_key: &SigningKey,
+            exts: Vec<Vec<u8>>,
+        ) -> Vec<u8> {
+            let tbs = der_seq(&[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])), // v3
+                der_tlv(0x02, &[serial]),
+                ed25519_alg(),
+                der_cn(issuer_cn),
+                der_seq(&[
+                    der_tlv(0x17, b"200101000000Z"),
+                    der_tlv(0x17, b"450101000000Z"),
+                ]),
+                der_cn(subject_cn),
+                der_seq(&[ed25519_alg(), der_bit_string(0, subject_pub)]),
+                der_tlv(0xA3, &der_seq(&exts)),
+            ]);
+            let sig = issuer_key.sign(&tbs).to_bytes();
+            der_seq(&[tbs, ed25519_alg(), der_bit_string(0, &sig)])
+        }
+
+        let ca_seed = [0x11u8; 32];
+        let leaf_seed = [0x22u8; 32];
+        let ca_key = SigningKey::from_bytes(&ca_seed);
+        let leaf_key = SigningKey::from_bytes(&leaf_seed);
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        let leaf_pub = leaf_key.verifying_key().to_bytes();
+
+        let ca_der = sign_cert(
+            1,
+            "Kameleo Test CA",
+            "Kameleo Test CA",
+            &ca_pub,
+            &ca_key,
+            vec![
+                der_ext(&[0x55, 0x1D, 0x13], true, der_seq(&[der_tlv(0x01, &[0xFF])])),
+                der_ext(&[0x55, 0x1D, 0x0F], true, der_bit_string(2, &[0x04])),
+            ],
+        );
+        let leaf_der = sign_cert(
+            2,
+            "Kameleo Test CA",
+            "localhost",
+            &leaf_pub,
+            &ca_key,
+            vec![
+                der_ext(&[0x55, 0x1D, 0x13], true, der_seq(&[])),
+                der_ext(&[0x55, 0x1D, 0x0F], true, der_bit_string(7, &[0x80])),
+                der_ext(
+                    &[0x55, 0x1D, 0x25],
+                    false,
+                    der_seq(&[der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]),
+                ),
+                der_ext(
+                    &[0x55, 0x1D, 0x11],
+                    false,
+                    der_seq(&[
+                        der_tlv(0x82, b"localhost"),
+                        der_tlv(0x87, &[127, 0, 0, 1]),
+                        der_tlv(0x87, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    ]),
+                ),
+            ],
+        );
+        let leaf_pkcs8 = der_seq(&[
+            der_tlv(0x02, &[0x00]),
+            ed25519_alg(),
+            der_tlv(0x04, &der_tlv(0x04, &leaf_seed)),
+        ]);
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8)),
+            )
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let acceptor6 = acceptor.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_headers = Arc::new(Mutex::new((String::new(), String::new())));
+        let seen_hdrs_srv = seen_headers.clone();
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: trusted client completes TLS + WS upgrade and echoes Browser.getInfo.
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let tls1 = acceptor.accept(tcp1).await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_hdr_async(
+                tls1,
+                move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let tok = req
+                        .headers()
+                        .get("x-kameleo-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ori = req
+                        .headers()
+                        .get(ORIGIN)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *seen_hdrs_srv.lock().unwrap() = (tok, ori);
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            while let Some(Ok(msg)) = ws1.next().await {
+                if let TungMsg::Text(t) = msg {
+                    if t.contains("Browser.getInfo") {
+                        ws1.send(TungMsg::text(r#"{"id":7,"result":{"tls":"ok"}}"#))
+                            .await
+                            .unwrap();
+                    }
+                } else if matches!(msg, TungMsg::Close(_)) {
+                    break;
+                }
+            }
+
+            // Connection 2: default webpki-roots client must fail TLS certificate verification.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp2).await;
+        });
+
+        let url = format!("wss://127.0.0.1:{port}/playwright/tlsprof");
+        let target = validate_bridge_url(&url, false).unwrap();
+
+        // 1. Trusted CA round-trip through connect_wss_with_tls_config + pump_bridge.
+        let mut custom_roots = rustls::RootCertStore::empty();
+        custom_roots.add(CertificateDer::from(ca_der)).unwrap();
+        let mut custom_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(custom_roots)
+            .with_no_client_auth();
+        custom_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let custom_tls = Arc::new(custom_tls);
+
+        let req1 = build_ws_request(&target, Some("wss-secret-tok")).unwrap();
+        let ws_stream = connect_wss_with_tls_config(
+            &target,
+            req1,
+            WebSocketConfig::default(),
+            custom_tls.clone(),
+        )
+        .await
+        .expect("wss:// connect with trusted CA should succeed");
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct ChanReader(std::sync::mpsc::Receiver<Vec<u8>>, Cursor<Vec<u8>>);
+        impl Read for ChanReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                match self.0.recv() {
+                    Ok(v) => {
+                        self.1 = Cursor::new(v);
+                        self.1.read(buf)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let out_chk = out.clone();
+        let feeder = tokio::spawn(async move {
+            tx.send(b"{\"id\":7,\"method\":\"Browser.getInfo\"}\0".to_vec())
+                .unwrap();
+            for _ in 0..50 {
+                if !out_chk.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tx.send(b"{\"id\":-1,\"method\":\"Browser.close\"}\0".to_vec())
+                .unwrap();
+            drop(tx);
+        });
+        let ep = PipeEndpoints {
+            reader: Box::new(ChanReader(rx, Cursor::new(Vec::new()))),
+            writer: Box::new(SharedWriter(out.clone())),
+            cancel_reader: None,
+            cancel_writer: None,
+        };
+        pump_bridge(ws_stream, ep, true).await.unwrap();
+        feeder.await.unwrap();
+
+        let (seen_tok, seen_ori) = seen_headers.lock().unwrap().clone();
+        assert_eq!(seen_tok, "wss-secret-tok");
+        assert_eq!(seen_ori, format!("https://127.0.0.1:{port}"));
+        let reply_text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(reply_text.contains("\"tls\":\"ok\""), "got: {reply_text}");
+
+        // 2. Default Mozilla webpki-roots config rejects self-signed CA with TLS error (not "not compiled in").
+        let default_tls = build_wss_client_config().unwrap();
+        let req2 = build_ws_request(&target, Some("wss-secret-tok")).unwrap();
+        let err = connect_wss_with_tls_config(&target, req2, WebSocketConfig::default(), default_tls)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("TLS handshake failed"),
+            "expected TLS verification error, got: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("not compiled in"),
+            "TLS must be compiled in: {err}"
+        );
+        let _ = srv.await;
+
+        // 3. IPv6 literal (`[::1]`) and trailing-dot FQDN (`localhost.`) TLS SNI/SAN verification.
+        if let Ok(listener6) = TcpListener::bind("[::1]:0").await {
+            let port6 = listener6.local_addr().unwrap().port();
+            let srv6 = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (tcp, _) = listener6.accept().await.unwrap();
+                    let tls = acceptor6.accept(tcp).await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+                    if let Some(Ok(TungMsg::Text(t))) = ws.next().await {
+                        ws.send(TungMsg::text(format!("echo:{t}"))).await.unwrap();
+                    }
+                    let _ = ws.close(None).await;
+                }
+            });
+
+            for (url6, allow_remote) in [
+                (format!("wss://[::1]:{port6}/playwright/tls6"), false),
+                (format!("wss://localhost.:{port6}/playwright/tlsfqdn"), true),
+            ] {
+                let target6 = validate_bridge_url(&url6, allow_remote).expect(&url6);
+                let req6 = build_ws_request(&target6, Some("wss-tok-6")).unwrap();
+                let mut ws6 = connect_wss_with_tls_config(
+                    &target6,
+                    req6,
+                    WebSocketConfig::default(),
+                    custom_tls.clone(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("wss:// connect failed for {url6}: {e:#}"));
+                ws6.send(TungMsg::text("ping")).await.unwrap();
+                let reply = ws6.next().await.unwrap().unwrap();
+                assert_eq!(reply.into_text().unwrap(), "echo:ping");
+                let _ = ws6.close(None).await;
+            }
+            let _ = srv6.await;
+
+            // Double trailing dot yields an invalid TLS server name cleanly.
+            let bad_fqdn = validate_bridge_url(
+                &format!("wss://localhost..:{port6}/playwright/badfqdn"),
+                true,
+            )
+            .unwrap();
+            let bad_req = build_ws_request(&bad_fqdn, None).unwrap();
+            let bad_err = connect_wss_with_tls_config(
+                &bad_fqdn,
+                bad_req,
+                WebSocketConfig::default(),
+                custom_tls,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                bad_err.contains("invalid TLS server name"),
+                "unexpected error for double-dot FQDN: {bad_err}"
+            );
+        }
     }
 }

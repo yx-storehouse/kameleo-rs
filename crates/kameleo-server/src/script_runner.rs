@@ -811,9 +811,9 @@ impl Drop for ScriptStageDir {
 // Chunk-boundary-safe TokenRedactor (raw + RFC-3986 percent-encoded)
 // ---------------------------------------------------------------------------
 
-fn percent_encode_with_safe(
+fn percent_encode_with_base(
     bytes: &[u8],
-    extra_safe: &[u8],
+    safe_punct: &[u8],
     uppercase: bool,
     space_as_plus: bool,
 ) -> Vec<u8> {
@@ -822,10 +822,7 @@ fn percent_encode_with_safe(
     let hex = if uppercase { HEX_UPPER } else { HEX_LOWER };
     let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
-        if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~')
-            || extra_safe.contains(&b)
-        {
+        if b.is_ascii_alphanumeric() || safe_punct.contains(&b) {
             out.push(b);
         } else if space_as_plus && b == b' ' {
             out.push(b'+');
@@ -838,17 +835,22 @@ fn percent_encode_with_safe(
     out
 }
 
+#[cfg(test)]
 fn percent_encode_rfc3986(bytes: &[u8], uppercase: bool, space_as_plus: bool) -> Vec<u8> {
-    percent_encode_with_safe(bytes, b"", uppercase, space_as_plus)
+    percent_encode_with_base(bytes, b"-_.~", uppercase, space_as_plus)
 }
 
 /// Streaming, chunk-boundary-safe secret token scrubber.
 ///
 /// Scrubs exact raw `api_token` plus common URL/percent-encoded representations:
 /// - Strict RFC-3986 (`unreserved = A-Za-z0-9-_.~`), upper & lower `%XX`, plus `+` space variants
+/// - Legacy RFC-2396 / tilde-escaped (`A-Za-z0-9-_.`, `~` -> `%7E`/`%7e`), upper & lower `%XX`, plus `+`
+/// - WHATWG `application/x-www-form-urlencoded` / JS `URLSearchParams` / Java `URLEncoder`
+///   (`A-Za-z0-9-_.*`, `~` -> `%7E`/`%7e`, space as `+` or `%20`), upper & lower `%XX`
 /// - Python `urllib.parse.quote` default (`safe='/'`), upper & lower `%XX`, plus `+` space variants
-/// - JavaScript `encodeURIComponent` (`!'()*` unencoded), upper & lower `%XX`, plus `+` space variants
-/// - Combined `safe="/!'()*"`, upper & lower `%XX`
+/// - JavaScript `encodeURIComponent` (`-_.~!*'()` unencoded), upper & lower `%XX`, plus `+` space variants
+/// - JavaScript `encodeURI` (`-_.~!*'();,/?:@&=+$#` unencoded), upper & lower `%XX`, plus `+` space variants
+/// - Combined `safe="-_.~/!*'()"`, upper & lower `%XX`, plus `+` space variants
 ///
 /// Holds back at most `max(needle.len()) - 1` trailing bytes ONLY when those bytes form a live
 /// proper prefix of a needle, so ordinary log lines stream immediately with zero holdback delay
@@ -871,33 +873,28 @@ impl fmt::Debug for TokenRedactor {
 impl TokenRedactor {
     /// Builds a redactor for `api_token`. Empty tokens yield a no-op redactor.
     pub fn new(api_token: &str) -> Self {
-        const PY_QUOTE_SAFE: &[u8] = b"/";
-        const JS_ENCODE_URI_COMPONENT_SAFE: &[u8] = b"!'()*";
-        const COMBINED_SAFE: &[u8] = b"/!'()*";
+        const SAFE_SETS: &[&[u8]] = &[
+            b"-_.~",                  // RFC 3986 unreserved
+            b"-_.",                   // RFC 2396 / tilde-escaped (~ -> %7E)
+            b"-_.*",                  // WHATWG application/x-www-form-urlencoded / URLSearchParams
+            b"-_.~/",                 // Python urllib.parse.quote default (safe='/')
+            b"-_.~!*'()",             // JS encodeURIComponent
+            b"-_.~!*'();,/?:@&=+$#",  // JS encodeURI
+            b"-_.~/!*'()",            // Combined slash + encodeURIComponent
+        ];
 
         let raw = api_token.as_bytes();
         let mut needles: Vec<Vec<u8>> = Vec::new();
         if !raw.is_empty() {
-            let candidates = [
-                raw.to_vec(),
-                percent_encode_rfc3986(raw, true, false),
-                percent_encode_rfc3986(raw, false, false),
-                percent_encode_rfc3986(raw, true, true),
-                percent_encode_rfc3986(raw, false, true),
-                percent_encode_with_safe(raw, PY_QUOTE_SAFE, true, false),
-                percent_encode_with_safe(raw, PY_QUOTE_SAFE, false, false),
-                percent_encode_with_safe(raw, PY_QUOTE_SAFE, true, true),
-                percent_encode_with_safe(raw, PY_QUOTE_SAFE, false, true),
-                percent_encode_with_safe(raw, JS_ENCODE_URI_COMPONENT_SAFE, true, false),
-                percent_encode_with_safe(raw, JS_ENCODE_URI_COMPONENT_SAFE, false, false),
-                percent_encode_with_safe(raw, JS_ENCODE_URI_COMPONENT_SAFE, true, true),
-                percent_encode_with_safe(raw, JS_ENCODE_URI_COMPONENT_SAFE, false, true),
-                percent_encode_with_safe(raw, COMBINED_SAFE, true, false),
-                percent_encode_with_safe(raw, COMBINED_SAFE, false, false),
-            ];
-            for c in candidates {
-                if !c.is_empty() && !needles.contains(&c) {
-                    needles.push(c);
+            needles.push(raw.to_vec());
+            for safe in SAFE_SETS {
+                for uppercase in [true, false] {
+                    for space_as_plus in [false, true] {
+                        let c = percent_encode_with_base(raw, safe, uppercase, space_as_plus);
+                        if !c.is_empty() && !needles.contains(&c) {
+                            needles.push(c);
+                        }
+                    }
                 }
             }
             // Longest-first ensures overlapping prefix needles match maximally.
@@ -1616,26 +1613,75 @@ fn detect_node_blocking() -> Option<ResolvedExecutable> {
     None
 }
 
-fn resolve_engine_exe(startup_exe: &Path) -> Option<PathBuf> {
+fn resolve_engine_exe_with_trust<F>(
+    is_embedded_bundle: bool,
+    allow_exe_dir: bool,
+    startup_exe: &Path,
+    mut is_trusted: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path, &str) -> bool,
+{
     let base = if startup_exe.as_os_str().is_empty() {
         std::env::current_exe().ok()?
     } else {
         startup_exe.to_path_buf()
     };
-    if let Some(parent) = base.parent() {
-        #[cfg(windows)]
-        let sibling = parent.join("kameleo-engine.exe");
-        #[cfg(not(windows))]
-        let sibling = parent.join("kameleo-engine");
-        if sibling.is_file() && !is_reparse_or_symlink(&sibling) {
-            return Some(sibling);
+    // Refuse relative paths (e.g. `UpdaterState` fallback `"Kameleo.exe"` when `current_exe()`
+    // failed) so we never resolve `KAMELEO_ENGINE_EXE` from an untrusted working directory.
+    if !base.is_absolute() || is_unc_or_device_path(&base) {
+        return None;
+    }
+    if !is_embedded_bundle || allow_exe_dir {
+        if let Some(parent) = base.parent() {
+            if !parent.as_os_str().is_empty()
+                && !is_unc_or_device_path(parent)
+                && !is_reparse_or_symlink(parent)
+            {
+                #[cfg(windows)]
+                let sibling = parent.join("kameleo-engine.exe");
+                #[cfg(not(windows))]
+                let sibling = parent.join("kameleo-engine");
+                if !is_unc_or_device_path(&sibling) {
+                    if let Ok(md) = fs::symlink_metadata(&sibling) {
+                        if !is_link_or_reparse_meta(&md)
+                            && md.is_file()
+                            && is_trusted(parent, "engine executable directory")
+                            && is_trusted(&sibling, "kameleo-engine executable")
+                        {
+                            return Some(sibling);
+                        }
+                    }
+                }
+            }
         }
     }
-    if base.is_file() {
-        Some(base)
-    } else {
-        None
+    if let Ok(md) = fs::symlink_metadata(&base) {
+        if !is_link_or_reparse_meta(&md)
+            && md.is_file()
+            && is_trusted(&base, "startup executable")
+        {
+            return Some(base);
+        }
     }
+    None
+}
+
+fn resolve_engine_exe_inner(
+    is_embedded_bundle: bool,
+    allow_exe_dir: bool,
+    startup_exe: &Path,
+) -> Option<PathBuf> {
+    resolve_engine_exe_with_trust(
+        is_embedded_bundle,
+        allow_exe_dir,
+        startup_exe,
+        |path, label| fs_trust::is_trusted_path(path, label, fs_trust::TrustScope::Portable),
+    )
+}
+
+fn resolve_engine_exe(config: &EngineConfig, startup_exe: &Path) -> Option<PathBuf> {
+    resolve_engine_exe_inner(config.is_embedded_bundle, allow_exe_dir_overrides(), startup_exe)
 }
 
 fn allow_exe_dir_overrides() -> bool {
@@ -3071,7 +3117,7 @@ async fn handle_get_runtimes(State(st): State<Arc<AppState>>) -> Response {
         let py = detect_python_blocking();
         let node = detect_node_blocking();
         let sdk_dir = resolve_sdk_dir(&cfg, &startup_exe);
-        let engine_exe = resolve_engine_exe(&startup_exe);
+        let engine_exe = resolve_engine_exe(&cfg, &startup_exe);
         RuntimesResponse {
             enabled,
             python: match py {
@@ -3394,7 +3440,7 @@ async fn handle_run_script(
             _ => None,
         };
         let sdk_dir = resolve_sdk_dir(&cfg_c, &startup_exe);
-        let engine_exe = resolve_engine_exe(&startup_exe);
+        let engine_exe = resolve_engine_exe(&cfg_c, &startup_exe);
         (exe, sdk_dir, engine_exe)
     })
     .await;
@@ -4149,5 +4195,241 @@ mod tests {
         assert!(!is_allowed_windows_override_exe(Path::new(r"C:\evil\node.CMD")));
         assert!(!is_allowed_windows_override_exe(Path::new(r"C:\evil\python.ps1")));
         assert!(!is_allowed_windows_override_exe(Path::new(r"C:\evil\python")));
+    }
+
+    #[test]
+    fn token_redactor_scrubs_form_urlencoded_tilde_and_js_encode_uri() {
+        // WHATWG application/x-www-form-urlencoded / JS URLSearchParams:
+        // `~` -> `%7E`/`%7e`, `*` unescaped, ` ` -> `+` (or `%20`), `! ' ( )` encoded.
+        let tilde_tok = "my~secret~tok";
+        let payload_tilde = "raw=my~secret~tok up=my%7Esecret%7Etok lo=my%7esecret%7etok";
+        for chunk_size in [1usize, 2, 4, 7, payload_tilde.len()] {
+            let mut r = TokenRedactor::new(tilde_tok);
+            let mut out = Vec::new();
+            for c in payload_tilde.as_bytes().chunks(chunk_size) {
+                r.push_chunk(c, &mut out);
+            }
+            r.finish(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "raw=[REDACTED_TOKEN] up=[REDACTED_TOKEN] lo=[REDACTED_TOKEN]",
+                "tilde chunk_size={chunk_size}"
+            );
+        }
+
+        let form_tok = "a~b*c!d'e(f)g h/i+j=k";
+        let form_plus_up = "a%7Eb*c%21d%27e%28f%29g+h%2Fi%2Bj%3Dk";
+        let form_plus_lo = "a%7eb*c%21d%27e%28f%29g+h%2fi%2bj%3dk";
+        let form_pct20_up = "a%7Eb*c%21d%27e%28f%29g%20h%2Fi%2Bj%3Dk";
+        let rfc2396_notilde = "a%7Eb%2Ac%21d%27e%28f%29g%20h%2Fi%2Bj%3Dk";
+        let form_payload = format!(
+            "fpU={form_plus_up} fpL={form_plus_lo} f20={form_pct20_up} r23={rfc2396_notilde}"
+        );
+        for chunk_size in [1usize, 3, 8, form_payload.len()] {
+            let mut r = TokenRedactor::new(form_tok);
+            let mut out = Vec::new();
+            for c in form_payload.as_bytes().chunks(chunk_size) {
+                r.push_chunk(c, &mut out);
+            }
+            r.finish(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "fpU=[REDACTED_TOKEN] fpL=[REDACTED_TOKEN] f20=[REDACTED_TOKEN] r23=[REDACTED_TOKEN]",
+                "form chunk_size={chunk_size}"
+            );
+        }
+
+        // JS encodeURI(): leaves `;,/?:@&=+$#!'()*-_.~` unescaped, escapes `[`, `]`, `%`, ` `.
+        let uri_tok = "k;1,2/3?4:5@6&7=8+9$0#!a'b(c)d*e~f [g]%h";
+        let uri_up = "k;1,2/3?4:5@6&7=8+9$0#!a'b(c)d*e~f%20%5Bg%5D%25h";
+        let uri_lo = "k;1,2/3?4:5@6&7=8+9$0#!a'b(c)d*e~f%20%5bg%5d%25h";
+        let uri_plus = "k;1,2/3?4:5@6&7=8+9$0#!a'b(c)d*e~f+%5Bg%5D%25h";
+        let uri_payload = format!("raw={uri_tok} u={uri_up} l={uri_lo} p={uri_plus}");
+        for chunk_size in [1usize, 5, 11, uri_payload.len()] {
+            let mut r = TokenRedactor::new(uri_tok);
+            let mut out = Vec::new();
+            for c in uri_payload.as_bytes().chunks(chunk_size) {
+                r.push_chunk(c, &mut out);
+            }
+            r.finish(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "raw=[REDACTED_TOKEN] u=[REDACTED_TOKEN] l=[REDACTED_TOKEN] p=[REDACTED_TOKEN]",
+                "encodeURI chunk_size={chunk_size}"
+            );
+        }
+
+        // Multi-byte UTF-8 token across raw, WHATWG URLSearchParams, and RFC 3986 forms.
+        let utf8_tok = "秘~密 *!";
+        let utf8_form = "%E7%A7%98%7E%E5%AF%86+*%21";
+        let utf8_uri = "%E7%A7%98~%E5%AF%86%20*!";
+        let utf8_payload = format!("r={utf8_tok} f={utf8_form} u={utf8_uri}");
+        for chunk_size in [1usize, 2, 3, 5, utf8_payload.len()] {
+            let mut r = TokenRedactor::new(utf8_tok);
+            let mut out = Vec::new();
+            for c in utf8_payload.as_bytes().chunks(chunk_size) {
+                r.push_chunk(c, &mut out);
+            }
+            r.finish(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "r=[REDACTED_TOKEN] f=[REDACTED_TOKEN] u=[REDACTED_TOKEN]",
+                "utf8 chunk_size={chunk_size}"
+            );
+        }
+
+        // Proper-prefix overlap (`%25` raw is a prefix of `%2525` encoded): split right after `%25`.
+        let mut r_ov = TokenRedactor::new("a%25");
+        let mut out_ov = Vec::new();
+        r_ov.push_chunk(b"x=a%25", &mut out_ov);
+        r_ov.push_chunk(b"25 y=a%25", &mut out_ov);
+        r_ov.finish(&mut out_ov);
+        assert_eq!(
+            String::from_utf8(out_ov).unwrap(),
+            "x=[REDACTED_TOKEN] y=[REDACTED_TOKEN]"
+        );
+
+        // Long high-symbol token (encoded needle > 600 bytes) split across odd chunk boundaries.
+        let long_tok = "~*!() ".repeat(40);
+        let long_form = "%7E*%21%28%29+".repeat(40);
+        let long_payload = format!("pre|{long_form}|post");
+        let mut r_long = TokenRedactor::new(&long_tok);
+        let mut out_long = Vec::new();
+        for c in long_payload.as_bytes().chunks(17) {
+            r_long.push_chunk(c, &mut out_long);
+        }
+        r_long.finish(&mut out_long);
+        assert_eq!(
+            String::from_utf8(out_long).unwrap(),
+            "pre|[REDACTED_TOKEN]|post"
+        );
+
+        // Plain alphanumeric token collapses cleanly to a single needle.
+        let simple = TokenRedactor::new("abc123XYZ");
+        assert_eq!(simple.needles.len(), 1);
+    }
+
+    #[test]
+    fn resolve_engine_exe_enforces_embedded_bundle_and_path_guards() {
+        let root = std::env::temp_dir()
+            .join(format!("km_resolve_exe_test_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+
+        #[cfg(windows)]
+        let (app_name, sib_name) = ("Kameleo-AllInOne.exe", "kameleo-engine.exe");
+        #[cfg(not(windows))]
+        let (app_name, sib_name) = ("Kameleo-AllInOne", "kameleo-engine");
+
+        let app_exe = root.join(app_name);
+        let sibling_exe = root.join(sib_name);
+        fs::write(&app_exe, b"app").unwrap();
+        fs::write(&sibling_exe, b"sib").unwrap();
+
+        // Portable (non-embedded): picks trusted sibling kameleo-engine.exe.
+        assert_eq!(
+            resolve_engine_exe_inner(false, false, &app_exe).as_deref(),
+            Some(sibling_exe.as_path())
+        );
+
+        // Embedded AllInOne without override: MUST ignore sibling exe (core-misc#7) and use self.
+        assert_eq!(
+            resolve_engine_exe_inner(true, false, &app_exe).as_deref(),
+            Some(app_exe.as_path())
+        );
+
+        // Embedded AllInOne with explicit KAMELEO_ALLOW_EXE_DIR_OVERRIDES=1: allows trusted sibling.
+        assert_eq!(
+            resolve_engine_exe_inner(true, true, &app_exe).as_deref(),
+            Some(sibling_exe.as_path())
+        );
+
+        // Untrusted parent dir or untrusted sibling exe MUST refuse sibling and fall back to trusted self.
+        assert_eq!(
+            resolve_engine_exe_with_trust(false, false, &app_exe, |p, _| p != root.as_path())
+                .as_deref(),
+            Some(app_exe.as_path())
+        );
+        assert_eq!(
+            resolve_engine_exe_with_trust(false, false, &app_exe, |p, _| p != sibling_exe.as_path())
+                .as_deref(),
+            Some(app_exe.as_path())
+        );
+        // Untrusted startup_exe itself returns None when sibling is also disallowed/untrusted.
+        assert_eq!(
+            resolve_engine_exe_with_trust(true, false, &app_exe, |p, _| p != app_exe.as_path()),
+            None
+        );
+
+        // Directory junction as parent must reject sibling lookup (reparse guard).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let junc_parent = root.join("junc_dir");
+            let real_sub = root.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            fs::write(real_sub.join(app_name), b"app").unwrap();
+            fs::write(real_sub.join(sib_name), b"sib").unwrap();
+            let mk = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc_parent)
+                .arg(&real_sub)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if mk.as_ref().is_ok_and(|o| o.status.success()) {
+                let via_junc_app = junc_parent.join(app_name);
+                assert_eq!(
+                    resolve_engine_exe_inner(false, false, &via_junc_app).as_deref(),
+                    Some(via_junc_app.as_path()),
+                    "junction parent must skip sibling kameleo-engine.exe lookup"
+                );
+                // Always unlink the junction before deleting `root`.
+                let _ = fs::remove_dir(&junc_parent);
+            }
+        }
+
+        // Relative startup_exe paths MUST be rejected (never resolved against CWD).
+        assert_eq!(resolve_engine_exe_inner(false, false, Path::new(app_name)), None);
+        assert_eq!(resolve_engine_exe_inner(true, false, Path::new(sib_name)), None);
+
+        // Without sibling, falls back to trusted startup_exe.
+        fs::remove_file(&sibling_exe).unwrap();
+        assert_eq!(
+            resolve_engine_exe_inner(false, false, &app_exe).as_deref(),
+            Some(app_exe.as_path())
+        );
+
+        // Symlinked sibling (when OS privilege permits) is rejected and falls back to startup_exe.
+        let target_real = root.join("outside.exe");
+        fs::write(&target_real, b"real").unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target_real, &sibling_exe).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target_real, &sibling_exe).is_ok();
+        #[cfg(all(not(windows), not(unix)))]
+        let linked = false;
+        if linked {
+            assert_eq!(
+                resolve_engine_exe_inner(false, false, &app_exe).as_deref(),
+                Some(app_exe.as_path())
+            );
+            let _ = fs::remove_file(&sibling_exe);
+        }
+
+        // Non-existent startup exe and UNC/device paths return None.
+        assert_eq!(resolve_engine_exe_inner(false, false, &root.join("missing.exe")), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_engine_exe_inner(false, false, Path::new(r"\\127.0.0.1\c$\Kameleo.exe")),
+                None
+            );
+            assert_eq!(
+                resolve_engine_exe_inner(false, false, Path::new(r"\\.\pipe\kameleo")),
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
