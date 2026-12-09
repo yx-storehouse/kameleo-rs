@@ -366,7 +366,7 @@
   // [scheme | host : port] combo marks the whole combo. The message goes in via textContent; editing
   // the field (input / change), a smart-paste fill or reopening the drawer clears it.
   function fieldErrBox(input) {
-    return input.closest(".proxy-combo") || input.closest(".sel-wrap") || input;
+    return input.closest(".proxy-combo") || input.closest(".sp-field") || input.closest(".sel-wrap") || input;
   }
 
   // Native selects (filter strip, drawers, dialogs, sub-pages) get Roxy's thin chevron instead of
@@ -440,9 +440,11 @@
   function hintEditorTimezone() {
     const el = $("#f-timezone");
     if (!el) return;
+    const box = fieldErrBox(el);
+    const mode = $("#f-tz-mode")?.value || "manual";
     const v = el.value.trim();
-    if (!v || tzLooksValid(v)) {
-      if (el.classList.contains("is-invalid")) clearFieldError(el);
+    if (mode !== "manual" || !v || tzLooksValid(v)) {
+      if (el.classList.contains("is-invalid") || box.classList.contains("is-invalid")) clearFieldError(el);
       return;
     }
     setFieldError(el, "不像有效的 IANA 时区名（如 Europe/Berlin），以引擎校验为准", { soft: true });
@@ -455,17 +457,30 @@
     const msg = asStr(e?.message).trim();
     if (Number(e?.status) !== 400 || !msg) return "";
     let el = null;
-    if (/timezone/i.test(msg)) el = $("#f-timezone");
+    const isTzErr = /timezone/i.test(msg);
+    if (isTzErr) el = $("#f-timezone");
     if (!el || !$("#drawer-editor")?.classList.contains("open")) return "";
     const tab = el.closest(".fpane")?.dataset.fpane;
     if (tab) {
       $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
       $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === tab));
     }
+    if (isTzErr) {
+      const tzModeEl = $("#f-tz-mode");
+      if (tzModeEl && tzModeEl.value !== "manual") tzModeEl.value = "manual";
+      syncSpoofModeUI();
+    }
     // The engine's text is authoritative and shown as it is, after a short Chinese note saying what
     // to enter (the note comes first, so the 2-line clamp never cuts the actionable part; all of it
     // is in the tooltip).
     setFieldError(el, `需为有效的 IANA 时区名（如 Europe/Berlin）。引擎：${msg}`, { detail: `引擎拒绝：不是有效的 IANA 时区名（如 Europe/Berlin）\n${msg}`, clamp: true });
+    if (isTzErr) {
+      const tzBtn = $("#f-tz-picker-btn");
+      if (tzBtn) {
+        tzBtn.scrollIntoView?.({ block: "nearest" });
+        try { tzBtn.focus({ preventScroll: true }); } catch {}
+      }
+    }
     const tabName = tab ? asStr($(`#drawer-editor .d-tab[data-ftab="${CSS.escape(tab)}"]`)?.textContent).trim() : "";
     return `时区无效${tabName ? `（见「${tabName}」）` : ""}：${shortErr(msg, 56)}`;
   }
@@ -890,12 +905,13 @@
 
   // Tab / Shift+Tab stay inside the topmost open drawer or dialog.
   function trapTabInMask(e) {
+    const ae = document.activeElement;
+    if (ae?.closest?.(".popover.open")) return false;
     const mask = topOpenMask();
     if (!mask) return false;
     const items = focusablesIn(maskPanel(mask));
     if (!items.length) { e.preventDefault(); maskPanel(mask).focus?.({ preventScroll: true }); return true; }
     const first = items[0], last = items[items.length - 1];
-    const ae = document.activeElement;
     if (!mask.contains(ae)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); return true; }
     if (e.shiftKey && (ae === first || !items.includes(ae) && ae === maskPanel(mask))) { e.preventDefault(); last.focus(); return true; }
     if (!e.shiftKey && ae === last) { e.preventDefault(); first.focus(); return true; }
@@ -965,6 +981,7 @@
     if (el.id) {
       state.overlayStack = state.overlayStack.filter((id) => id !== el.id);
       if (el.id === "drawer-editor") {
+        closeSearchPicker({ restoreFocus: false });
         state.editorOpenSeq++;
         state.fpReqSeq++;
         state.edTestSeq++;
@@ -1354,6 +1371,7 @@
     const menuHadFocus = Boolean(ae && ae.closest && ae.closest(".rx-menu.open, .popover.open"));
     state.popTrigger = null;
     $$(".rx-menu.open, .popover.open").forEach((el) => el.classList.remove("open"));
+    resetSearchPickerState();
     $$(".ctx-row.sub-open").forEach((r) => r.classList.remove("sub-open"));
     $$(".rx-menu .is-focus").forEach((x) => x.classList.remove("is-focus"));
     $$(".chain-node.is-open").forEach((el) => el.classList.remove("is-open"));
@@ -5076,6 +5094,917 @@
   }
 
   // --------------------------------------------------------------------------
+  // Roxy-style Language & Timezone Catalogs + Searchable Dropdown Picker (v2.4.2)
+  // --------------------------------------------------------------------------
+  const LANG_CATALOG_RAW = Object.freeze([
+    ["zh-CN", "中文 (简体)", "中文 (简体)", "Chinese Simplified China"],
+    ["zh-TW", "中文 (繁体 · 台湾)", "繁體中文 (台灣)", "Chinese Traditional Taiwan"],
+    ["zh-HK", "中文 (繁体 · 香港)", "繁體中文 (香港)", "Chinese Traditional Hong Kong"],
+    ["zh-SG", "中文 (新加坡)", "中文 (新加坡)", "Chinese Simplified Singapore"],
+    ["zh-MO", "中文 (澳门)", "繁體中文 (澳門)", "Chinese Traditional Macao"],
+    ["en-US", "英语 (美国)", "English (United States)", "English US America"],
+    ["en-GB", "英语 (英国)", "English (United Kingdom)", "English UK Britain"],
+    ["en-CA", "英语 (加拿大)", "English (Canada)", "English Canada"],
+    ["en-AU", "英语 (澳大利亚)", "English (Australia)", "English Australia"],
+    ["en-NZ", "英语 (新西兰)", "English (New Zealand)", "English New Zealand"],
+    ["en-IN", "英语 (印度)", "English (India)", "English India"],
+    ["en-SG", "英语 (新加坡)", "English (Singapore)", "English Singapore"],
+    ["en-IE", "英语 (爱尔兰)", "English (Ireland)", "English Ireland"],
+    ["en-ZA", "英语 (南非)", "English (South Africa)", "English South Africa"],
+    ["en-PH", "英语 (菲律宾)", "English (Philippines)", "English Philippines"],
+    ["en-HK", "英语 (香港)", "English (Hong Kong)", "English Hong Kong"],
+    ["ja-JP", "日语 (日本)", "日本語", "Japanese Japan"],
+    ["ko-KR", "韩语 (韩国)", "한국어", "Korean South Korea"],
+    ["fr-FR", "法语 (法国)", "Français (France)", "French France"],
+    ["fr-CA", "法语 (加拿大)", "Français (Canada)", "French Canada"],
+    ["fr-CH", "法语 (瑞士)", "Français (Suisse)", "French Switzerland"],
+    ["fr-BE", "法语 (比利时)", "Français (Belgique)", "French Belgium"],
+    ["de-DE", "德语 (德国)", "Deutsch (Deutschland)", "German Germany"],
+    ["de-AT", "德语 (奥地利)", "Deutsch (Österreich)", "German Austria"],
+    ["de-CH", "德语 (瑞士)", "Deutsch (Schweiz)", "German Switzerland"],
+    ["es-ES", "西班牙语 (西班牙)", "Español (España)", "Spanish Spain"],
+    ["es-MX", "西班牙语 (墨西哥)", "Español (México)", "Spanish Mexico"],
+    ["es-US", "西班牙语 (美国)", "Español (Estados Unidos)", "Spanish US"],
+    ["es-AR", "西班牙语 (阿根廷)", "Español (Argentina)", "Spanish Argentina"],
+    ["es-CO", "西班牙语 (哥伦比亚)", "Español (Colombia)", "Spanish Colombia"],
+    ["es-CL", "西班牙语 (智利)", "Español (Chile)", "Spanish Chile"],
+    ["es-PE", "西班牙语 (秘鲁)", "Español (Perú)", "Spanish Peru"],
+    ["es-419", "西班牙语 (拉丁美洲)", "Español (Latinoamérica)", "Spanish Latin America"],
+    ["pt-BR", "葡萄牙语 (巴西)", "Português (Brasil)", "Portuguese Brazil"],
+    ["pt-PT", "葡萄牙语 (葡萄牙)", "Português (Portugal)", "Portuguese Portugal"],
+    ["ru-RU", "俄语 (俄罗斯)", "Русский", "Russian Russia"],
+    ["uk-UA", "乌克兰语 (乌克兰)", "Українська", "Ukrainian Ukraine"],
+    ["it-IT", "意大利语 (意大利)", "Italiano (Italia)", "Italian Italy"],
+    ["it-CH", "意大利语 (瑞士)", "Italiano (Svizzera)", "Italian Switzerland"],
+    ["nl-NL", "荷兰语 (荷兰)", "Nederlands (Nederland)", "Dutch Netherlands"],
+    ["nl-BE", "荷兰语 (比利时)", "Nederlands (België)", "Dutch Belgium"],
+    ["pl-PL", "波兰语 (波兰)", "Polski", "Polish Poland"],
+    ["tr-TR", "土耳其语 (土耳其)", "Türkçe", "Turkish Turkey"],
+    ["ar-SA", "阿拉伯语 (沙特阿拉伯)", "العربية (السعودية)", "Arabic Saudi Arabia"],
+    ["ar-AE", "阿拉伯语 (阿联酋)", "العربية (الإمارات)", "Arabic UAE"],
+    ["ar-EG", "阿拉伯语 (埃及)", "العربية (مصر)", "Arabic Egypt"],
+    ["ar-MA", "阿拉伯语 (摩洛哥)", "العربية (المغرب)", "Arabic Morocco"],
+    ["th-TH", "泰语 (泰国)", "ไทย", "Thai Thailand"],
+    ["vi-VN", "越南语 (越南)", "Tiếng Việt", "Vietnamese Vietnam"],
+    ["id-ID", "印度尼西亚语 (印尼)", "Bahasa Indonesia", "Indonesian Indonesia"],
+    ["ms-MY", "马来语 (马来西亚)", "Bahasa Melayu", "Malay Malaysia"],
+    ["fil-PH", "菲律宾语 (菲律宾)", "Filipino", "Filipino Tagalog Philippines"],
+    ["hi-IN", "印地语 (印度)", "हिन्दी", "Hindi India"],
+    ["bn-BD", "孟加拉语 (孟加拉国)", "বাংলা", "Bengali Bangla Bangladesh"],
+    ["ta-IN", "泰米尔语 (印度)", "தமிழ்", "Tamil India"],
+    ["ur-PK", "乌尔都语 (巴基斯坦)", "اردو", "Urdu Pakistan"],
+    ["fa-IR", "波斯语 (伊朗)", "فارسی", "Persian Farsi Iran"],
+    ["he-IL", "希伯来语 (以色列)", "עברית", "Hebrew Israel"],
+    ["el-GR", "希腊语 (希腊)", "Ελληνικά", "Greek Greece"],
+    ["sv-SE", "瑞典语 (瑞典)", "Svenska", "Swedish Sweden"],
+    ["nb-NO", "挪威语 (挪威)", "Norsk bokmål", "Norwegian Bokmal Norway"],
+    ["da-DK", "丹麦语 (丹麦)", "Dansk", "Danish Denmark"],
+    ["fi-FI", "芬兰语 (芬兰)", "Suomi", "Finnish Finland"],
+    ["is-IS", "冰岛语 (冰岛)", "Íslenska", "Icelandic Iceland"],
+    ["cs-CZ", "捷克语 (捷克)", "Čeština", "Czech Czechia"],
+    ["sk-SK", "斯洛伐克语 (斯洛伐克)", "Slovenčina", "Slovak Slovakia"],
+    ["hu-HU", "匈牙利语 (匈牙利)", "Magyar", "Hungarian Hungary"],
+    ["ro-RO", "罗马尼亚语 (罗马尼亚)", "Română", "Romanian Romania"],
+    ["bg-BG", "保加利亚语 (保加利亚)", "Български", "Bulgarian Bulgaria"],
+    ["hr-HR", "克罗地亚语 (克罗地亚)", "Hrvatski", "Croatian Croatia"],
+    ["sr-RS", "塞尔维亚语 (塞尔维亚)", "Српски", "Serbian Serbia"],
+    ["sl-SI", "斯洛文尼亚语 (斯洛文尼亚)", "Slovenščina", "Slovenian Slovenia"],
+    ["be-BY", "白俄罗斯语 (白俄罗斯)", "Беларуская", "Belarusian Belarus"],
+    ["lt-LT", "立陶宛语 (立陶宛)", "Lietuvių", "Lithuanian Lithuania"],
+    ["lv-LV", "拉脱维亚语 (拉脱维亚)", "Latviešu", "Latvian Latvia"],
+    ["et-EE", "爱沙尼亚语 (爱沙尼亚)", "Eesti", "Estonian Estonia"],
+    ["ca-ES", "加泰罗尼亚语 (西班牙)", "Català", "Catalan Spain"],
+    ["eu-ES", "巴斯克语 (西班牙)", "Euskara", "Basque Spain"],
+    ["gl-ES", "加利西亚语 (西班牙)", "Galego", "Galician Spain"],
+    ["ga-IE", "爱尔兰语 (爱尔兰)", "Gaeilge", "Irish Ireland"],
+    ["sq-AL", "阿尔巴尼亚语 (阿尔巴尼亚)", "Shqip", "Albanian Albania"],
+    ["kk-KZ", "哈萨克语 (哈萨克斯坦)", "Қазақ тілі", "Kazakh Kazakhstan"],
+    ["uz-UZ", "乌兹别克语 (乌兹别克斯坦)", "Oʻzbek", "Uzbek Uzbekistan"],
+    ["my-MM", "缅甸语 (缅甸)", "မြန်မာ", "Burmese Myanmar"],
+    ["km-KH", "高棉语 (柬埔寨)", "ខ្មែរ", "Khmer Cambodia"],
+    ["lo-LA", "老挝语 (老挝)", "ລາວ", "Lao Laos"],
+    ["ne-NP", "尼泊尔语 (尼泊尔)", "नेपाली", "Nepali Nepal"],
+    ["si-LK", "僧伽罗语 (斯里兰卡)", "සිංහල", "Sinhala Sri Lanka"],
+    ["mn-MN", "蒙古语 (蒙古)", "Монгол", "Mongolian Mongolia"],
+    ["ka-GE", "格鲁吉亚语 (格鲁吉亚)", "ქართული", "Georgian Georgia"],
+    ["hy-AM", "亚美尼亚语 (亚美尼亚)", "Հայերեն", "Armenian Armenia"],
+    ["az-AZ", "阿塞拜疆语 (阿塞拜疆)", "Azərbaycan", "Azerbaijani Azerbaijan"],
+    ["sw-KE", "斯瓦希里语 (肯尼亚)", "Kiswahili", "Swahili Kenya"],
+    ["af-ZA", "南非荷兰语 (南非)", "Afrikaans", "Afrikaans South Africa"],
+    ["zu-ZA", "祖鲁语 (南非)", "isiZulu", "Zulu South Africa"],
+    ["am-ET", "阿姆哈拉语 (埃塞俄比亚)", "አማርኛ", "Amharic Ethiopia"],
+  ]);
+
+  const LANG_CATALOG = Object.freeze(LANG_CATALOG_RAW.map(([code, zh, native, en]) => {
+    const primaryLabel = zh === native ? zh : `${zh} - ${native}`;
+    return Object.freeze({
+      value: code,
+      code,
+      zh,
+      native,
+      en,
+      primaryLabel,
+      subLabel: en,
+      codeBadge: code,
+      offsetBadge: "",
+      curated: true,
+      searchText: `${code} ${zh} ${native} ${en}`.toLowerCase(),
+    });
+  }));
+  const LANG_BY_CODE = new Map(LANG_CATALOG.map((it) => [it.code.toLowerCase(), it]));
+
+  function buildLanguageStack(codeRaw) {
+    const code = asStr(codeRaw).trim();
+    if (!code) return "";
+    const parts = code.split("-");
+    if (parts.length >= 2) {
+      const base = parts[0].toLowerCase();
+      if (base && base !== code.toLowerCase()) return `${code},${base}`;
+    }
+    return code;
+  }
+
+  function lookupLanguageEntry(codeRaw) {
+    const k = asStr(codeRaw).trim().toLowerCase();
+    return k ? (LANG_BY_CODE.get(k) || null) : null;
+  }
+
+  function formatLanguageTrigger(codeRaw) {
+    const code = asStr(codeRaw).trim();
+    const hit = lookupLanguageEntry(code);
+    if (hit) {
+      return { main: hit.primaryLabel, codeBadge: hit.code, fullLabel: `${hit.primaryLabel} · ${hit.code}` };
+    }
+    if (!code) return { main: "选择语言…", codeBadge: "", fullLabel: "选择语言" };
+    return { main: "自定义语言", codeBadge: code, fullLabel: `自定义语言 · ${code}` };
+  }
+
+  function formatLanguageShort(codeRaw) {
+    const code = asStr(codeRaw).trim();
+    const hit = lookupLanguageEntry(code);
+    if (hit) return `${hit.zh} · ${hit.code}`;
+    return code || "en-US";
+  }
+
+  const TZ_CURATED_RAW = Object.freeze([
+    ["Asia/Shanghai", "中国 / 上海", "北京 深圳 广州 杭州 成都 重庆 China Shanghai Beijing CST"],
+    ["Asia/Hong_Kong", "中国 / 香港", "China Hong Kong HKT"],
+    ["Asia/Taipei", "中国 / 台北", "台湾 高雄 China Taiwan Taipei"],
+    ["Asia/Macau", "中国 / 澳门", "China Macau Macao"],
+    ["Asia/Urumqi", "中国 / 乌鲁木齐", "新疆 China Urumqi Xinjiang"],
+    ["Asia/Tokyo", "日本 / 东京", "大阪 京都 名古屋 Japan Tokyo Osaka JST"],
+    ["Asia/Seoul", "韩国 / 首尔", "釜山 South Korea Seoul Busan KST"],
+    ["Asia/Singapore", "新加坡", "Singapore SGT"],
+    ["America/New_York", "美国 / 纽约", "华盛顿 波士顿 迈阿密 亚特兰大 美东 United States US New York Washington Boston Miami EST EDT Eastern"],
+    ["America/Chicago", "美国 / 芝加哥", "达拉斯 休斯顿 奥斯汀 美中 United States US Chicago Dallas Houston CST CDT Central"],
+    ["America/Denver", "美国 / 丹佛", "盐湖城 United States US Denver Salt Lake City MST MDT Mountain"],
+    ["America/Los_Angeles", "美国 / 洛杉矶", "旧金山 硅谷 西雅图 圣地亚哥 拉斯维加斯 美西 United States US Los Angeles San Francisco Seattle PST PDT Pacific"],
+    ["America/Phoenix", "美国 / 菲尼克斯", "凤凰城 亚利桑那 United States US Phoenix Arizona"],
+    ["America/Anchorage", "美国 / 安克雷奇", "阿拉斯加 United States US Anchorage Alaska"],
+    ["Pacific/Honolulu", "美国 / 檀香山 (夏威夷)", "火奴鲁鲁 United States US Honolulu Hawaii"],
+    ["America/Detroit", "美国 / 底特律", "United States US Detroit"],
+    ["America/Toronto", "加拿大 / 多伦多", "蒙特利尔 渥太华 Canada Toronto Montreal Ottawa"],
+    ["America/Vancouver", "加拿大 / 温哥华", "Canada Vancouver"],
+    ["America/Edmonton", "加拿大 / 埃德蒙顿", "卡尔加里 Canada Edmonton Calgary"],
+    ["America/Winnipeg", "加拿大 / 温尼伯", "Canada Winnipeg"],
+    ["America/Halifax", "加拿大 / 哈利法克斯", "Canada Halifax"],
+    ["Europe/London", "英国 / 伦敦", "曼彻斯特 爱丁堡 United Kingdom UK London GMT BST"],
+    ["Europe/Dublin", "爱尔兰 / 都柏林", "Ireland Dublin"],
+    ["Europe/Paris", "法国 / 巴黎", "里昂 马赛 France Paris CET CEST"],
+    ["Europe/Berlin", "德国 / 柏林", "法兰克福 慕尼黑 汉堡 Germany Berlin Frankfurt Munich CET CEST"],
+    ["Europe/Amsterdam", "荷兰 / 阿姆斯特丹", "鹿特丹 Netherlands Amsterdam"],
+    ["Europe/Brussels", "比利时 / 布鲁塞尔", "Belgium Brussels"],
+    ["Europe/Luxembourg", "卢森堡", "Luxembourg"],
+    ["Europe/Zurich", "瑞士 / 苏黎世", "日内瓦 Switzerland Zurich Geneva"],
+    ["Europe/Vienna", "奥地利 / 维也纳", "Austria Vienna"],
+    ["Europe/Madrid", "西班牙 / 马德里", "巴塞罗那 Spain Madrid Barcelona"],
+    ["Europe/Lisbon", "葡萄牙 / 里斯本", "波尔图 Portugal Lisbon"],
+    ["Europe/Rome", "意大利 / 罗马", "米兰 威尼斯 Italy Rome Milan"],
+    ["Europe/Stockholm", "瑞典 / 斯德哥尔摩", "Sweden Stockholm"],
+    ["Europe/Oslo", "挪威 / 奥斯陆", "Norway Oslo"],
+    ["Europe/Copenhagen", "丹麦 / 哥本哈根", "Denmark Copenhagen"],
+    ["Europe/Helsinki", "芬兰 / 赫尔辛基", "Finland Helsinki"],
+    ["Atlantic/Reykjavik", "冰岛 / 雷克雅未克", "Iceland Reykjavik"],
+    ["Europe/Warsaw", "波兰 / 华沙", "Poland Warsaw"],
+    ["Europe/Prague", "捷克 / 布拉格", "Czech Prague"],
+    ["Europe/Budapest", "匈牙利 / 布达佩斯", "Hungary Budapest"],
+    ["Europe/Bucharest", "罗马尼亚 / 布加勒斯特", "Romania Bucharest"],
+    ["Europe/Sofia", "保加利亚 / 索菲亚", "Bulgaria Sofia"],
+    ["Europe/Athens", "希腊 / 雅典", "Greece Athens"],
+    ["Europe/Istanbul", "土耳其 / 伊斯坦布尔", "安卡拉 Turkey Istanbul"],
+    ["Europe/Kyiv", "乌克兰 / 基辅", "Ukraine Kyiv Kiev"],
+    ["Europe/Moscow", "俄罗斯 / 莫斯科", "圣彼得堡 Russia Moscow MSK"],
+    ["Europe/Minsk", "白俄罗斯 / 明斯克", "Belarus Minsk"],
+    ["Europe/Belgrade", "塞尔维亚 / 贝尔格莱德", "Serbia Belgrade"],
+    ["Europe/Zagreb", "克罗地亚 / 萨格勒布", "Croatia Zagreb"],
+    ["Europe/Bratislava", "斯洛伐克 / 布拉迪斯拉发", "Slovakia Bratislava"],
+    ["Europe/Ljubljana", "斯洛文尼亚 / 卢布尔雅那", "Slovenia Ljubljana"],
+    ["Europe/Vilnius", "立陶宛 / 维尔纽斯", "Lithuania Vilnius"],
+    ["Europe/Riga", "拉脱维亚 / 里加", "Latvia Riga"],
+    ["Europe/Tallinn", "爱沙尼亚 / 塔林", "Estonia Tallinn"],
+    ["Asia/Novosibirsk", "俄罗斯 / 新西伯利亚", "Russia Novosibirsk"],
+    ["Asia/Vladivostok", "俄罗斯 / 海参崴", "符拉迪沃斯托克 Russia Vladivostok"],
+    ["Australia/Sydney", "澳大利亚 / 悉尼", "堪培拉 Australia Sydney Canberra AEST AEDT"],
+    ["Australia/Melbourne", "澳大利亚 / 墨尔本", "Australia Melbourne"],
+    ["Australia/Brisbane", "澳大利亚 / 布里斯班", "Australia Brisbane"],
+    ["Australia/Adelaide", "澳大利亚 / 阿德莱德", "Australia Adelaide"],
+    ["Australia/Perth", "澳大利亚 / 珀斯", "Australia Perth"],
+    ["Pacific/Auckland", "新西兰 / 奥克兰", "惠灵顿 New Zealand Auckland"],
+    ["Pacific/Fiji", "斐济 / 苏瓦", "Fiji Suva"],
+    ["Pacific/Guam", "关岛", "Guam"],
+    ["Asia/Bangkok", "泰国 / 曼谷", "清迈 普吉 Thailand Bangkok"],
+    ["Asia/Ho_Chi_Minh", "越南 / 胡志明市", "河内 西贡 Vietnam Ho Chi Minh Hanoi Saigon"],
+    ["Asia/Jakarta", "印尼 / 雅加达", "印度尼西亚 Indonesia Jakarta"],
+    ["Asia/Makassar", "印尼 / 望加锡", "巴厘岛 Indonesia Makassar Bali"],
+    ["Asia/Kuala_Lumpur", "马来西亚 / 吉隆坡", "槟城 Malaysia Kuala Lumpur"],
+    ["Asia/Manila", "菲律宾 / 马尼拉", "宿务 Philippines Manila"],
+    ["Asia/Yangon", "缅甸 / 仰光", "Myanmar Burma Yangon"],
+    ["Asia/Phnom_Penh", "柬埔寨 / 金边", "Cambodia Phnom Penh"],
+    ["Asia/Vientiane", "老挝 / 万象", "Laos Vientiane"],
+    ["Asia/Ulaanbaatar", "蒙古 / 乌兰巴托", "Mongolia Ulaanbaatar"],
+    ["Asia/Kolkata", "印度 / 加尔各答 · 孟买", "新德里 班加罗尔 India Kolkata Calcutta Mumbai Delhi IST"],
+    ["Asia/Dhaka", "孟加拉国 / 达卡", "Bangladesh Dhaka"],
+    ["Asia/Karachi", "巴基斯坦 / 卡拉奇", "伊斯兰堡 拉合尔 Pakistan Karachi"],
+    ["Asia/Kathmandu", "尼泊尔 / 加德满都", "Nepal Kathmandu"],
+    ["Asia/Colombo", "斯里兰卡 / 科伦坡", "Sri Lanka Colombo"],
+    ["Asia/Almaty", "哈萨克斯坦 / 阿拉木图", "阿斯塔纳 Kazakhstan Almaty"],
+    ["Asia/Tashkent", "乌兹别克斯坦 / 塔什干", "Uzbekistan Tashkent"],
+    ["Asia/Baku", "阿塞拜疆 / 巴库", "Azerbaijan Baku"],
+    ["Asia/Tbilisi", "格鲁吉亚 / 第比利斯", "Georgia Tbilisi"],
+    ["Asia/Yerevan", "亚美尼亚 / 埃里温", "Armenia Yerevan"],
+    ["Asia/Dubai", "阿联酋 / 迪拜", "阿布扎比 UAE Dubai Abu Dhabi"],
+    ["Asia/Riyadh", "沙特 / 利雅得", "吉达 Saudi Arabia Riyadh"],
+    ["Asia/Qatar", "卡塔尔 / 多哈", "Qatar Doha"],
+    ["Asia/Kuwait", "科威特", "Kuwait"],
+    ["Asia/Jerusalem", "以色列 / 耶路撒冷", "特拉维夫 Israel Jerusalem Tel Aviv"],
+    ["Asia/Tehran", "伊朗 / 德黑兰", "Iran Tehran"],
+    ["Asia/Baghdad", "伊拉克 / 巴格达", "Iraq Baghdad"],
+    ["Asia/Amman", "约旦 / 安曼", "Jordan Amman"],
+    ["Asia/Beirut", "黎巴嫩 / 贝鲁特", "Lebanon Beirut"],
+    ["America/Mexico_City", "墨西哥 / 墨西哥城", "Mexico City"],
+    ["America/Tijuana", "墨西哥 / 蒂华纳", "Mexico Tijuana"],
+    ["America/Cancun", "墨西哥 / 坎昆", "Mexico Cancun"],
+    ["America/Sao_Paulo", "巴西 / 圣保罗", "里约热内卢 Brazil Sao Paulo Rio"],
+    ["America/Argentina/Buenos_Aires", "阿根廷 / 布宜诺斯艾利斯", "Argentina Buenos Aires"],
+    ["America/Bogota", "哥伦比亚 / 波哥大", "Colombia Bogota"],
+    ["America/Lima", "秘鲁 / 利马", "Peru Lima"],
+    ["America/Santiago", "智利 / 圣地亚哥", "Chile Santiago"],
+    ["America/Caracas", "委内瑞拉 / 加拉加斯", "Venezuela Caracas"],
+    ["America/Panama", "巴拿马", "Panama"],
+    ["America/Costa_Rica", "哥斯达黎加", "Costa Rica"],
+    ["America/Guayaquil", "厄瓜多尔 / 瓜亚基尔", "基多 Ecuador Guayaquil"],
+    ["America/Montevideo", "乌拉圭 / 蒙得维的亚", "Uruguay Montevideo"],
+    ["America/Havana", "古巴 / 哈瓦那", "Cuba Havana"],
+    ["Africa/Cairo", "埃及 / 开罗", "Egypt Cairo"],
+    ["Africa/Johannesburg", "南非 / 约翰内斯堡", "开普敦 South Africa Johannesburg Cape Town"],
+    ["Africa/Lagos", "尼日利亚 / 拉各斯", "Nigeria Lagos"],
+    ["Africa/Nairobi", "肯尼亚 / 内罗毕", "Kenya Nairobi"],
+    ["Africa/Casablanca", "摩洛哥 / 卡萨布兰卡", "Morocco Casablanca"],
+    ["Africa/Algiers", "阿尔及利亚 / 阿尔及尔", "Algeria Algiers"],
+    ["Africa/Tunis", "突尼斯", "Tunisia Tunis"],
+    ["Africa/Accra", "加纳 / 阿克拉", "Ghana Accra"],
+    ["Africa/Addis_Ababa", "埃塞俄比亚 / 亚的斯亚贝巴", "Ethiopia Addis Ababa"],
+    ["UTC", "协调世界时", "格林威治标准时间 UTC GMT Coordinated Universal Time"],
+  ]);
+
+  const TZ_REGION_ZH = Object.freeze(Object.assign(Object.create(null), {
+    Africa: "非洲",
+    America: "美洲",
+    Antarctica: "南极洲",
+    Arctic: "北极",
+    Asia: "亚洲",
+    Atlantic: "大西洋",
+    Australia: "大洋洲",
+    Europe: "欧洲",
+    Indian: "印度洋",
+    Pacific: "太平洋",
+    Etc: "通用",
+  }));
+
+  function computeTzOffsetInfo(tz, refDate = new Date()) {
+    try {
+      const fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        timeZoneName: "longOffset",
+        year: "numeric",
+      });
+      const parts = fmt.formatToParts(refDate);
+      const raw = parts.find((p) => p.type === "timeZoneName")?.value || "";
+      if (raw === "GMT" || raw === "UTC") {
+        return { offsetStr: "UTC+00:00", offsetMin: 0, aliases: "utc utc+0 utc-0 utc+00:00 gmt gmt+0 +0 +00:00" };
+      }
+      const m = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(raw);
+      if (m) {
+        const sign = m[1];
+        const hNum = Number(m[2]);
+        const mNum = Number(m[3] || 0);
+        const hh = String(hNum).padStart(2, "0");
+        const mm = String(mNum).padStart(2, "0");
+        const offsetStr = `UTC${sign}${hh}:${mm}`;
+        const offsetMin = (sign === "-" ? -1 : 1) * (hNum * 60 + mNum);
+        const shortH = mNum === 0 ? `${sign}${hNum}` : `${sign}${hNum}:${mm}`;
+        const padH = `${sign}${hh}:${mm}`;
+        const aliases = `utc${shortH} gmt${shortH} utc${padH} gmt${padH} ${shortH} ${padH}`;
+        return { offsetStr, offsetMin, aliases };
+      }
+    } catch {}
+    return { offsetStr: "", offsetMin: 9999, aliases: "" };
+  }
+
+  let tzCatalogCache = null;
+  let tzByIdCache = null;
+
+  function buildDynamicTzLabel(id) {
+    const segs = asStr(id).split("/");
+    if (segs.length >= 2) {
+      const reg = TZ_REGION_ZH[segs[0]] || segs[0];
+      const city = segs.slice(1).join(" / ").replace(/_/g, " ");
+      return `${reg} / ${city}`;
+    }
+    return asStr(id).replace(/_/g, " ");
+  }
+
+  function getTimezoneCatalog() {
+    if (tzCatalogCache) return tzCatalogCache;
+    const refDate = new Date();
+    const seen = new Set();
+    const curatedItems = [];
+    for (const [id, zh, en] of TZ_CURATED_RAW) {
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const off = computeTzOffsetInfo(id, refDate);
+      curatedItems.push(Object.freeze({
+        value: id,
+        id,
+        zh,
+        en,
+        primaryLabel: zh,
+        subLabel: "",
+        codeBadge: id,
+        offsetBadge: off.offsetStr,
+        offsetStr: off.offsetStr,
+        offsetMin: off.offsetMin,
+        curated: true,
+        searchText: `${id} ${zh} ${en} ${off.offsetStr} ${off.aliases}`.toLowerCase(),
+      }));
+    }
+    const extraItems = [];
+    let dynamicZones = [];
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function") {
+        dynamicZones = Intl.supportedValuesOf("timeZone");
+      }
+    } catch {}
+    for (const rawId of dynamicZones) {
+      const id = asStr(rawId).trim();
+      if (!id) continue;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const zh = buildDynamicTzLabel(id);
+      const off = computeTzOffsetInfo(id, refDate);
+      extraItems.push(Object.freeze({
+        value: id,
+        id,
+        zh,
+        en: id.replace(/[/_]/g, " "),
+        primaryLabel: zh,
+        subLabel: "",
+        codeBadge: id,
+        offsetBadge: off.offsetStr,
+        offsetStr: off.offsetStr,
+        offsetMin: off.offsetMin,
+        curated: false,
+        searchText: `${id} ${zh} ${id.replace(/[/_]/g, " ")} ${off.offsetStr} ${off.aliases}`.toLowerCase(),
+      }));
+    }
+    extraItems.sort((a, b) => (a.offsetMin - b.offsetMin) || a.id.localeCompare(b.id));
+    tzCatalogCache = Object.freeze([...curatedItems, ...extraItems]);
+    tzByIdCache = new Map(tzCatalogCache.map((it) => [it.id.toLowerCase(), it]));
+    return tzCatalogCache;
+  }
+
+  function lookupTimezoneEntry(tzRaw) {
+    const k = asStr(tzRaw).trim().toLowerCase();
+    if (!k) return null;
+    if (!tzByIdCache) getTimezoneCatalog();
+    return tzByIdCache.get(k) || null;
+  }
+
+  function formatTimezoneTrigger(tzRaw) {
+    const tz = asStr(tzRaw).trim();
+    const hit = lookupTimezoneEntry(tz);
+    if (hit) {
+      const meta = hit.offsetStr ? `${hit.id} (${hit.offsetStr})` : hit.id;
+      return { main: hit.zh, codeBadge: meta, fullLabel: `${hit.zh} · ${meta}` };
+    }
+    if (!tz) return { main: "选择时区…", codeBadge: "", fullLabel: "选择时区" };
+    const off = computeTzOffsetInfo(tz);
+    const meta = off.offsetStr ? `${tz} (${off.offsetStr})` : tz;
+    return { main: "自定义时区", codeBadge: meta, fullLabel: `自定义时区 · ${meta}` };
+  }
+
+  function formatTimezoneShort(tzRaw) {
+    const tz = asStr(tzRaw).trim();
+    const hit = lookupTimezoneEntry(tz);
+    if (hit) return `${hit.zh} · ${hit.id}`;
+    return tz || "America/New_York";
+  }
+
+  function filterSearchPickerOptions(options, rawQuery) {
+    const trimmed = asStr(rawQuery).trim();
+    if (!trimmed) return options.slice();
+    const qLow = trimmed.toLowerCase();
+    const tokens = qLow.split(/\s+/).filter(Boolean);
+    const scored = [];
+    let exactMatch = false;
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      const hay = opt.searchText || `${opt.value} ${opt.primaryLabel}`.toLowerCase();
+      let ok = true;
+      for (let t = 0; t < tokens.length; t++) {
+        if (!hay.includes(tokens[t])) { ok = false; break; }
+      }
+      if (!ok) continue;
+      const valLow = opt.value.toLowerCase();
+      if (valLow === qLow) exactMatch = true;
+      let rank = 4;
+      if (valLow === qLow) rank = 0;
+      else if (valLow.startsWith(qLow)) rank = 1;
+      else if (asStr(opt.primaryLabel).toLowerCase().startsWith(qLow)) rank = 2;
+      else if (opt.curated) rank = 3;
+      scored.push({ opt, rank, idx: i });
+    }
+    scored.sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx));
+    const out = scored.map((x) => x.opt);
+    if (!exactMatch) {
+      out.push({
+        value: trimmed,
+        isCustom: true,
+        primaryLabel: `使用自定义值: "${trimmed}"`,
+        subLabel: "",
+        codeBadge: "自定义",
+        offsetBadge: "",
+      });
+    }
+    return out;
+  }
+
+  const searchPickerState = {
+    activeKey: "",
+    trigger: null,
+    options: [],
+    rendered: [],
+    activeIdx: -1,
+    selectedValue: "",
+    onSelect: null,
+    flipped: false,
+  };
+
+  function resetSearchPickerState() {
+    if (searchPickerState.trigger) {
+      searchPickerState.trigger.setAttribute("aria-expanded", "false");
+      searchPickerState.trigger.classList.remove("is-open");
+    }
+    const inp = $("#sp-search-input");
+    if (inp) {
+      inp.value = "";
+      inp.removeAttribute("aria-activedescendant");
+    }
+    searchPickerState.activeKey = "";
+    searchPickerState.trigger = null;
+    searchPickerState.options = [];
+    searchPickerState.rendered = [];
+    searchPickerState.activeIdx = -1;
+    searchPickerState.selectedValue = "";
+    searchPickerState.onSelect = null;
+    searchPickerState.flipped = false;
+  }
+
+  function closeSearchPicker({ restoreFocus = false } = {}) {
+    const pop = $("#pop-searchable-select");
+    const prevTrigger = searchPickerState.trigger;
+    if (pop) pop.classList.remove("open");
+    if (prevTrigger && state.popTrigger === prevTrigger) state.popTrigger = null;
+    if (prevTrigger && state.menuReturnFocus === prevTrigger) {
+      state.menuReturnFocus = null;
+      state.menuReturnKey = null;
+    }
+    resetSearchPickerState();
+    if (restoreFocus && prevTrigger && prevTrigger.isConnected !== false) {
+      try { prevTrigger.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function positionSearchPicker(pop, trigger) {
+    if (!pop || !trigger) return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const a = typeof trigger.getBoundingClientRect === "function"
+      ? trigger.getBoundingClientRect()
+      : { left: 0, right: 320, top: 0, bottom: 32, width: 320, height: 32 };
+    const width = Math.round(Math.min(vw - 16, Math.max(320, a.width || 320)));
+    pop.style.width = `${width}px`;
+    const listEl = $("#sp-option-list");
+    const spaceBelow = Math.max(0, vh - a.bottom - 12);
+    const spaceAbove = Math.max(0, a.top - 12);
+    const searchChromeH = 48;
+    const flipUp = spaceBelow < 280 && spaceAbove > spaceBelow;
+    searchPickerState.flipped = flipUp;
+    const availH = flipUp ? spaceAbove : spaceBelow;
+    const listMaxH = Math.max(120, Math.min(260, Math.floor(availH - searchChromeH)));
+    if (listEl) listEl.style.maxHeight = `${listMaxH}px`;
+
+    pop.style.left = "0px";
+    pop.style.top = "0px";
+    pop.classList.add("open");
+    const rect = typeof pop.getBoundingClientRect === "function" ? pop.getBoundingClientRect() : { width, height: 300 };
+    const popW = pop.offsetWidth || rect.width || width;
+    const popH = pop.offsetHeight || rect.height || Math.min(310, listMaxH + searchChromeH);
+    const x = Math.max(8, Math.min(vw - popW - 8, a.left));
+    let y = flipUp ? (a.top - popH - 4) : (a.bottom + 4);
+    y = Math.max(8, Math.min(vh - popH - 8, y));
+    pop.style.left = `${Math.round(x)}px`;
+    pop.style.top = `${Math.round(y)}px`;
+    pop.style.setProperty?.("--menu-origin", `${flipUp ? "bottom" : "top"} left`);
+  }
+
+  function updateSearchPickerActiveDom(scrollIntoView = true) {
+    const listEl = $("#sp-option-list");
+    const inp = $("#sp-search-input");
+    if (!listEl) return;
+    const nodes = $$(".sp-opt", listEl);
+    nodes.forEach((n, idx) => n.classList.toggle("is-active", idx === searchPickerState.activeIdx));
+    const activeNode = nodes[searchPickerState.activeIdx] || null;
+    if (inp) {
+      if (activeNode && activeNode.id) inp.setAttribute("aria-activedescendant", activeNode.id);
+      else inp.removeAttribute("aria-activedescendant");
+    }
+    if (scrollIntoView && activeNode) activeNode.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function renderSearchPickerList(scrollSelected = false) {
+    const listEl = $("#sp-option-list");
+    const inp = $("#sp-search-input");
+    if (!listEl) return;
+    const query = inp ? inp.value : "";
+    const items = filterSearchPickerOptions(searchPickerState.options, query);
+    searchPickerState.rendered = items;
+    const selLow = asStr(searchPickerState.selectedValue).trim().toLowerCase();
+
+    if (!items.length) {
+      searchPickerState.activeIdx = -1;
+      listEl.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "sp-empty";
+      empty.textContent = "无匹配项";
+      listEl.appendChild(empty);
+      if (inp) inp.removeAttribute("aria-activedescendant");
+      return;
+    }
+
+    let selIdx = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (!items[i].isCustom && items[i].value.toLowerCase() === selLow) {
+        selIdx = i;
+        break;
+      }
+    }
+    searchPickerState.activeIdx = (!asStr(query).trim() && selIdx >= 0) ? selIdx : 0;
+
+    listEl.textContent = "";
+    const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : listEl;
+    for (let i = 0; i < items.length; i++) {
+      const opt = items[i];
+      const isSelected = !opt.isCustom && opt.value.toLowerCase() === selLow;
+      const isActive = i === searchPickerState.activeIdx;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.tabIndex = -1;
+      btn.className = "sp-opt" + (opt.isCustom ? " sp-opt-custom" : "") + (isSelected ? " is-selected" : "") + (isActive ? " is-active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      btn.dataset.spIdx = String(i);
+      btn.dataset.spVal = opt.value;
+      if (opt.isCustom) btn.dataset.spCustom = "1";
+      btn.id = `sp-opt-${i}`;
+
+      const main = document.createElement("span");
+      main.className = "sp-opt-main";
+      const title = document.createElement("span");
+      title.className = "sp-opt-title";
+      title.textContent = opt.primaryLabel;
+      main.appendChild(title);
+      if (opt.subLabel) {
+        const sub = document.createElement("span");
+        sub.className = "sp-opt-sub";
+        sub.textContent = opt.subLabel;
+        main.appendChild(sub);
+      }
+      btn.appendChild(main);
+
+      const right = document.createElement("span");
+      right.className = "sp-opt-right";
+      if (opt.codeBadge) {
+        const code = document.createElement("span");
+        code.className = "sp-opt-code mono";
+        code.textContent = opt.codeBadge;
+        right.appendChild(code);
+      }
+      if (opt.offsetBadge) {
+        const off = document.createElement("span");
+        off.className = "sp-opt-offset mono";
+        off.textContent = opt.offsetBadge;
+        right.appendChild(off);
+      }
+      if (isSelected) {
+        const chk = document.createElement("span");
+        chk.className = "sp-opt-check";
+        chk.setAttribute("aria-hidden", "true");
+        chk.innerHTML = CHECK_SM_SVG;
+        right.appendChild(chk);
+      }
+      btn.appendChild(right);
+      frag.appendChild(btn);
+    }
+    if (frag !== listEl) listEl.appendChild(frag);
+
+    if (inp && searchPickerState.activeIdx >= 0) {
+      inp.setAttribute("aria-activedescendant", `sp-opt-${searchPickerState.activeIdx}`);
+    }
+    if (scrollSelected && searchPickerState.activeIdx >= 0) {
+      const target = $$(".sp-opt", listEl)[searchPickerState.activeIdx];
+      target?.scrollIntoView?.({ block: "center" });
+    }
+    if (searchPickerState.flipped && searchPickerState.trigger) {
+      const pop = $("#pop-searchable-select");
+      if (pop && pop.classList.contains("open")) positionSearchPicker(pop, searchPickerState.trigger);
+    }
+  }
+
+  function selectSearchPickerItem(idx) {
+    const item = searchPickerState.rendered[idx] || searchPickerState.rendered[0];
+    if (!item) return;
+    const cb = searchPickerState.onSelect;
+    const val = item.value;
+    closeSearchPicker({ restoreFocus: true });
+    if (typeof cb === "function") cb(val, item);
+  }
+
+  function openSearchPicker({ key, trigger, options, selectedValue, placeholder, onSelect }) {
+    const pop = $("#pop-searchable-select");
+    const inp = $("#sp-search-input");
+    if (!pop || !trigger || trigger.disabled) return;
+    if (typeof getComputedStyle === "function" ? !isShown(trigger) : Boolean(trigger.closest?.(".hidden"))) return;
+    if (searchPickerState.activeKey === key && pop.classList.contains("open")) {
+      closeSearchPicker({ restoreFocus: true });
+      return;
+    }
+    if ($(".rx-menu.open, .popover.open")) closeAllMenus();
+
+    searchPickerState.activeKey = key;
+    searchPickerState.trigger = trigger;
+    searchPickerState.options = options || [];
+    searchPickerState.selectedValue = asStr(selectedValue).trim();
+    searchPickerState.onSelect = onSelect;
+    searchPickerState.flipped = false;
+
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.classList.add("is-open");
+    state.popTrigger = trigger;
+    state.menuReturnFocus = trigger;
+    state.menuReturnKey = "";
+
+    if (inp) {
+      inp.value = "";
+      if (placeholder) inp.placeholder = placeholder;
+    }
+    renderSearchPickerList(false);
+    positionSearchPicker(pop, trigger);
+    const listEl = $("#sp-option-list");
+    if (listEl && searchPickerState.activeIdx >= 0) {
+      const activeNode = $$(".sp-opt", listEl)[searchPickerState.activeIdx];
+      activeNode?.scrollIntoView?.({ block: "center" });
+    }
+    if (inp) {
+      try { inp.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function syncLanguagePickerLabel() {
+    const val = $("#f-language")?.value || "";
+    const fmt = formatLanguageTrigger(val);
+    const lbl = $("#f-lang-picker-label");
+    const code = $("#f-lang-picker-code");
+    const btn = $("#f-lang-picker-btn");
+    if (lbl) lbl.textContent = fmt.main;
+    if (code) code.textContent = fmt.codeBadge;
+    if (btn) btn.title = fmt.fullLabel;
+  }
+
+  function syncTimezonePickerLabel() {
+    const val = $("#f-timezone")?.value || "";
+    const fmt = formatTimezoneTrigger(val);
+    const lbl = $("#f-tz-picker-label");
+    const code = $("#f-tz-picker-code");
+    const btn = $("#f-tz-picker-btn");
+    if (lbl) lbl.textContent = fmt.main;
+    if (code) code.textContent = fmt.codeBadge;
+    if (btn) btn.title = fmt.fullLabel;
+  }
+
+  function syncSpoofModeUI() {
+    const langMode = $("#f-lang-mode")?.value || "automatic";
+    const isLangManual = langMode === "manual";
+    $$("#f-lang-radios .seg-radio").forEach((b) => {
+      const on = b.dataset.langMode === langMode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const langHint = $("#f-lang-mode-hint");
+    if (langHint) {
+      langHint.textContent = "启动时自动根据代理 IP 匹配网站首选语言与语言栈（无代理时跟随本机语言）。";
+      langHint.classList.toggle("hidden", isLangManual);
+    }
+    $("#f-lang-manual-wrap")?.classList.toggle("hidden", !isLangManual);
+    syncLanguagePickerLabel();
+    if (!isLangManual && searchPickerState.activeKey === "language") {
+      closeSearchPicker({ restoreFocus: false });
+    }
+
+    const tzMode = $("#f-tz-mode")?.value || "automatic";
+    const isTzManual = tzMode === "manual";
+    $$("#f-tz-radios .seg-radio").forEach((b) => {
+      const on = b.dataset.tzMode === tzMode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const tzHint = $("#f-tz-mode-hint");
+    if (tzHint) {
+      tzHint.textContent = tzMode === "off"
+        ? "关闭时区伪装，使用本机系统真实时区。"
+        : "启动时自动根据代理 IP 匹配对应 IANA 时区。";
+      tzHint.classList.toggle("hidden", isTzManual);
+    }
+    $("#f-tz-manual-wrap")?.classList.toggle("hidden", !isTzManual);
+    syncTimezonePickerLabel();
+    if (!isTzManual && searchPickerState.activeKey === "timezone") {
+      closeSearchPicker({ restoreFocus: false });
+    }
+  }
+
+  function applyEditorProxyGeoSync() {
+    const g = state.lastProxyGeo; if (!g) return;
+    $("#f-tz-mode").value = "manual"; $("#f-timezone").value = g.timezone;
+    $("#f-geo-mode").value = "manual"; $("#f-geo-lat").value = g.latitude; $("#f-geo-lng").value = g.longitude;
+    $("#f-webrtc-mode").value = "manual"; $("#f-webrtc-ip").value = g.ip;
+    $("#f-lang-mode").value = "manual"; $("#f-language").value = g.language; $("#f-languages").value = g.languages;
+    state.edGeoSyncedKey = state.lastProxyGeoKey; // these values belong to this exit: keep them on save
+    syncWebrtcIpField();
+    syncSpoofModeUI();
+    hintEditorTimezone();
+    renderFingerprintOverview();
+    toast(`已按代理出口 (${g.ip} · ${g.timezone}) 同步时区/定位/WebRTC/语言`);
+  }
+
+  function bindSpoofPickerEvents() {
+    $$("#drawer-editor .d-tab").forEach((b) => {
+      b.onclick = () => {
+        closeSearchPicker({ restoreFocus: false });
+        $$("#drawer-editor .d-tab").forEach((x) => x.classList.toggle("active", x === b));
+        $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === b.dataset.ftab));
+      };
+    });
+    $("#drawer-editor .editor-left")?.addEventListener("scroll", () => {
+      if ($("#pop-searchable-select")?.classList.contains("open")) closeSearchPicker({ restoreFocus: false });
+    }, { passive: true });
+
+    const handleLangModeChanged = () => {
+      syncSpoofModeUI();
+      renderFingerprintOverview();
+    };
+    const handleTzModeChanged = () => {
+      syncSpoofModeUI();
+      hintEditorTimezone();
+      renderFingerprintOverview();
+    };
+    $("#f-lang-mode")?.addEventListener("change", handleLangModeChanged);
+    $("#f-tz-mode")?.addEventListener("change", handleTzModeChanged);
+    $("#f-lang-radios")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-lang-mode]"); if (!b) return;
+      if ($("#f-lang-mode")) $("#f-lang-mode").value = b.dataset.langMode;
+      handleLangModeChanged();
+    });
+    $("#f-tz-radios")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tz-mode]"); if (!b) return;
+      if ($("#f-tz-mode")) $("#f-tz-mode").value = b.dataset.tzMode;
+      handleTzModeChanged();
+    });
+    const openLangPicker = () => {
+      if ($("#f-lang-mode")?.value !== "manual") return;
+      openSearchPicker({
+        key: "language",
+        trigger: $("#f-lang-picker-btn"),
+        options: LANG_CATALOG,
+        selectedValue: $("#f-language")?.value || "",
+        placeholder: "搜索中文名、英文名或语言代码（如 zh-CN / 英语）…",
+        onSelect: (val) => {
+          const langEl = $("#f-language");
+          const langsEl = $("#f-languages");
+          if (langEl) langEl.value = val;
+          if (langsEl) langsEl.value = buildLanguageStack(val);
+          syncLanguagePickerLabel();
+          renderFingerprintOverview();
+        },
+      });
+    };
+    const openTzPicker = () => {
+      if ($("#f-tz-mode")?.value !== "manual") return;
+      openSearchPicker({
+        key: "timezone",
+        trigger: $("#f-tz-picker-btn"),
+        options: getTimezoneCatalog(),
+        selectedValue: $("#f-timezone")?.value || "",
+        placeholder: "搜索国家/城市、IANA 时区或 UTC 偏移（如 纽约 / UTC+8）…",
+        onSelect: (val) => {
+          const tzEl = $("#f-timezone");
+          if (tzEl) {
+            tzEl.value = val;
+            clearFieldError(tzEl);
+          }
+          syncTimezonePickerLabel();
+          hintEditorTimezone();
+          renderFingerprintOverview();
+        },
+      });
+    };
+    $("#f-lang-picker-btn")?.addEventListener("click", openLangPicker);
+    $("#f-lang-picker-btn")?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openLangPicker(); }
+    });
+    $("#f-tz-picker-btn")?.addEventListener("click", openTzPicker);
+    $("#f-tz-picker-btn")?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openTzPicker(); }
+    });
+    $("#f-language")?.addEventListener("input", () => { syncLanguagePickerLabel(); renderFingerprintOverview(); });
+    $("#f-language")?.addEventListener("change", () => { syncLanguagePickerLabel(); renderFingerprintOverview(); });
+    $("#f-timezone")?.addEventListener("input", () => { syncTimezonePickerLabel(); hintEditorTimezone(); renderFingerprintOverview(); });
+
+    $("#sp-search-input")?.addEventListener("input", () => {
+      renderSearchPickerList(false);
+    });
+    $("#sp-search-input")?.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      const total = searchPickerState.rendered.length;
+      if (e.key === "Escape" || e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSearchPicker({ restoreFocus: true });
+      } else if (e.key === "ArrowDown" && total) {
+        e.preventDefault();
+        searchPickerState.activeIdx = (searchPickerState.activeIdx + 1) % total;
+        updateSearchPickerActiveDom(true);
+      } else if (e.key === "ArrowUp" && total) {
+        e.preventDefault();
+        searchPickerState.activeIdx = (searchPickerState.activeIdx - 1 + total) % total;
+        updateSearchPickerActiveDom(true);
+      } else if (e.key === "Home" && total) {
+        e.preventDefault();
+        searchPickerState.activeIdx = 0;
+        updateSearchPickerActiveDom(true);
+      } else if (e.key === "End" && total) {
+        e.preventDefault();
+        searchPickerState.activeIdx = total - 1;
+        updateSearchPickerActiveDom(true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (total) selectSearchPickerItem(searchPickerState.activeIdx >= 0 ? searchPickerState.activeIdx : 0);
+      }
+    });
+    let spPtrX = -1, spPtrY = -1;
+    $("#sp-option-list")?.addEventListener("mousedown", (e) => {
+      if (e.target.closest?.(".sp-opt")) e.preventDefault();
+    });
+    $("#sp-option-list")?.addEventListener("click", (e) => {
+      const btn = e.target.closest?.(".sp-opt");
+      if (!btn) return;
+      const idx = Number(btn.dataset.spIdx);
+      if (Number.isInteger(idx)) selectSearchPickerItem(idx);
+    });
+    $("#sp-option-list")?.addEventListener("pointermove", (e) => {
+      if (e.clientX === spPtrX && e.clientY === spPtrY) return;
+      spPtrX = e.clientX; spPtrY = e.clientY;
+      const btn = e.target.closest?.(".sp-opt");
+      if (!btn) return;
+      const idx = Number(btn.dataset.spIdx);
+      if (!Number.isInteger(idx) || idx === searchPickerState.activeIdx) return;
+      searchPickerState.activeIdx = idx;
+      updateSearchPickerActiveDom(false);
+    });
+  }
+
+  // --------------------------------------------------------------------------
   // Full Dual-Pane Editor (Hardened with Initial Snapshot, Retina & Prefs Preservation)
   // --------------------------------------------------------------------------
   function updateFirefoxProxyWarning() {
@@ -5124,7 +6053,7 @@
   // opened to decide whether a backdrop click would throw edits away.
   function editorFormSignature() {
     return $$("#drawer-editor input, #drawer-editor select, #drawer-editor textarea")
-      .filter((el) => el.type !== "file")
+      .filter((el) => el.type !== "file" && el.dataset?.noDirty !== "1")
       .map((el) => (el.type === "checkbox" || el.type === "radio" ? (el.checked ? "1" : "0") : el.value))
       .join("\u0001");
   }
@@ -5220,10 +6149,22 @@
       : pxCheck.ok
         ? `${sc.toUpperCase()} ${pxCheck.host}:${pxCheck.port}`
         : `${sc.toUpperCase()} 配置不完整`;
+    const langMode = $("#f-lang-mode")?.value || "automatic";
+    const langVal = $("#f-language")?.value.trim() || asStr(fp.language, "en-US");
+    const langOverviewTxt = langMode === "automatic" ? "基于 IP 匹配" : formatLanguageShort(langVal);
+    const tzMode = $("#f-tz-mode")?.value || "automatic";
+    const tzVal = $("#f-timezone")?.value.trim() || asStr(fp.timezone, "America/New_York");
+    const tzOverviewTxt = tzMode === "automatic"
+      ? "基于 IP 匹配"
+      : tzMode === "off"
+        ? "关闭（本机时区）"
+        : formatTimezoneShort(tzVal);
     const rows = [
       ["浏览器内核", `${browserName(bp)} ${asStr(fp.browser?.major)} (${bp === "firefox" ? "Junglefox" : "Chroma"})`],
       ["操作系统", `${osName(os)} · ${$("#f-platform").value || asStr(fp.os?.platform, "-")}`],
       ["代理通道", pxOverviewTxt],
+      ["语言", langOverviewTxt],
+      ["时区", tzOverviewTxt],
       ["屏幕分辨率", `${$("#f-scr-w").value} × ${$("#f-scr-h").value}`],
       // 跟随指纹 ("") saves the fingerprint's own value; none at all = the API is not exposed.
       ["CPU / 内存", `${$("#f-hw").value} 核 / ${(() => {
@@ -5279,6 +6220,7 @@
       setEditorMem(fp.deviceMemory);
       $("#f-touch").value = fp.maxTouchPoints ?? 0;
       snapshotEditorInitial();
+      syncSpoofModeUI();
       renderFingerprintOverview();
       if (!silent) toast(`已同步生成 ${osName(osFamily)} · ${browserName(browserProduct)} 真实硬件指纹`);
       return fp;
@@ -5508,6 +6450,7 @@
       snapshotEditorInitial();
       syncKernelSelectionForBrowser();
       syncEditorSegRadios();
+      syncSpoofModeUI();
       renderFingerprintOverview();
       $$("#drawer-editor .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
       $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === tab));
@@ -10623,7 +11566,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       pressInOverlay = false;
       if (fromInside && e.detail >= 1) return;
       if (overlayClicks.has(e)) return;
-      if (!e.target.closest(".rx-menu, .popover, #btn-ws-switcher, #btn-col-settings, #btn-tabs-settings, [data-act='ctx'], [data-act='proxy-menu'], [data-act='acct-menu'], [data-act='quick-note'], [data-act='quick-tag'], [data-act='launch-err']")) {
+      if (!e.target.closest(".rx-menu, .popover, .sp-trigger, label[for='f-lang-picker-btn'], label[for='f-tz-picker-btn'], #btn-ws-switcher, #btn-col-settings, #btn-tabs-settings, [data-act='ctx'], [data-act='proxy-menu'], [data-act='acct-menu'], [data-act='quick-note'], [data-act='quick-tag'], [data-act='launch-err']")) {
         dismissMenusOutside();
       }
     });
@@ -12325,12 +13268,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     $("#pg-numbers").addEventListener("click", (e) => { const b = e.target.closest("[data-pg]"); if (b) { state.page = Number(b.dataset.pg); renderWindowsTable(); } });
 
     // Dual-pane full editor (Bidirectional sync between native <select> and Roxy segmented radio buttons!)
-    $$("#drawer-editor .d-tab").forEach((b) => {
-      b.onclick = () => {
-        $$("#drawer-editor .d-tab").forEach((x) => x.classList.toggle("active", x === b));
-        $$("#drawer-editor .fpane").forEach((p) => p.classList.toggle("active", p.dataset.fpane === b.dataset.ftab));
-      };
-    });
+    bindSpoofPickerEvents();
 
     const handleOsChanged = () => {
       const os = $("#f-os").value;
@@ -12352,7 +13290,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
 
     $("#f-os").onchange = handleOsChanged;
-    $("#f-timezone").addEventListener("change", hintEditorTimezone);
+    $("#f-timezone").addEventListener("change", () => { syncTimezonePickerLabel(); hintEditorTimezone(); renderFingerprintOverview(); });
     $("#f-timezone").addEventListener("blur", hintEditorTimezone);
     $("#f-browser-product").onchange = handleBrowserChanged;
     // Dirty only while the UA really differs from the one the editor wrote (D2): an untouched or
@@ -12496,17 +13434,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
         $("#proxy-test-res").innerHTML = testResultHtml(false, proxyFailText(proxyErrReason(e?.message)));
       }
     };
-    $("#btn-sync-geoip").onclick = () => {
-      const g = state.lastProxyGeo; if (!g) return;
-      $("#f-tz-mode").value = "manual"; $("#f-timezone").value = g.timezone;
-      $("#f-geo-mode").value = "manual"; $("#f-geo-lat").value = g.latitude; $("#f-geo-lng").value = g.longitude;
-      $("#f-webrtc-mode").value = "manual"; $("#f-webrtc-ip").value = g.ip;
-      $("#f-lang-mode").value = "manual"; $("#f-language").value = g.language; $("#f-languages").value = g.languages;
-      state.edGeoSyncedKey = state.lastProxyGeoKey; // these values belong to this exit: keep them on save
-      syncWebrtcIpField();
-      renderFingerprintOverview();
-      toast(`已按代理出口 (${g.ip} · ${g.timezone}) 同步时区/定位/WebRTC/语言`);
-    };
+    $("#btn-sync-geoip").onclick = applyEditorProxyGeoSync;
 
     // Inspector Drawer (prevent zombie reopen + pass explicit copy labels!)
     $("#btn-insp-edit").onclick = () => { const tid = state.inspId; closeMask("#drawer-inspector"); if (tid) openEditor(tid); };
@@ -13333,7 +14261,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     // Editing a field marked invalid (or any part of its proxy combo) clears the mark and message.
     const clearInvalidOnEdit = (e) => {
       const t = e.target;
-      const box = t?.closest?.(".proxy-combo.is-invalid") || (t?.classList?.contains("is-invalid") ? t : null);
+      const box = t?.closest?.(".proxy-combo.is-invalid, .sp-field.is-invalid") || (t?.classList?.contains("is-invalid") ? t : null);
       if (box) clearFieldError(box);
     };
     document.addEventListener("input", clearInvalidOnEdit, true);

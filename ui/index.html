@@ -1153,6 +1153,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
     <div class="color-swatches" id="pop-tag-colors"></div>
   </div>
 
+  <div class="popover sp-popover" id="pop-searchable-select" role="dialog" aria-label="搜索选择项">
+    <div class="sp-search-wrap">
+      <svg class="sp-search-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="search" id="sp-search-input" class="sp-search-input" data-no-dirty="1" placeholder="搜索中文名、英文名或代码…" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="sp-option-list" />
+    </div>
+    <div class="sp-list" id="sp-option-list" role="listbox"></div>
+  </div>
+
   <!-- ==================================================================
        1:1 Roxy Dedicated Edit Proxy Slide-Over Drawer (Screenshot 4 Exact Match)
        ================================================================== -->
@@ -1391,11 +1399,76 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
                 <div class="field"><label>WebRTC</label><select id="f-webrtc-mode" class="input"><option value="automatic">Automatic (防漏)</option><option value="manual">Manual IP</option><option value="block">Block</option><option value="off">Off</option></select></div>
                 <div class="field"><label>WebRTC 公网 IP</label><input id="f-webrtc-ip" class="input mono" placeholder="自动模式可留空" /></div>
                 <div class="field"><label>字体隔离</label><select id="f-fonts" class="input"><option value="automatic">Automatic</option><option value="off">Off</option></select></div>
-                <div class="field"><label>时区模式</label><select id="f-tz-mode" class="input"><option value="automatic">Automatic (跟代理IP)</option><option value="manual">Manual</option><option value="off">Off</option></select></div>
-                <div class="field"><label>时区 Timezone</label><input id="f-timezone" class="input mono" placeholder="America/New_York" /></div>
-                <div class="field"><label>语言模式</label><select id="f-lang-mode" class="input"><option value="automatic">Automatic (跟代理IP)</option><option value="manual">Manual</option></select></div>
-                <div class="field"><label>主语言</label><input id="f-language" class="input mono" placeholder="en-US" /></div>
-                <div class="field"><label>语言栈</label><input id="f-languages" class="input mono" placeholder="en-US,en" /></div>
+              </div>
+              <div class="spoof-mode-stack">
+                <div class="spoof-mode-block" id="f-lang-block">
+                  <div class="spoof-mode-head">
+                    <span class="spoof-mode-title" id="f-lang-title">语言 Language</span>
+                    <select id="f-lang-mode" class="sr-only" tabindex="-1" aria-hidden="true">
+                      <option value="automatic">Automatic (跟代理IP)</option>
+                      <option value="manual">Manual</option>
+                    </select>
+                    <div class="seg-radio-group spoof-seg" id="f-lang-radios" role="radiogroup" aria-label="语言模式">
+                      <button type="button" class="seg-radio active" role="radio" aria-checked="true" data-lang-mode="automatic">基于 IP 匹配</button>
+                      <button type="button" class="seg-radio" role="radio" aria-checked="false" data-lang-mode="manual">自定义</button>
+                    </div>
+                  </div>
+                  <div class="field-help spoof-mode-hint" id="f-lang-mode-hint">启动时自动根据代理 IP 匹配网站首选语言与语言栈（无代理时跟随本机语言）。</div>
+                  <div class="spoof-manual-wrap hidden" id="f-lang-manual-wrap">
+                    <div class="spoof-lang-grid">
+                      <div class="field">
+                        <label for="f-lang-picker-btn">主语言</label>
+                        <div class="sp-field" id="f-lang-sp-field">
+                          <input id="f-language" class="sr-only" tabindex="-1" aria-hidden="true" placeholder="en-US" />
+                          <button type="button" id="f-lang-picker-btn" class="input sp-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="pop-searchable-select">
+                            <span class="sp-trigger-text">
+                              <span class="sp-trigger-main" id="f-lang-picker-label">英语 (美国) - English (United States)</span>
+                              <span class="sp-trigger-meta mono" id="f-lang-picker-code">en-US</span>
+                            </span>
+                            <svg class="sp-chev" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                          </button>
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label for="f-languages">语言栈</label>
+                        <input id="f-languages" class="input mono" placeholder="en-US,en" />
+                      </div>
+                    </div>
+                    <div class="field-help" id="f-lang-manual-hint">影响网站读取的 navigator.language 与 Accept-Language（选择主语言自动联动语言栈，可手动追加多语言）。</div>
+                  </div>
+                </div>
+                <div class="spoof-mode-block" id="f-tz-block">
+                  <div class="spoof-mode-head">
+                    <span class="spoof-mode-title" id="f-tz-title">时区 Timezone</span>
+                    <select id="f-tz-mode" class="sr-only" tabindex="-1" aria-hidden="true">
+                      <option value="automatic">Automatic (跟代理IP)</option>
+                      <option value="manual">Manual</option>
+                      <option value="off">Off</option>
+                    </select>
+                    <div class="seg-radio-group spoof-seg" id="f-tz-radios" role="radiogroup" aria-label="时区模式">
+                      <button type="button" class="seg-radio active" role="radio" aria-checked="true" data-tz-mode="automatic">基于 IP 匹配</button>
+                      <button type="button" class="seg-radio" role="radio" aria-checked="false" data-tz-mode="manual">自定义</button>
+                      <button type="button" class="seg-radio" role="radio" aria-checked="false" data-tz-mode="off">关闭</button>
+                    </div>
+                  </div>
+                  <div class="field-help spoof-mode-hint" id="f-tz-mode-hint">启动时自动根据代理 IP 匹配对应 IANA 时区。</div>
+                  <div class="spoof-manual-wrap hidden" id="f-tz-manual-wrap">
+                    <div class="field">
+                      <div class="sp-field" id="f-tz-sp-field">
+                        <input id="f-timezone" class="sr-only" tabindex="-1" aria-hidden="true" placeholder="America/New_York" />
+                        <button type="button" id="f-tz-picker-btn" class="input sp-trigger" aria-labelledby="f-tz-title f-tz-picker-label" aria-haspopup="listbox" aria-expanded="false" aria-controls="pop-searchable-select">
+                          <span class="sp-trigger-text">
+                            <span class="sp-trigger-main" id="f-tz-picker-label">美国 / 纽约</span>
+                            <span class="sp-trigger-meta mono" id="f-tz-picker-code">America/New_York (UTC-05:00)</span>
+                          </span>
+                          <svg class="sp-chev" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="f-grid-3">
                 <div class="field"><label>屏幕宽 × 高</label><div class="row-2"><input id="f-scr-w" type="number" class="input mono" /><input id="f-scr-h" type="number" class="input mono" /></div></div>
                 <div class="field"><label>CPU 核心数</label><input id="f-hw" type="number" class="input mono" /></div>
                 <div class="field"><label for="f-mem">设备内存</label><select id="f-mem" class="input mono" title="Chromium 只报告这些档位（navigator.deviceMemory）"><option value="">跟随指纹</option><option value="0.25">0.25 GB</option><option value="0.5">0.5 GB</option><option value="1">1 GB</option><option value="2">2 GB</option><option value="4">4 GB</option><option value="8">8 GB</option><option value="16">16 GB</option><option value="32">32 GB</option></select></div>
