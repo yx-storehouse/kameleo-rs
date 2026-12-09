@@ -340,7 +340,7 @@ class TestSdkPackagingAndPurity(unittest.TestCase):
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            self.assertEqual(mod.__version__, "2.4.1")
+            self.assertEqual(mod.__version__, "2.4.2")
 
             old = os.environ.pop("KAMELEO_ENGINE_EXE", None)
             try:

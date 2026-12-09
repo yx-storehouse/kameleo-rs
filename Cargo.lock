@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-core"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-desktop"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-proxy"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "kameleo-server"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "axum",

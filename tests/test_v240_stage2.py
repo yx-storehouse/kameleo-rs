@@ -580,7 +580,7 @@ def main() -> int:
             "health-v240-flags",
             c == 200
             and isinstance(health, dict)
-            and health.get("version") == "2.4.1"
+            and health.get("version") == "2.4.2"
             and health.get("debugPipe") is (os.name == "nt")
             and health.get("defaultDebugTransport") == ("pipe" if os.name == "nt" else "port")
             and health.get("pwBridge") is True
