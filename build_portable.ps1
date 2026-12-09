@@ -153,11 +153,15 @@ if (-not $inPlace -and $runtimeResolved.StartsWith("$stageFull\", [System.String
     throw "-RuntimeDir ($runtimeResolved) 位于暂存目录 $stageFull 内部，已阻止清空以保护运行资源！"
 }
 
+$sdkSrc = Join-Path $PSScriptRoot "sdk\python\kameleo_stealth.py"
+if (-not (Test-Path -LiteralPath $sdkSrc)) { throw "未找到 Python 隐身 SDK: $sdkSrc" }
+
 if ($inPlace) {
     Write-Host "[INFO] -RuntimeDir 与输出目录相同，原地刷新二进制（保留 c.db / kernels / data）" -ForegroundColor Yellow
-    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels", "$stage\sdk" | Out-Null
     Copy-Item "target\release\Kameleo.exe" "$stage\Kameleo.exe" -Force
     Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
+    Copy-Item -LiteralPath $sdkSrc -Destination "$stage\sdk\kameleo_stealth.py" -Force
     Set-Content -Path "$stage\data\.portable" -Value "Kameleo Local Rust Edition - Portable Data Directory" -Encoding UTF8
     $readmeInPlace = Join-Path $stage "使用说明.txt"
     if (Test-Path $readmeInPlace) {
@@ -165,10 +169,11 @@ if ($inPlace) {
     }
 } else {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$stage\data", "$stage\kernels", "$stage\sdk" | Out-Null
 
     Copy-Item "target\release\Kameleo.exe" "$stage\Kameleo.exe" -Force
     Copy-Item "target\release\kameleo-engine.exe" "$stage\kameleo-engine.exe" -Force
+    Copy-Item -LiteralPath $sdkSrc -Destination "$stage\sdk\kameleo_stealth.py" -Force
     Copy-Item $cdbPath "$stage\c.db" -Force
     Copy-Item $kernelDir.FullName "$stage\kernels\$($kernelDir.Name)" -Recurse -Force
     if ($junglefoxDir) {
@@ -205,9 +210,10 @@ if ($PackZip) {
         $cleanZipDir = Join-Path $cleanZipRoot "Kameleo-Portable-Win64"
         try {
             if (Test-Path $cleanZipRoot) { Remove-Item -Recurse -Force $cleanZipRoot }
-            New-Item -ItemType Directory -Force -Path "$cleanZipDir\data", "$cleanZipDir\kernels" | Out-Null
+            New-Item -ItemType Directory -Force -Path "$cleanZipDir\data", "$cleanZipDir\kernels", "$cleanZipDir\sdk" | Out-Null
             Copy-Item "target\release\Kameleo.exe" "$cleanZipDir\Kameleo.exe" -Force
             Copy-Item "target\release\kameleo-engine.exe" "$cleanZipDir\kameleo-engine.exe" -Force
+            Copy-Item -LiteralPath $sdkSrc -Destination "$cleanZipDir\sdk\kameleo_stealth.py" -Force
             Copy-Item $cdbPath "$cleanZipDir\c.db" -Force
             Copy-Item $kernelDir.FullName "$cleanZipDir\kernels\$($kernelDir.Name)" -Recurse -Force
             if ($junglefoxDir) {

@@ -767,11 +767,21 @@ def run_regression():
               f"nav={d_f1}, voice0={opts_f1['speechSynthesisVoice'][0]}")
         check("Mac-ArchSync", "macOS manual Intel webglMeta syncs architecture -> 'x86'",
               d_f1["arch"] == "x86", f"arch={d_f1['arch']!r}")
+        if rt_f1.get("debugTransport") == "pipe":
+            port_hidden_ok = (
+                "cdpPort" not in rt_f1
+                and "cdpHttpUrl" not in rt_f1
+                and "cdpWsUrl" not in rt_f1
+            )
+            port_info = "transport=pipe (no cdpPort)"
+        else:
+            port_hidden_ok = str(rt_f1["cdpPort"]) not in cdp_list_str
+            port_info = f"internal_port={rt_f1['cdpPort']}"
         check("CDP-ListHide", "/cdp/{id}/json(/list) rewrites WS URLs, hides internal cdpPort, and target WS RPC works",
-              str(rt_f1["cdpPort"]) not in cdp_list_str
+              port_hidden_ok
               and ws_rpc_ok
               and any(f"/cdp/{pid_f1}/devtools/" in str(t.get("webSocketDebuggerUrl", "")) for t in cdp_list),
-              f"internal_port={rt_f1['cdpPort']}, ws_rpc_ok={ws_rpc_ok}, first_ws={cdp_list[0].get('webSocketDebuggerUrl') if cdp_list else None}")
+              f"{port_info}, ws_rpc_ok={ws_rpc_ok}, first_ws={cdp_list[0].get('webSocketDebuggerUrl') if cdp_list else None}")
 
         # 4b. webglMeta=off keeps navigator.gpu defined (#12)
         p_wgoff = req_json(base, "POST", "/api/profiles", {

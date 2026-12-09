@@ -85,6 +85,41 @@ def list_chrome_pids_for_dir(marker_dir: str) -> list[int]:
     return [int(p["ProcessId"]) for p in data if p.get("CommandLine") and m_low in str(p["CommandLine"]).lower()]
 
 
+def _listening_tcp_ports_for_pids(pids: set[int]) -> list[tuple[int, int]]:
+    """Return [(pid, port), ...] listening on IPv4/IPv6 for any PID in `pids` via GetExtendedTcpTable."""
+    if not pids or os.name != "nt":
+        return []
+    import ctypes
+    import ctypes.wintypes as wt
+    import struct
+    iphlpapi = ctypes.windll.iphlpapi
+    TCP_TABLE_OWNER_PID_LISTENER = 3
+    ERROR_INSUFFICIENT_BUFFER = 122
+    found: list[tuple[int, int]] = []
+    # (af, row_size, port_offset, pid_offset)
+    for af, row_sz, port_off, pid_off in ((2, 24, 8, 20), (23, 56, 20, 52)):
+        size = wt.DWORD(0)
+        rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc not in (0, ERROR_INSUFFICIENT_BUFFER) or size.value < 4:
+            continue
+        buf = ctypes.create_string_buffer(size.value)
+        rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc != 0:
+            continue
+        raw = buf.raw[: size.value]
+        count = struct.unpack_from("<I", raw, 0)[0]
+        for idx in range(count):
+            off = 4 + idx * row_sz
+            if off + row_sz > len(raw):
+                break
+            port_net = struct.unpack_from("<I", raw, off + port_off)[0]
+            pid = struct.unpack_from("<I", raw, off + pid_off)[0]
+            if pid in pids:
+                port = socket.ntohs(port_net & 0xFFFF)
+                found.append((pid, port))
+    return found
+
+
 def get_chrome_cmdlines_for_dir(marker_dir: str) -> list[str]:
     ps = (
         "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
@@ -960,21 +995,29 @@ def run_redteam():
                 f for f in ("--gpu-launcher", "--renderer-cmd-prefix", "--remote-allow-origins", "--no-sandbox", "--disable-web-security")
                 if any(f in c for c in rce_cmds)
             ]
-            # Try direct WebSocket CSWSH against Chrome's raw CDP port over a raw TCP socket (preserves Upgrade headers!)
-            ws_path = "/" + rt_rce["cdpWsUrl"].split("/", 3)[3]
-            raw_ws_req = (
-                f"GET {ws_path} HTTP/1.1\r\n"
-                f"Host: 127.0.0.1:{rt_rce['cdpPort']}\r\n"
-                f"Origin: https://evil.com\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            ).encode()
-            with socket.create_connection(("127.0.0.1", rt_rce["cdpPort"]), timeout=5) as s_cdp:
-                s_cdp.sendall(raw_ws_req)
-                first_line = s_cdp.recv(512).decode("utf-8", errors="ignore").splitlines()[0]
-            raw_ws_code = int(first_line.split()[1]) if len(first_line.split()) >= 2 else -1
+            rce_is_pipe = rt_rce.get("debugTransport") == "pipe"
+            rce_listeners: list[tuple[int, int]] = []
+            raw_ws_code = -1
+            if rce_is_pipe:
+                # Portless pipe mode: verify raw CDP fields are omitted and Chrome owns 0 listening TCP ports.
+                rce_pids = set(list_chrome_pids_for_dir(pid_rce))
+                rce_listeners = _listening_tcp_ports_for_pids(rce_pids)
+            else:
+                # Try direct WebSocket CSWSH against Chrome's raw CDP port over a raw TCP socket (preserves Upgrade headers!)
+                ws_path = "/" + rt_rce["cdpWsUrl"].split("/", 3)[3]
+                raw_ws_req = (
+                    f"GET {ws_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{rt_rce['cdpPort']}\r\n"
+                    f"Origin: https://evil.com\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode()
+                with socket.create_connection(("127.0.0.1", rt_rce["cdpPort"]), timeout=5) as s_cdp:
+                    s_cdp.sendall(raw_ws_req)
+                    first_line = s_cdp.recv(512).decode("utf-8", errors="ignore").splitlines()[0]
+                raw_ws_code = int(first_line.split()[1]) if len(first_line.split()) >= 2 else -1
         finally:
             req_json(base, "POST", f"/api/profiles/{pid_rce}/stop", {})
             req_json(base, "DELETE", f"/api/profiles/{pid_rce}")
@@ -983,8 +1026,45 @@ def run_redteam():
               st_imp == 201 and not pwn_marker.exists() and len(bad_flags_present) == 0
               and len(rce_cmds) > 0 and not any("--mute-audio" in c for c in rce_cmds),
               f"bad_flags={bad_flags_present}, pwn_exists={pwn_marker.exists()}")
-        check("Raw-CDP", "Direct CSWSH against Chrome raw CDP WebSocket port rejected by Chrome (403)",
-              raw_ws_code == 403, f"raw_ws_status={raw_ws_code}")
+        if rce_is_pipe:
+            # Also explicitly verify raw TCP port-mode CSWSH stays rejected (403) when debugTransport="port".
+            p_port = req_json(base, "POST", "/api/profiles", {
+                "name": "RT-RawCdpPortCheck",
+                "browserSettings": {"headless": True, "debugTransport": "port"},
+            })
+            pid_port = p_port["id"]
+            try:
+                rt_port = req_json(base, "POST", f"/api/profiles/{pid_port}/start", {})
+                ws_path = "/" + rt_port["cdpWsUrl"].split("/", 3)[3]
+                raw_ws_req = (
+                    f"GET {ws_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{rt_port['cdpPort']}\r\n"
+                    f"Origin: https://evil.com\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode()
+                with socket.create_connection(("127.0.0.1", rt_port["cdpPort"]), timeout=5) as s_cdp:
+                    s_cdp.sendall(raw_ws_req)
+                    first_line = s_cdp.recv(512).decode("utf-8", errors="ignore").splitlines()[0]
+                raw_ws_code = int(first_line.split()[1]) if len(first_line.split()) >= 2 else -1
+            finally:
+                req_json(base, "POST", f"/api/profiles/{pid_port}/stop", {})
+                req_json(base, "DELETE", f"/api/profiles/{pid_port}")
+            pipe_clean = (
+                "cdpPort" not in rt_rce
+                and "cdpWsUrl" not in rt_rce
+                and "cdpHttpUrl" not in rt_rce
+                and len(rce_listeners) == 0
+                and any("--remote-debugging-pipe" in c for c in rce_cmds)
+            )
+            check("Raw-CDP", "Default pipe mode opens 0 TCP listeners & omits cdpPort; port-mode CSWSH rejected (403)",
+                  pipe_clean and raw_ws_code == 403,
+                  f"pipe_clean={pipe_clean}, listeners={rce_listeners}, port_mode_cswsh={raw_ws_code}")
+        else:
+            check("Raw-CDP", "Direct CSWSH against Chrome raw CDP WebSocket port rejected by Chrome (403)",
+                  raw_ws_code == 403, f"raw_ws_status={raw_ws_code}")
 
         # 3.3 600 MB Zip-Bomb + Invalid IDs + Non-.7z kernel install
         before_cnt = len(req_json(base, "GET", "/api/profiles")["profiles"])
@@ -1081,9 +1161,16 @@ def run_redteam():
         par_survivors = sum(len(list_chrome_pids_for_dir(pid)) for pid in par_ids)
         for pid in par_ids:
             req_json(base, "DELETE", f"/api/profiles/{pid}")
-        check("Parallel", "3 simultaneous launches (unique ports) + concurrent stop-all < 5s & 0 orphans",
-              len({r["cdpPort"] for r in rts}) == 3 and stop_elapsed < 5.0 and par_survivors == 0,
-              f"ports={[r['cdpPort'] for r in rts]}, stop_all={stop_elapsed:.2f}s, survivors={par_survivors}")
+        all_pipe = all(r.get("debugTransport") == "pipe" for r in rts)
+        unique_ok = (
+            len({r["proxyWsEndpoint"] for r in rts}) == 3
+            and all("cdpPort" not in r for r in rts)
+            if all_pipe
+            else len({r.get("cdpPort") for r in rts if r.get("cdpPort")}) == 3
+        )
+        check("Parallel", "3 simultaneous launches (unique endpoints/ports) + concurrent stop-all < 5s & 0 orphans",
+              unique_ok and stop_elapsed < 5.0 and par_survivors == 0,
+              f"transports={[r.get('debugTransport') for r in rts]}, ports={[r.get('cdpPort') for r in rts]}, stop_all={stop_elapsed:.2f}s, survivors={par_survivors}")
 
         # 4.4 Hard-Kill KillOnCloseJob Zombie Test (separate engine killed with TerminateProcess)
         port2 = free_port()

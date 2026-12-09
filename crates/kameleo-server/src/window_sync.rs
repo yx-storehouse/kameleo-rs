@@ -46,6 +46,7 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
+use kameleo_core::debug_pipe::BrowserChannel;
 use kameleo_core::runtime::{
     is_safe_startup_url, normalize_startup_url, BrowserRuntimeManager, RunningStatusSnapshot,
 };
@@ -860,7 +861,7 @@ enum ProtocolState {
 }
 
 struct ProtocolConn {
-    ws: WsStream,
+    ws: BrowserChannel,
     next_id: u64,
     state: ProtocolState,
     viewport_css: (f64, f64),
@@ -873,14 +874,19 @@ impl ProtocolConn {
         endpoint: &TargetEndpoint,
         runtime: &BrowserRuntimeManager,
     ) -> Result<Self> {
-        if endpoint.verify_owner {
-            if let Some(ref snap) = endpoint.snapshot {
+        let ws = if let Some(ref snap) = endpoint.snapshot {
+            if endpoint.verify_owner {
                 runtime.verify_endpoint_owner(snap)?;
-            } else {
+            }
+            tokio::time::timeout(WS_CONNECT_TIMEOUT, runtime.open_channel(snap))
+                .await
+                .map_err(|_| anyhow!("Automation channel connect timed out"))??
+        } else {
+            if endpoint.verify_owner {
                 bail!("Missing running snapshot for endpoint owner verification");
             }
-        }
-        let ws = connect_ws(&endpoint.ws_url).await?;
+            BrowserChannel::Ws(Box::new(connect_ws(&endpoint.ws_url).await?))
+        };
         let state = if endpoint.protocol == "juggler" {
             ProtocolState::Juggler {
                 targets: Vec::new(),

@@ -47,6 +47,11 @@ fn open_desktop_window(url: &str) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if kameleo_server::pw_bridge::should_run_pw_bridge(&args) {
+        return kameleo_server::pw_bridge::run_pw_bridge(&args).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -58,8 +63,8 @@ async fn main() -> anyhow::Result<()> {
     let mut port = DEFAULT_PORT;
     let mut data_dir: Option<PathBuf> = None;
     let mut open_app = false;
+    let mut allow_remote_scripts = false;
 
-    let args: Vec<String> = env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--pack-bundle") {
         // Usage: kameleo-engine.exe --pack-bundle <base_exe> <out_exe> <c_db> <kernel_dir> [zstd_level] [extra_kernel_dir...]
         if args.len() < 6 {
@@ -132,6 +137,10 @@ async fn main() -> anyhow::Result<()> {
                 open_app = false;
                 i += 1;
             }
+            "--allow-remote-scripts" => {
+                allow_remote_scripts = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -154,7 +163,12 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     let bound = listener.local_addr()?;
     let cfg = EngineConfig::discover(None, data_dir, Some(host.clone()), Some(bound.port()));
-    let state = AppState::new_with_updater(cfg.clone(), SelfMode::Engine, Some(restart_hook))?;
+    let state = AppState::new_with_options(
+        cfg.clone(),
+        SelfMode::Engine,
+        Some(restart_hook),
+        allow_remote_scripts,
+    )?;
     kameleo_server::run_startup_maintenance(&state);
     let router = build_router(state.clone());
     let url = format!("http://{bound}");
@@ -190,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
         open_desktop_window(&open_url);
     }
 
+    let scripts = state.scripts.clone();
     let runtime = state.runtime.clone();
     let sync = state.sync.clone();
     let sn_wait = shutdown_notify.clone();
@@ -203,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
                     info!("Restart requested by online updater; closing listener and stopping browser instances");
                 }
             }
+            scripts.stop_all().await;
             sync.stop("shutdown").await;
             runtime.stop_all().await;
         })

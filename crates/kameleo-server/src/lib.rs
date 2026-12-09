@@ -25,6 +25,7 @@ use kameleo_core::cookies::{
     add_cookies_offline, delete_cookies_offline, list_cookies_offline, normalize_cookies_for_cdp,
     normalize_cookies_for_juggler,
 };
+use kameleo_core::debug_pipe::{BrowserChannel, DebugTransport};
 use kameleo_core::fingerprint::{
     generate_fingerprint, search_c_db_fingerprints_with_version, GenerateFpParams,
 };
@@ -53,6 +54,10 @@ pub mod ui_state_routes;
 pub mod windows_mgr;
 /// Hybrid anti-bot-safe multi-window input synchronizer (`/api/sync/*`, v2.3.0).
 pub mod window_sync;
+/// Junglefox Playwright FD 3/4 pipe-to-WebSocket bridge (`--pw-bridge`, v2.4.0).
+pub mod pw_bridge;
+/// Built-in local Python/Node script runner (`/api/scripts/*`, v2.4.0).
+pub mod script_runner;
 
 pub use peer_guard::ApiPeer;
 
@@ -70,6 +75,10 @@ pub fn into_api_service(router: Router) -> IntoMakeServiceWithConnectInfo<Router
 pub fn run_startup_maintenance(state: &AppState) {
     trash_routes::startup_reconcile(state);
     updater::cleanup_staging_dirs(&state.config, Some(&state.updater.startup_exe_path));
+    let removed_scripts = script_runner::cleanup_stale_script_tmp(&state.config.data_dir);
+    if removed_scripts > 0 {
+        tracing::info!("Removed {removed_scripts} stale script staging director(y/ies)");
+    }
     let store = state.store.clone();
     let _ = std::thread::Builder::new()
         .name("profile-purge-retry".into())
@@ -172,6 +181,8 @@ pub struct AppState {
     pub updater: Arc<updater::UpdaterState>,
     /// Multi-window mouse/keyboard/navigation synchronizer (v2.3.0).
     pub sync: Arc<window_sync::SyncManager>,
+    /// Built-in local script runner manager (v2.4.0).
+    pub scripts: Arc<script_runner::ScriptRunnerManager>,
 }
 
 impl AppState {
@@ -183,6 +194,15 @@ impl AppState {
         config: EngineConfig,
         self_mode: updater::SelfMode,
         restart_hook: Option<updater::RestartHook>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_options(config, self_mode, restart_hook, false)
+    }
+
+    pub fn new_with_options(
+        config: EngineConfig,
+        self_mode: updater::SelfMode,
+        restart_hook: Option<updater::RestartHook>,
+        allow_remote_scripts: bool,
     ) -> anyhow::Result<Arc<Self>> {
         // The data dir holds plaintext cookies, proxy credentials and `.api_token`: make sure a pre-existing
         // (e.g. user-supplied `--data-dir`) directory with inherited broad ACLs is owner-only before the store,
@@ -228,6 +248,14 @@ impl AppState {
         }
         let updater = updater::UpdaterState::new(self_mode, restart_hook);
         let sync = window_sync::SyncManager::new();
+        let scripts_enabled = script_runner::resolve_script_runner_enabled(&config.host, allow_remote_scripts);
+        if non_loopback && !scripts_enabled {
+            tracing::info!(
+                "Script runner disabled on non-loopback bind host ({}) — pass --allow-remote-scripts or set KAMELEO_ALLOW_REMOTE_SCRIPTS=1 to enable",
+                config.host
+            );
+        }
+        let scripts = script_runner::ScriptRunnerManager::new(scripts_enabled);
         Ok(Arc::new(Self {
             config,
             store,
@@ -237,6 +265,7 @@ impl AppState {
             strict_token_all,
             updater,
             sync,
+            scripts,
         }))
     }
 }
@@ -464,8 +493,10 @@ async fn security_guard(
 ) -> Response {
     let path_owned = req.uri().path().to_string();
     let path = path_owned.as_str();
-    let is_sensitive =
-        path.starts_with("/api/") || path.starts_with("/cdp/") || path.starts_with("/profiles/");
+    let is_sensitive = path.starts_with("/api/")
+        || path.starts_with("/cdp/")
+        || path.starts_with("/playwright/")
+        || path.starts_with("/profiles/");
     let loopback_bind = is_loopback_bind_host(&st.config.host);
 
     // 1. Block DNS Rebinding & HTTP/1.0 Host-less bypass on ALL routes (including `/`)
@@ -604,7 +635,8 @@ async fn security_guard(
             || lower.starts_with("/api/update")
             || lower.starts_with("/api/ui-state")
             || lower.starts_with("/api/windows")
-            || lower.starts_with("/api/sync");
+            || lower.starts_with("/api/sync")
+            || lower.starts_with("/api/scripts");
 
         if is_browser_req || st.strict_token_all || token_always_required {
             let provided = extract_request_token(&req);
@@ -650,7 +682,14 @@ fn host_from_headers(headers: &HeaderMap, cfg: &EngineConfig) -> String {
         .and_then(|h| h.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or_else(|| format!("{}:{}", cfg.host, cfg.port))
+        .unwrap_or_else(|| {
+            let h = cfg.host.trim();
+            if h.contains(':') && !h.starts_with('[') {
+                format!("[{h}]:{}", cfg.port)
+            } else {
+                format!("{h}:{}", cfg.port)
+            }
+        })
 }
 
 fn enrich_profile(
@@ -709,6 +748,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(ui_state_routes::router())
         .merge(windows_mgr::router())
         .merge(window_sync::router())
+        .merge(script_runner::router())
         .route("/api/tools/test-proxy", post(handle_test_proxy))
         .route(
             "/api/tools/refresh-proxy",
@@ -725,6 +765,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/cdp/{id}", get(handle_cdp_ws_proxy))
         .route("/cdp/{id}/", get(handle_cdp_ws_proxy))
+        .route("/playwright/{id}", get(handle_cdp_ws_proxy))
+        .route("/playwright/{id}/", get(handle_cdp_ws_proxy))
         .route("/cdp/{id}/devtools/{kind}/{target_id}", get(handle_cdp_target_ws_proxy))
         .route("/cdp/{id}/json/version", get(handle_cdp_json_version))
         .route("/cdp/{id}/json/version/", get(handle_cdp_json_version))
@@ -810,6 +852,12 @@ async fn handle_health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "windowArrange": cfg!(windows),
         "windowSync": true,
         "syncActive": st.sync.is_active(),
+        // v2.4.0 Stage 2: portless debug pipes, Junglefox --pw-bridge, and built-in local script runner.
+        "debugPipe": DebugTransport::is_supported(),
+        "defaultDebugTransport": BrowserRuntimeManager::default_debug_transport(),
+        "pwBridge": true,
+        "scriptRunner": true,
+        "scriptRunnerEnabled": st.scripts.is_enabled(),
     }))
 }
 
@@ -1110,7 +1158,15 @@ async fn handle_get_profile(
         Ok(Some(prof)) => {
             let smap = st.runtime.list_status_map();
             let host = host_from_headers(&headers, &st.config);
-            Json(enrich_profile(prof, &smap, &host)).into_response()
+            let mut out = enrich_profile(prof, &smap, &host);
+            if let Some(snap) = st.runtime.get_running_snapshot(&id) {
+                start_status::attach_status_cdp_port(
+                    &mut out,
+                    &snap,
+                    is_loopback_bind_host(&st.config.host),
+                );
+            }
+            Json(out).into_response()
         }
         Ok(None) => json_err(StatusCode::NOT_FOUND, "Profile not found"),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1818,6 +1874,84 @@ async fn handle_test_proxy(Json(body): Json<Value>) -> Response {
     Json(res).into_response()
 }
 
+/// Synthesize a Chrome-compatible `/json/version` body from a CDP `Browser.getVersion` RPC result
+/// when the browser runs over a portless debug pipe (`debugTransport == "pipe"`).
+fn synthesize_cdp_version_json(ver: &Value, host: &str, id: &str, qs: &str) -> Value {
+    let browser = ver.get("product").and_then(Value::as_str).unwrap_or("");
+    let protocol_ver = ver
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("1.3");
+    let user_agent = ver.get("userAgent").and_then(Value::as_str).unwrap_or("");
+    let v8_ver = ver.get("jsVersion").and_then(Value::as_str).unwrap_or("");
+    let rev = ver.get("revision").and_then(Value::as_str).unwrap_or("");
+    let webkit_ver = if rev.is_empty() {
+        String::new()
+    } else if rev.starts_with("537.") {
+        rev.to_string()
+    } else {
+        format!("537.36 ({rev})")
+    };
+    json!({
+        "Browser": browser,
+        "Protocol-Version": protocol_ver,
+        "User-Agent": user_agent,
+        "V8-Version": v8_ver,
+        "WebKit-Version": webkit_ver,
+        "automationProtocol": "cdp",
+        "debugTransport": "pipe",
+        "webSocketDebuggerUrl": format!("ws://{host}/cdp/{id}{qs}"),
+    })
+}
+
+/// Synthesize a Chrome-compatible `/json/list` array from a CDP `Target.getTargets` RPC result
+/// when the browser runs over a portless debug pipe (`debugTransport == "pipe"`).
+fn synthesize_cdp_list_json(res: &Value, host: &str, id: &str, qs: &str) -> Value {
+    let items: Vec<Value> = res
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .map(|infos| {
+            infos
+                .iter()
+                .filter_map(|info| {
+                    let target_id = info.get("targetId").and_then(Value::as_str)?;
+                    if target_id.is_empty()
+                        || target_id.len() > 128
+                        || !target_id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        return None;
+                    }
+                    let target_type = info.get("type").and_then(Value::as_str).unwrap_or("other");
+                    let ws_kind = match target_type {
+                        "page" | "browser" | "worker" | "service_worker" | "shared_worker"
+                        | "iframe" | "other" => target_type,
+                        "background_page" | "tab" => "page",
+                        _ => "other",
+                    };
+                    let title = info.get("title").and_then(Value::as_str).unwrap_or("");
+                    let url = info.get("url").and_then(Value::as_str).unwrap_or("");
+                    Some(json!({
+                        "id": target_id,
+                        "type": target_type,
+                        "title": title,
+                        "url": url,
+                        "description": "",
+                        "devtoolsFrontendUrl": format!(
+                            "/devtools/inspector.html?ws={host}/cdp/{id}/devtools/{ws_kind}/{target_id}"
+                        ),
+                        "webSocketDebuggerUrl": format!(
+                            "ws://{host}/cdp/{id}/devtools/{ws_kind}/{target_id}{qs}"
+                        ),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(items)
+}
+
 async fn handle_cdp_json_version(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1826,7 +1960,7 @@ async fn handle_cdp_json_version(
 ) -> Response {
     let (id, snap) = match verified_running_snapshot(&st, &id) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return vault::no_store(resp),
     };
     let host = host_from_headers(&headers, &st.config);
     let qs = q
@@ -1834,27 +1968,40 @@ async fn handle_cdp_json_version(
         .filter(|t| !t.is_empty())
         .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
         .unwrap_or_default();
-    if snap.automation_protocol == "juggler" {
+    let resp = if snap.automation_protocol == "juggler" {
         let mut data = st
             .runtime
             .cdp_call_browser(&snap, "Browser.getVersion", json!({}))
             .await
             .unwrap_or_else(|_| json!({"product": "Firefox/Junglefox"}));
         data["automationProtocol"] = json!("juggler");
+        data["debugTransport"] = json!(snap.debug_transport);
         data["webSocketDebuggerUrl"] = json!(format!("ws://{host}/cdp/{id}{qs}"));
-        return Json(data).into_response();
-    }
-    match st.http.get(format!("{}/json/version", snap.cdp_http_url)).send().await {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(mut data) => {
-                data["automationProtocol"] = json!("cdp");
-                data["webSocketDebuggerUrl"] = json!(format!("ws://{host}/cdp/{id}{qs}"));
-                Json(data).into_response()
-            }
+        Json(data).into_response()
+    } else if snap.debug_transport == "pipe" {
+        match st
+            .runtime
+            .cdp_call_browser(&snap, "Browser.getVersion", json!({}))
+            .await
+        {
+            Ok(ver) => Json(synthesize_cdp_version_json(&ver, &host, &id, &qs)).into_response(),
             Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
-        },
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
-    }
+        }
+    } else {
+        match st.http.get(format!("{}/json/version", snap.cdp_http_url)).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(mut data) => {
+                    data["automationProtocol"] = json!("cdp");
+                    data["debugTransport"] = json!(snap.debug_transport);
+                    data["webSocketDebuggerUrl"] = json!(format!("ws://{host}/cdp/{id}{qs}"));
+                    Json(data).into_response()
+                }
+                Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+            },
+            Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+        }
+    };
+    vault::no_store(resp)
 }
 
 /// Rewrite all raw internal Chrome `127.0.0.1:{cdp_port}` WebSocket URLs in `/json/list`
@@ -1917,7 +2064,7 @@ async fn handle_cdp_json_list(
 ) -> Response {
     let (id, snap) = match verified_running_snapshot(&st, &id) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return vault::no_store(resp),
     };
     let host = host_from_headers(&headers, &st.config);
     let qs = q
@@ -1925,27 +2072,39 @@ async fn handle_cdp_json_list(
         .filter(|t| !t.is_empty())
         .map(|t| format!("?token={}", percent_encode_rfc5987(t)))
         .unwrap_or_default();
-    if snap.automation_protocol == "juggler" {
-        return Json(json!([{
+    let resp = if snap.automation_protocol == "juggler" {
+        Json(json!([{
             "id": id,
             "type": "browser",
             "title": "Junglefox (Juggler)",
             "url": "",
             "automationProtocol": "juggler",
+            "debugTransport": snap.debug_transport,
             "webSocketDebuggerUrl": format!("ws://{host}/cdp/{id}{qs}"),
         }]))
-        .into_response();
-    }
-    match st.http.get(format!("{}/json/list", snap.cdp_http_url)).send().await {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(mut data) => {
-                rewrite_cdp_list_json(&mut data, &host, &id, snap.cdp_port, &qs);
-                Json(data).into_response()
-            }
+        .into_response()
+    } else if snap.debug_transport == "pipe" {
+        match st
+            .runtime
+            .cdp_call_browser(&snap, "Target.getTargets", json!({}))
+            .await
+        {
+            Ok(res) => Json(synthesize_cdp_list_json(&res, &host, &id, &qs)).into_response(),
             Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
-        },
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
-    }
+        }
+    } else {
+        match st.http.get(format!("{}/json/list", snap.cdp_http_url)).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(mut data) => {
+                    rewrite_cdp_list_json(&mut data, &host, &id, snap.cdp_port, &qs);
+                    Json(data).into_response()
+                }
+                Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+            },
+            Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+        }
+    };
+    vault::no_store(resp)
 }
 
 async fn handle_cdp_target_ws_proxy(
@@ -1974,9 +2133,19 @@ async fn handle_cdp_target_ws_proxy(
     {
         return json_err(StatusCode::BAD_REQUEST, "Invalid CDP target path");
     }
-    let upstream_url = format!("ws://127.0.0.1:{}/devtools/{kind}/{target_id}", snap.cdp_port);
+    let runtime = st.runtime.clone();
     ws.max_message_size(64 * 1024 * 1024)
-        .on_upgrade(move |socket| proxy_cdp_ws(socket, upstream_url))
+        .on_upgrade(move |socket| async move {
+            let Ok(Ok(upstream)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                runtime.open_target_channel(&snap, &kind, &target_id),
+            )
+            .await
+            else {
+                return;
+            };
+            proxy_cdp_channel(socket, upstream).await;
+        })
 }
 
 async fn handle_cdp_ws_proxy(
@@ -1988,25 +2157,24 @@ async fn handle_cdp_ws_proxy(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let upstream_url = snap.cdp_ws_url.clone();
+    let runtime = st.runtime.clone();
     ws.max_message_size(64 * 1024 * 1024)
-        .on_upgrade(move |socket| proxy_cdp_ws(socket, upstream_url))
+        .on_upgrade(move |socket| async move {
+            let Ok(Ok(upstream)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                runtime.open_channel(&snap),
+            )
+            .await
+            else {
+                return;
+            };
+            proxy_cdp_channel(socket, upstream).await;
+        })
 }
 
-async fn proxy_cdp_ws(client_ws: WebSocket, upstream_url: String) {
-    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(64 * 1024 * 1024);
-    ws_cfg.max_frame_size = Some(64 * 1024 * 1024);
-    let Ok(Ok((upstream_ws, _))) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio_tungstenite::connect_async_with_config(&upstream_url, Some(ws_cfg), false),
-    )
-    .await
-    else {
-        return;
-    };
+async fn proxy_cdp_channel(client_ws: WebSocket, upstream: BrowserChannel) {
     let (mut c_sink, mut c_stream) = client_ws.split();
-    let (mut u_sink, mut u_stream) = upstream_ws.split();
+    let (mut u_sink, mut u_stream) = upstream.split();
 
     let c2u = async {
         while let Some(Ok(msg)) = c_stream.next().await {
@@ -2177,6 +2345,80 @@ mod tests {
     }
 
     #[test]
+    fn test_synthesize_cdp_pipe_version_and_list() {
+        let ver_rpc = json!({
+            "protocolVersion": "1.3",
+            "product": "Chrome/158.0.8127.37",
+            "revision": "@abcdef1234",
+            "userAgent": "Mozilla/5.0 Test",
+            "jsVersion": "13.6.1"
+        });
+        let ver = synthesize_cdp_version_json(&ver_rpc, "127.0.0.1:5055", "prof-1", "?token=tok%2B1");
+        assert_eq!(ver["Browser"], "Chrome/158.0.8127.37");
+        assert_eq!(ver["Protocol-Version"], "1.3");
+        assert_eq!(ver["User-Agent"], "Mozilla/5.0 Test");
+        assert_eq!(ver["V8-Version"], "13.6.1");
+        assert_eq!(ver["WebKit-Version"], "537.36 (@abcdef1234)");
+        assert_eq!(ver["automationProtocol"], "cdp");
+        assert_eq!(ver["debugTransport"], "pipe");
+        assert_eq!(
+            ver["webSocketDebuggerUrl"],
+            "ws://127.0.0.1:5055/cdp/prof-1?token=tok%2B1"
+        );
+
+        let targets_rpc = json!({
+            "targetInfos": [
+                {
+                    "targetId": "TGT_ABC-1",
+                    "type": "page",
+                    "title": "Example",
+                    "url": "https://example.test/"
+                },
+                {
+                    "targetId": "TGT_BG",
+                    "type": "background_page",
+                    "title": "Ext",
+                    "url": "chrome-extension://x/bg.html"
+                },
+                {
+                    "targetId": "../escape",
+                    "type": "page",
+                    "title": "Bad",
+                    "url": "about:blank"
+                }
+            ]
+        });
+        let list = synthesize_cdp_list_json(&targets_rpc, "127.0.0.1:5055", "prof-1", "?token=tok%2B1");
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "unsafe targetId must be dropped: {list}");
+        assert_eq!(arr[0]["id"], "TGT_ABC-1");
+        assert_eq!(arr[0]["type"], "page");
+        assert_eq!(arr[0]["title"], "Example");
+        assert_eq!(arr[0]["url"], "https://example.test/");
+        assert_eq!(
+            arr[0]["webSocketDebuggerUrl"],
+            "ws://127.0.0.1:5055/cdp/prof-1/devtools/page/TGT_ABC-1?token=tok%2B1"
+        );
+        assert_eq!(
+            arr[0]["devtoolsFrontendUrl"],
+            "/devtools/inspector.html?ws=127.0.0.1:5055/cdp/prof-1/devtools/page/TGT_ABC-1"
+        );
+        assert_eq!(
+            arr[1]["webSocketDebuggerUrl"],
+            "ws://127.0.0.1:5055/cdp/prof-1/devtools/page/TGT_BG?token=tok%2B1"
+        );
+
+        // host_from_headers brackets bare IPv6 cfg.host fallback cleanly.
+        let empty_hdrs = HeaderMap::new();
+        let cfg_v6 = EngineConfig::discover(None, None, Some("::1".into()), Some(5055));
+        assert_eq!(host_from_headers(&empty_hdrs, &cfg_v6), "[::1]:5055");
+        let cfg_v6_b = EngineConfig::discover(None, None, Some("[::1]".into()), Some(5055));
+        assert_eq!(host_from_headers(&empty_hdrs, &cfg_v6_b), "[::1]:5055");
+        let cfg_v4 = EngineConfig::discover(None, None, Some("127.0.0.1".into()), Some(5055));
+        assert_eq!(host_from_headers(&empty_hdrs, &cfg_v4), "127.0.0.1:5055");
+    }
+
+    #[test]
     fn test_v9_and_b5_loopback_detection_and_enrich_lifetime_state() {
         assert!(is_loopback_bind_host("127.0.0.1"));
         assert!(is_loopback_bind_host("localhost"));
@@ -2240,6 +2482,29 @@ mod tests {
         // Unauthenticated GET /api/profiles on non-loopback must return 401
         let r_unauth_api = raw_http(port, &format!("GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
         assert!(r_unauth_api.starts_with("HTTP/1.1 401"), "expected 401 on unauth /api/profiles: {r_unauth_api}");
+
+        // Unauthenticated /playwright/{id} & /api/scripts on non-loopback strict mode return 401
+        let r_unauth_pw = raw_http(port, &format!("GET /playwright/abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_unauth_pw.starts_with("HTTP/1.1 401"), "expected 401 on unauth /playwright/abc: {r_unauth_pw}");
+        let r_unauth_scripts = raw_http(port, &format!("GET /api/scripts HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_unauth_scripts.starts_with("HTTP/1.1 401"), "expected 401 on unauth /api/scripts: {r_unauth_scripts}");
+
+        // Authenticated /api/scripts on non-loopback without --allow-remote-scripts returns 403 script_runner_disabled_remote
+        let r_auth_scripts = raw_http(
+            port,
+            &format!("GET /api/scripts HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kameleo-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_auth_scripts.starts_with("HTTP/1.1 403"), "expected 403 remote-disabled /api/scripts: {r_auth_scripts}");
+        assert!(
+            r_auth_scripts.contains("script_runner_disabled_remote"),
+            "expected script_runner_disabled_remote code: {r_auth_scripts}"
+        );
+
+        // Opt-in allow_remote_scripts=true enables ScriptRunnerManager on non-loopback bind
+        let cfg_opt = EngineConfig::discover(None, Some(tmp.clone()), Some("0.0.0.0".into()), Some(port));
+        let st_opt = AppState::new_with_options(cfg_opt, updater::SelfMode::Engine, None, true).unwrap();
+        assert!(st_opt.scripts.is_enabled(), "allow_remote_scripts=true must enable script runner");
 
         // Authenticated GET / succeeds with CSP
         let r_auth_root = raw_http(
@@ -2521,6 +2786,18 @@ mod integration_fix_tests {
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 403);
+        // `/playwright/{id}` alias is rejected before the handshake identically to `/cdp/{id}`.
+        let pw_resp = app
+            .http
+            .get(format!("{}/playwright/abc", app.base))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_resp.status().as_u16(), 403);
         // A valid token keeps working from anywhere it worked before.
         let (code, _) = app.call(M::GET, "/api/profiles", true, None).await;
         assert_eq!(code, 200);
@@ -2544,11 +2821,61 @@ mod integration_fix_tests {
         assert_eq!(code, 401);
         let (code, cfg_v) = app.call(M::GET, "/api/update/config", true, None).await;
         assert_eq!(code, 200, "{cfg_v}");
-        // v2.3.0 Stage 1 routes also fail closed (token_always_required).
-        for path in ["/api/ui-state", "/api/windows/monitors", "/api/windows", "/api/sync/status"] {
+        // v2.3.0 Stage 1 & v2.4.0 Stage 2 routes also fail closed (token_always_required).
+        for path in [
+            "/api/ui-state",
+            "/api/windows/monitors",
+            "/api/windows",
+            "/api/sync/status",
+            "/api/scripts",
+            "/api/scripts/runtimes",
+            "/api/scripts/templates",
+            "/api/scripts/runs",
+        ] {
             let (code, _) = app.call(M::GET, path, false, None).await;
             assert_eq!(code, 401, "expected 401 tokenless for {path}");
         }
+        let (code, scripts_v) = app.call(M::GET, "/api/scripts", true, None).await;
+        assert_eq!(code, 200, "{scripts_v}");
+        assert_eq!(scripts_v["scripts"], json!([]));
+        // `/playwright/{id}` security_guard parity with `/cdp/{id}`:
+        // foreign Origin -> 403; same-origin browser request without token -> 401; authenticated -> 409 (not running).
+        let pw_foreign = app
+            .http
+            .get(format!("{}/playwright/abc", app.base))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_foreign.status().as_u16(), 403);
+        let pw_browser_notok = app
+            .http
+            .get(format!("{}/playwright/abc", app.base))
+            .header("Origin", &app.base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_browser_notok.status().as_u16(), 401);
+        let pw_sfs_cross = app
+            .http
+            .get(format!("{}/playwright/abc", app.base))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_sfs_cross.status().as_u16(), 403);
+        let pw_auth = app
+            .http
+            .get(format!("{}/playwright/abc", app.base))
+            .header("X-Kameleo-Token", &app.st.api_token)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_auth.status().as_u16(), 409);
         let (code, ui_v) = app.call(M::GET, "/api/ui-state", true, None).await;
         assert_eq!(code, 200, "{ui_v}");
         assert_eq!(ui_v["version"], json!(0));
@@ -2563,6 +2890,14 @@ mod integration_fix_tests {
         assert_eq!(health_v["windowArrange"], json!(cfg!(windows)));
         assert_eq!(health_v["windowSync"], json!(true));
         assert_eq!(health_v["syncActive"], json!(false));
+        assert_eq!(health_v["debugPipe"], json!(DebugTransport::is_supported()));
+        assert_eq!(
+            health_v["defaultDebugTransport"],
+            json!(BrowserRuntimeManager::default_debug_transport())
+        );
+        assert_eq!(health_v["pwBridge"], json!(true));
+        assert_eq!(health_v["scriptRunner"], json!(true));
+        assert_eq!(health_v["scriptRunnerEnabled"], json!(true));
         app.stop();
         // Production service: the real owner lookup recognises this test process as the same user.
         let app = spawn_app("real", None).await;
@@ -2607,11 +2942,31 @@ mod integration_fix_tests {
         assert_eq!(code, 200, "{v}");
         let (code, v) = app.call(M::POST, "/api/profiles/CASEID/stop", true, None).await;
         assert_eq!((code, v["id"].clone()), (200, json!("caseid")));
-        // Not running: the CDP gateway answers 409, an invalid id 404.
-        let (code, _) = app.call(M::GET, "/cdp/CASEID/json/version", true, None).await;
-        assert_eq!(code, 409);
-        let (code, _) = app.call(M::GET, "/cdp/bad%20id/json/version", true, None).await;
-        assert_eq!(code, 404);
+        // Not running: the CDP gateway answers 409 (with Cache-Control: no-store), an invalid id 404 (also no-store).
+        for (path, expected) in [
+            ("/cdp/CASEID/json/version", 409u16),
+            ("/cdp/CASEID/json/list", 409u16),
+            ("/cdp/bad%20id/json/version", 404u16),
+            ("/cdp/bad%20id/json/list", 404u16),
+        ] {
+            let resp = app
+                .http
+                .get(format!("{}{path}", app.base))
+                .header("X-Kameleo-Token", &app.st.api_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expected, "{path}");
+            let cc = resp
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                cc.to_ascii_lowercase().contains("no-store"),
+                "{path} missing Cache-Control: no-store (got {cc:?})"
+            );
+        }
         let (code, _) = app.call(M::GET, "/api/profiles/bad%20id", true, None).await;
         assert_eq!(code, 404);
         // Delete through the alias: typed response with cleanupPending.

@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
@@ -29,6 +29,11 @@ use crate::cookies::{
     restore_pending_session_cookies_offline, take_pending_session_cookies_offline,
 };
 use crate::crypto_ic::{build_intelligent_canvas_dict, canvas_seed_for, xor_crypt};
+#[cfg(windows)]
+use crate::debug_pipe::{spawn_stdio_drain_and_scan, spawn_with_debug_pipes, PipeMode};
+use crate::debug_pipe::{
+    BrowserChannel, DebugPipeMux, DebugTransport, KillOnCloseJob, ManagedChild,
+};
 use crate::fingerprint::{
     build_chromium_brand_lists, build_default_languages, default_speech_voices_for,
     edge_full_version_for, infer_webgpu_from_webgl,
@@ -39,13 +44,21 @@ use crate::kernel_mgr::{
 };
 use crate::store::ProfileStore;
 
+static NEXT_INSTANCE_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_instance_gen() -> u64 {
+    NEXT_INSTANCE_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct RunningInstance {
     pub profile_id: String,
     pub profile_dir: PathBuf,
-    pub child: Child,
+    pub child: ManagedChild,
     pub cdp_port: u16,
     pub cdp_ws_url: String,
     pub automation_protocol: String,
+    pub debug_transport: String,
+    pub instance_gen: u64,
     pub kernel_path: String,
     pub started_at: f64,
     pub headless: bool,
@@ -58,6 +71,7 @@ pub struct RunningInstance {
     pub emulation_shutdown: Option<oneshot::Sender<()>>,
     /// Non-fatal launch warnings (GeoIP fallback, pinned kernel substituted, unsupported spoofing mode, ...).
     pub warnings: Vec<String>,
+    pipe_mux: Option<Arc<DebugPipeMux>>,
     #[cfg(windows)]
     #[allow(dead_code)]
     instance_job: Option<KillOnCloseJob>,
@@ -102,6 +116,9 @@ impl Drop for RunningInstance {
     fn drop(&mut self) {
         if let Some(tx) = self.emulation_shutdown.take() {
             let _ = tx.send(());
+        }
+        if let Some(mux) = self.pipe_mux.take() {
+            mux.shutdown();
         }
         #[cfg(windows)]
         {
@@ -664,7 +681,11 @@ fn purge_junglefox_session_restore(browser_dir: &Path) -> usize {
 
 impl RunningInstance {
     pub fn cdp_http_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.cdp_port)
+        if self.debug_transport == "pipe" || self.cdp_port == 0 {
+            String::new()
+        } else {
+            format!("http://127.0.0.1:{}", self.cdp_port)
+        }
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -679,6 +700,8 @@ pub struct RunningStatusSnapshot {
     pub cdp_http_url: String,
     pub cdp_ws_url: String,
     pub automation_protocol: String,
+    pub debug_transport: String,
+    pub instance_gen: u64,
     pub kernel_path: String,
     pub started_at: f64,
     pub pid: Option<u32>,
@@ -4917,127 +4940,6 @@ fn prepare_junglefox_bookmarks_html(pdir: &Path, browser_dir: &Path, bookmarks: 
     None
 }
 
-/// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so child `chrome.exe`
-/// process trees NEVER survive as orphans if the parent engine crashes or is killed in Task Manager.
-#[cfg(windows)]
-struct KillOnCloseJob(isize);
-
-#[cfg(windows)]
-impl KillOnCloseJob {
-    fn create() -> Option<Self> {
-        #[repr(C)]
-        struct BasicLimitInfo {
-            per_process_user_time_limit: i64,
-            per_job_user_time_limit: i64,
-            limit_flags: u32,
-            minimum_working_set_size: usize,
-            maximum_working_set_size: usize,
-            active_process_limit: u32,
-            affinity: usize,
-            priority_class: u32,
-            scheduling_class: u32,
-        }
-        #[repr(C)]
-        struct IoCounters {
-            read_ops: u64,
-            write_ops: u64,
-            other_ops: u64,
-            read_bytes: u64,
-            write_bytes: u64,
-            other_bytes: u64,
-        }
-        #[repr(C)]
-        struct ExtendedLimitInfo {
-            basic: BasicLimitInfo,
-            io: IoCounters,
-            process_memory_limit: usize,
-            job_memory_limit: usize,
-            peak_process_memory_used: usize,
-            peak_job_memory_used: usize,
-        }
-        extern "system" {
-            fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> isize;
-            fn SetInformationJobObject(
-                job: isize,
-                class: u32,
-                info: *const std::ffi::c_void,
-                len: u32,
-            ) -> i32;
-            fn CloseHandle(h: isize) -> i32;
-        }
-        unsafe {
-            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if h == 0 {
-                return None;
-            }
-            let mut info: ExtendedLimitInfo = std::mem::zeroed();
-            info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            let ok = SetInformationJobObject(
-                h,
-                9, // JobObjectExtendedLimitInformation
-                (&info as *const ExtendedLimitInfo).cast(),
-                std::mem::size_of::<ExtendedLimitInfo>() as u32,
-            );
-            if ok == 0 {
-                CloseHandle(h);
-                return None;
-            }
-            Some(Self(h))
-        }
-    }
-
-    fn assign_pid(&self, pid: u32) {
-        extern "system" {
-            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-            fn AssignProcessToJobObject(job: isize, proc_handle: isize) -> i32;
-            fn CloseHandle(h: isize) -> i32;
-        }
-        unsafe {
-            let hp = OpenProcess(0x0101, 0, pid); // PROCESS_SET_QUOTA | PROCESS_TERMINATE
-            if hp != 0 {
-                let _ = AssignProcessToJobObject(self.0, hp);
-                CloseHandle(hp);
-            }
-        }
-    }
-
-    /// `true` when `pid` is a member of this Job Object (i.e. part of the spawned browser's process tree).
-    fn contains_pid(&self, pid: u32) -> bool {
-        extern "system" {
-            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-            fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
-            fn CloseHandle(h: isize) -> i32;
-        }
-        if self.0 == 0 || pid == 0 {
-            return false;
-        }
-        unsafe {
-            let hp = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-            if hp == 0 {
-                return false;
-            }
-            let mut in_job: i32 = 0;
-            let ok = IsProcessInJob(hp, self.0, &mut in_job);
-            CloseHandle(hp);
-            ok != 0 && in_job != 0
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for KillOnCloseJob {
-    fn drop(&mut self) {
-        extern "system" {
-            fn CloseHandle(h: isize) -> i32;
-        }
-        unsafe {
-            if self.0 != 0 {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 /// RAII guard preventing concurrent `start_profile` calls from spawning duplicate Chrome instances on the same profile.
 struct StartingGuard {
     set: Arc<Mutex<HashSet<String>>>,
@@ -5061,7 +4963,8 @@ struct StartupCleanupGuard {
     pending_cookies: Vec<Value>,
     proxy_tunnel: Option<ProxyTunnelHandle>,
     webrtc_blackhole_tunnel: Option<ProxyTunnelHandle>,
-    child: Option<Child>,
+    child: Option<ManagedChild>,
+    pipe_mux: Option<Arc<DebugPipeMux>>,
     #[cfg(windows)]
     instance_job: Option<KillOnCloseJob>,
     armed: bool,
@@ -5076,6 +4979,7 @@ impl StartupCleanupGuard {
             proxy_tunnel: None,
             webrtc_blackhole_tunnel: None,
             child: None,
+            pipe_mux: None,
             #[cfg(windows)]
             instance_job: None,
             armed: true,
@@ -5090,6 +4994,9 @@ impl Drop for StartupCleanupGuard {
         }
         if !self.pending_cookies.is_empty() {
             let _ = restore_pending_session_cookies_offline(&self.pdir, &self.pending_cookies);
+        }
+        if let Some(mux) = self.pipe_mux.take() {
+            mux.shutdown();
         }
         if let Some(ref mut c) = self.child {
             let _ = c.start_kill();
@@ -5454,6 +5361,9 @@ impl BrowserRuntimeManager {
                 t.stop();
             }
             let pdir = inst.profile_dir.clone();
+            if let Some(mux) = inst.pipe_mux.take() {
+                mux.shutdown();
+            }
             // Explicitly close KillOnCloseJob & drop instance outside mutex before opening SQLite
             #[cfg(windows)]
             {
@@ -5623,6 +5533,8 @@ impl BrowserRuntimeManager {
             cdp_http_url: inst.cdp_http_url(),
             cdp_ws_url: inst.cdp_ws_url.clone(),
             automation_protocol: inst.automation_protocol.clone(),
+            debug_transport: inst.debug_transport.clone(),
+            instance_gen: inst.instance_gen,
             kernel_path: inst.kernel_path.clone(),
             started_at: inst.started_at,
             pid: inst.child.id(),
@@ -5632,6 +5544,12 @@ impl BrowserRuntimeManager {
             effective_timezone: inst.effective_timezone.clone(),
             warnings: inst.warnings.clone(),
         }
+    }
+
+    /// Effective engine default debug transport (`"pipe"` on Windows unless `KAMELEO_DEBUG_TRANSPORT=port`,
+    /// `"port"` on non-Windows).
+    pub fn default_debug_transport() -> &'static str {
+        DebugTransport::default_effective().as_str()
     }
 
     pub fn get_running_snapshot(&self, profile_id: &str) -> Option<RunningStatusSnapshot> {
@@ -5784,6 +5702,7 @@ impl BrowserRuntimeManager {
                             "state": "Running",
                             "lifetimeState": "running",
                             "automationProtocol": inst.automation_protocol,
+                            "debugTransport": inst.debug_transport,
                             "kernelPath": inst.kernel_path,
                             "startedAt": inst.started_at,
                             "headless": inst.headless,
@@ -6083,9 +6002,8 @@ impl BrowserRuntimeManager {
             .as_ref()
             .map(ProxyTunnelHandle::local_port);
 
-        // server-lifecycle#1: never reserve-then-release a CDP port (TOCTOU squatting window).
-        // Chroma binds an ephemeral port itself (`--remote-debugging-port=0`, exclusive bind) and
-        // publishes it in `<user-data-dir>/DevToolsActivePort`; the listener owner is verified below.
+        let debug_transport = DebugTransport::resolve_for_profile(&prof);
+        let instance_gen = next_instance_gen();
         let requested_cdp_port: u16 = 0;
         // Fail closed when no ASCII, short-enough `--kpp` directory exists: Chroma silently ignores an unreadable
         // kpp path and would launch with the REAL fingerprint (runtime-chromium#0).
@@ -6103,7 +6021,11 @@ impl BrowserRuntimeManager {
             resolved_geo.as_ref(),
             effective_udp_ok,
         );
-        force_ephemeral_remote_debugging_port(&mut args);
+        if debug_transport == DebugTransport::Pipe {
+            force_remote_debugging_pipe(&mut args);
+        } else {
+            force_ephemeral_remote_debugging_port(&mut args);
+        }
         let devtools_active_port_file = chromium_user_data_dir_from_args(&args)
             .unwrap_or_else(|| pdir.join("browser"))
             .join("DevToolsActivePort");
@@ -6247,142 +6169,6 @@ impl BrowserRuntimeManager {
         // runtime-chromium#11: keep Chroma from appending profile UUIDs / data paths to <kernel>\debug.log.
         let _ = suppress_chroma_kernel_debug_log(&chrome_exe);
 
-        let child = Command::new(&chrome_exe)
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        #[cfg(windows)]
-        {
-            if let (Some(ref job), Some(pid)) = (&self.job, child.id()) {
-                job.assign_pid(pid);
-            }
-            let pj = KillOnCloseJob::create();
-            if let (Some(ref job), Some(pid)) = (&pj, child.id()) {
-                job.assign_pid(pid);
-            }
-            cleanup.instance_job = pj;
-        }
-        let browser_pid = child.id().unwrap_or(0);
-        cleanup.child = Some(child);
-
-        // 1. Wait for Chroma to publish the port it actually bound.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut endpoint: Option<(u16, String)> = None;
-        while Instant::now() < deadline {
-            if self.is_start_cancelled(profile_id, start_epoch) {
-                if let Some(ref mut ch) = cleanup.child {
-                    let _ = ch.kill().await;
-                }
-                return Err(start_conflict(START_CANCELLED_MSG));
-            }
-            if let Some(ref mut ch) = cleanup.child {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    bail!("Chroma exited immediately with {status}");
-                }
-            }
-            if let Ok(raw) = fs::read_to_string(&devtools_active_port_file) {
-                if let Some(ep) = parse_devtools_active_port(&raw) {
-                    endpoint = Some(ep);
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(80)).await;
-        }
-        let Some((cdp_port, browser_ws_path)) = endpoint else {
-            if let Some(ref mut ch) = cleanup.child {
-                let _ = ch.kill().await;
-            }
-            bail!("Timed out waiting for Chroma to publish its DevTools endpoint (DevToolsActivePort)");
-        };
-
-        // 2. The loopback listener MUST belong to the browser we just spawned (or its Job Object tree)
-        //    before any cookie, proxy credential or spoofing command is sent to it.
-        let owner_deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            #[cfg(windows)]
-            let verdict = check_cdp_listener_owner(cdp_port, browser_pid, cleanup.instance_job.as_ref());
-            #[cfg(not(windows))]
-            let verdict: Result<CdpListenerOwnership> = {
-                let _ = browser_pid;
-                Ok(CdpListenerOwnership::Ours)
-            };
-            let fail = match verdict {
-                Ok(CdpListenerOwnership::Ours) => break,
-                Ok(CdpListenerOwnership::Missing) if Instant::now() < owner_deadline => {
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                Ok(CdpListenerOwnership::Missing) => {
-                    format!("Chroma DevTools port {cdp_port} is not listening; refusing to continue (fail-closed)")
-                }
-                Ok(CdpListenerOwnership::Foreign(pid)) => format!(
-                    "CDP port {cdp_port} is held by a process outside the launched browser (PID {pid}); refusing to send cookies or spoofing commands (fail-closed)"
-                ),
-                Err(e) => format!("Cannot verify the owner of CDP port {cdp_port}: {e} (fail-closed)"),
-            };
-            if let Some(ref mut ch) = cleanup.child {
-                let _ = ch.kill().await;
-            }
-            bail!("{fail}");
-        }
-
-        // 3. Readiness + consistency: `/json/version` on the verified port must report exactly the
-        //    browser endpoint Chroma published (never adopt an arbitrary `webSocketDebuggerUrl`).
-        let ws_url = format!("ws://127.0.0.1:{cdp_port}{browser_ws_path}");
-        let ver_url = format!("http://127.0.0.1:{cdp_port}/json/version");
-        let ready_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
-        let mut cdp_ready = false;
-        while Instant::now() < ready_deadline {
-            if self.is_start_cancelled(profile_id, start_epoch) {
-                if let Some(ref mut ch) = cleanup.child {
-                    let _ = ch.kill().await;
-                }
-                return Err(start_conflict(START_CANCELLED_MSG));
-            }
-            if let Ok(resp) = self.http.get(&ver_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(data) = resp.json::<Value>().await {
-                        match data.get("webSocketDebuggerUrl").and_then(Value::as_str) {
-                            Some(ws) if ws == ws_url => {
-                                cdp_ready = true;
-                                break;
-                            }
-                            Some(_) => {
-                                if let Some(ref mut ch) = cleanup.child {
-                                    let _ = ch.kill().await;
-                                }
-                                bail!("CDP /json/version on port {cdp_port} reported an unexpected browser endpoint; refusing to continue (fail-closed)");
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
-            sleep(Duration::from_millis(120)).await;
-        }
-        if !cdp_ready {
-            if let Some(ref mut ch) = cleanup.child {
-                let _ = ch.kill().await;
-            }
-            bail!("Timed out waiting for Chrome CDP endpoint on port {cdp_port}");
-        }
-
-        // 4. runtime-chromium#0 backstop: Chroma silently runs with the REAL fingerprint when it cannot
-        //    read `--kpp` opts. Compare opts-controlled values on the boot page and fail closed.
-        if let Err(e) = verify_chroma_kpp_applied(&ws_url, &opts).await {
-            if let Some(ref mut ch) = cleanup.child {
-                let _ = ch.kill().await;
-            }
-            tracing::error!("Chroma fingerprint verification failed for {profile_id}: {e}");
-            return Err(e);
-        }
-
-        let started_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
         let chroma_headless = prof
             .pointer("/browserSettings/headless")
             .and_then(Value::as_bool)
@@ -6391,15 +6177,270 @@ impl BrowserRuntimeManager {
                 let low = a.to_ascii_lowercase();
                 low == "--headless" || low.starts_with("--headless=")
             });
+
+        let (cdp_port, ws_url, pipe_mux): (u16, String, Option<Arc<DebugPipeMux>>) =
+            if debug_transport == DebugTransport::Pipe {
+                #[cfg(windows)]
+                {
+                    let pj = KillOnCloseJob::create();
+                    let spawned = spawn_with_debug_pipes(
+                        &chrome_exe,
+                        &args,
+                        &[],
+                        false,
+                        chroma_headless,
+                        self.job.as_deref(),
+                        pj.as_ref(),
+                    )?;
+                    cleanup.instance_job = pj;
+                    cleanup.child = Some(ManagedChild::Win32(spawned.child));
+                    let mux = Arc::new(DebugPipeMux::from_win32_pipes(
+                        PipeMode::Cdp,
+                        spawned.parent_read,
+                        spawned.parent_write,
+                    )?);
+                    cleanup.pipe_mux = Some(Arc::clone(&mux));
+
+                    // Wait for Chroma's DevTools pipe handler to accept the initial browser session.
+                    let mut probe_ch = {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        let attach_fut = mux.open_browser_client_with_timeout(Duration::from_secs(20));
+                        tokio::pin!(attach_fut);
+                        let mut poll_tick = tokio::time::interval(Duration::from_millis(80));
+                        loop {
+                            tokio::select! {
+                                res = &mut attach_fut => {
+                                    match res {
+                                        Ok(ch) => break ch,
+                                        Err(e) => {
+                                            if let Some(ref mut ch) = cleanup.child {
+                                                if let Ok(Some(status)) = ch.try_wait() {
+                                                    bail!("Chroma exited immediately with {status}");
+                                                }
+                                                let _ = ch.kill().await;
+                                            }
+                                            bail!("Timed out waiting for Chroma debug pipe endpoint: {e}");
+                                        }
+                                    }
+                                }
+                                _ = poll_tick.tick() => {
+                                    if self.is_start_cancelled(profile_id, start_epoch) {
+                                        if let Some(ref mut ch) = cleanup.child {
+                                            let _ = ch.kill().await;
+                                        }
+                                        return Err(start_conflict(START_CANCELLED_MSG));
+                                    }
+                                    if let Some(ref mut ch) = cleanup.child {
+                                        if let Ok(Some(status)) = ch.try_wait() {
+                                            bail!("Chroma exited immediately with {status}");
+                                        }
+                                    }
+                                    if Instant::now() >= deadline {
+                                        if let Some(ref mut ch) = cleanup.child {
+                                            let _ = ch.kill().await;
+                                        }
+                                        bail!("Timed out waiting for Chroma debug pipe endpoint");
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    match cdp_call_raw(
+                        &mut probe_ch,
+                        1,
+                        None,
+                        "Browser.getVersion",
+                        json!({}),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            if let Some(ref mut ch) = cleanup.child {
+                                let _ = ch.kill().await;
+                            }
+                            bail!("Chroma debug pipe Browser.getVersion failed: {e}");
+                        }
+                        Err(e) => {
+                            if let Some(ref mut ch) = cleanup.child {
+                                let _ = ch.kill().await;
+                            }
+                            bail!("Chroma debug pipe readiness check failed: {e}");
+                        }
+                    }
+
+                    // runtime-chromium#0 backstop over pipe: verify `--kpp` opts loaded cleanly (fail-closed).
+                    let kpp_res = verify_kpp_on_ws(&mut probe_ch, &opts, Duration::from_secs(10)).await;
+                    let _ = probe_ch.close(None).await;
+                    if let Err(e) = kpp_res {
+                        if let Some(ref mut ch) = cleanup.child {
+                            let _ = ch.kill().await;
+                        }
+                        tracing::error!("Chroma fingerprint verification failed for {profile_id}: {e}");
+                        return Err(e);
+                    }
+                    (0u16, String::new(), Some(mux))
+                }
+                #[cfg(not(windows))]
+                {
+                    bail!("Debug pipe transport is only supported on Windows");
+                }
+            } else {
+                let child = Command::new(&chrome_exe)
+                    .args(&args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+
+                #[cfg(windows)]
+                {
+                    if let (Some(ref job), Some(pid)) = (&self.job, child.id()) {
+                        let _ = job.assign_pid(pid);
+                    }
+                    let pj = KillOnCloseJob::create();
+                    if let (Some(ref job), Some(pid)) = (&pj, child.id()) {
+                        let _ = job.assign_pid(pid);
+                    }
+                    cleanup.instance_job = pj;
+                }
+                let browser_pid = child.id().unwrap_or(0);
+                cleanup.child = Some(ManagedChild::Tokio(child));
+
+                // 1. Wait for Chroma to publish the port it actually bound.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut endpoint: Option<(u16, String)> = None;
+                while Instant::now() < deadline {
+                    if self.is_start_cancelled(profile_id, start_epoch) {
+                        if let Some(ref mut ch) = cleanup.child {
+                            let _ = ch.kill().await;
+                        }
+                        return Err(start_conflict(START_CANCELLED_MSG));
+                    }
+                    if let Some(ref mut ch) = cleanup.child {
+                        if let Ok(Some(status)) = ch.try_wait() {
+                            bail!("Chroma exited immediately with {status}");
+                        }
+                    }
+                    if let Ok(raw) = fs::read_to_string(&devtools_active_port_file) {
+                        if let Some(ep) = parse_devtools_active_port(&raw) {
+                            endpoint = Some(ep);
+                            break;
+                        }
+                    }
+                    sleep(Duration::from_millis(80)).await;
+                }
+                let Some((cdp_port, browser_ws_path)) = endpoint else {
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    bail!("Timed out waiting for Chroma to publish its DevTools endpoint (DevToolsActivePort)");
+                };
+
+                // 2. The loopback listener MUST belong to the browser we just spawned (or its Job Object tree)
+                //    before any cookie, proxy credential or spoofing command is sent to it.
+                let owner_deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    #[cfg(windows)]
+                    let verdict = check_cdp_listener_owner(cdp_port, browser_pid, cleanup.instance_job.as_ref());
+                    #[cfg(not(windows))]
+                    let verdict: Result<CdpListenerOwnership> = {
+                        let _ = browser_pid;
+                        Ok(CdpListenerOwnership::Ours)
+                    };
+                    let fail = match verdict {
+                        Ok(CdpListenerOwnership::Ours) => break,
+                        Ok(CdpListenerOwnership::Missing) if Instant::now() < owner_deadline => {
+                            sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        Ok(CdpListenerOwnership::Missing) => {
+                            format!("Chroma DevTools port {cdp_port} is not listening; refusing to continue (fail-closed)")
+                        }
+                        Ok(CdpListenerOwnership::Foreign(pid)) => format!(
+                            "CDP port {cdp_port} is held by a process outside the launched browser (PID {pid}); refusing to send cookies or spoofing commands (fail-closed)"
+                        ),
+                        Err(e) => format!("Cannot verify the owner of CDP port {cdp_port}: {e} (fail-closed)"),
+                    };
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    bail!("{fail}");
+                }
+
+                // 3. Readiness + consistency: `/json/version` on the verified port must report exactly the
+                //    browser endpoint Chroma published (never adopt an arbitrary `webSocketDebuggerUrl`).
+                let ws_url = format!("ws://127.0.0.1:{cdp_port}{browser_ws_path}");
+                let ver_url = format!("http://127.0.0.1:{cdp_port}/json/version");
+                let ready_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
+                let mut cdp_ready = false;
+                while Instant::now() < ready_deadline {
+                    if self.is_start_cancelled(profile_id, start_epoch) {
+                        if let Some(ref mut ch) = cleanup.child {
+                            let _ = ch.kill().await;
+                        }
+                        return Err(start_conflict(START_CANCELLED_MSG));
+                    }
+                    if let Ok(resp) = self.http.get(&ver_url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(data) = resp.json::<Value>().await {
+                                match data.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                                    Some(ws) if ws == ws_url => {
+                                        cdp_ready = true;
+                                        break;
+                                    }
+                                    Some(_) => {
+                                        if let Some(ref mut ch) = cleanup.child {
+                                            let _ = ch.kill().await;
+                                        }
+                                        bail!("CDP /json/version on port {cdp_port} reported an unexpected browser endpoint; refusing to continue (fail-closed)");
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                    sleep(Duration::from_millis(120)).await;
+                }
+                if !cdp_ready {
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    bail!("Timed out waiting for Chrome CDP endpoint on port {cdp_port}");
+                }
+
+                // 4. runtime-chromium#0 backstop: Chroma silently runs with the REAL fingerprint when it cannot
+                //    read `--kpp` opts. Compare opts-controlled values on the boot page and fail closed.
+                if let Err(e) = verify_chroma_kpp_applied(&ws_url, &opts).await {
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    tracing::error!("Chroma fingerprint verification failed for {profile_id}: {e}");
+                    return Err(e);
+                }
+                (cdp_port, ws_url, None)
+            };
+
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let cdp_http_url = if cdp_port == 0 {
+            String::new()
+        } else {
+            format!("http://127.0.0.1:{cdp_port}")
+        };
         let snap = RunningStatusSnapshot {
             profile_id: profile_id.to_string(),
             cdp_port,
-            cdp_http_url: format!("http://127.0.0.1:{cdp_port}"),
+            cdp_http_url,
             cdp_ws_url: ws_url.clone(),
             automation_protocol: "cdp".into(),
+            debug_transport: debug_transport.as_str().into(),
+            instance_gen,
             kernel_path: chrome_exe.to_string_lossy().into_owned(),
             started_at,
-            pid: cleanup.child.as_ref().and_then(Child::id),
+            pid: cleanup.child.as_ref().and_then(ManagedChild::id),
             headless: chroma_headless,
             resolved_geo: resolved_geo.clone(),
             effective_webrtc: effective_webrtc.clone(),
@@ -6410,7 +6451,7 @@ impl BrowserRuntimeManager {
             // core-misc#3: one invalid cookie (e.g. a Puppeteer/Playwright string `partitionKey`) must not
             // sink the whole batch: retry one-by-one, drop only rejected cookies, keep session cookies.
             let pending = std::mem::take(&mut cleanup.pending_cookies);
-            let outcome = inject_startup_cookies(&snap.cdp_ws_url, &pending).await;
+            let outcome = inject_startup_cookies_with_mux(&snap.cdp_ws_url, pipe_mux.as_ref(), &pending).await;
             if outcome.per_cookie_retry {
                 tracing::warn!(
                     "Storage.setCookies batch rejected on startup for {profile_id}; retried individually: {} injected, {} dropped as invalid",
@@ -6434,11 +6475,25 @@ impl BrowserRuntimeManager {
                 }
             }
         }
-        let (emulation_shutdown, keeper_opened_urls) =
-            self.spawn_cdp_emulation_keeper(&snap, &prof, &deferred_start_urls, engine_boot_blank).await;
+        let (emulation_shutdown, keeper_opened_urls) = self
+            .spawn_cdp_emulation_keeper_with_mux(
+                &snap,
+                &prof,
+                &deferred_start_urls,
+                engine_boot_blank,
+                pipe_mux.as_ref(),
+            )
+            .await;
 
         if !deferred_start_urls.is_empty() && !keeper_opened_urls {
-            if let Err(e) = navigate_deferred_start_urls(&snap.cdp_ws_url, &deferred_start_urls, engine_boot_blank).await {
+            if let Err(e) = navigate_deferred_start_urls(
+                &snap.cdp_ws_url,
+                pipe_mux.as_ref(),
+                &deferred_start_urls,
+                engine_boot_blank,
+            )
+            .await
+            {
                 tracing::warn!("Deferred start page navigation failed for {profile_id}: {e}");
             }
         }
@@ -6463,6 +6518,8 @@ impl BrowserRuntimeManager {
                 cdp_port,
                 cdp_ws_url: ws_url,
                 automation_protocol: "cdp".into(),
+                debug_transport: debug_transport.as_str().into(),
+                instance_gen,
                 kernel_path: snap.kernel_path.clone(),
                 started_at,
                 headless: chroma_headless,
@@ -6474,6 +6531,7 @@ impl BrowserRuntimeManager {
                 effective_timezone,
                 emulation_shutdown,
                 warnings: launch_warnings,
+                pipe_mux: cleanup.pipe_mux.take(),
                 #[cfg(windows)]
                 instance_job: cleanup.instance_job.take(),
             };
@@ -6939,10 +6997,12 @@ impl BrowserRuntimeManager {
             .map_err(|e| anyhow!("{e}; the profile's cookie database looks corrupt or hostile, refusing to launch (fail-closed)"))?;
         }
 
-        // 6. Launch `firefox.exe` with Juggler WebSocket on an OS-assigned port (`-juggler 0`) + token.
-        //    Junglefox binds the port itself and announces it on stdout, so there is no
-        //    probe-then-release TOCTOU window for another local process to grab the port.
-        let juggler_token = uuid::Uuid::new_v4().to_string(); // 36 chars (> 35 required by Juggler.js!)
+        // 6. Launch `firefox.exe` with either portless `-juggler-pipe` (Windows default) or
+        //    legacy ephemeral loopback `-juggler 0 -juggler-token <uuid>`.
+        let debug_transport = DebugTransport::resolve_for_profile(prof);
+        let is_pipe_mode = debug_transport == DebugTransport::Pipe;
+        let instance_gen = next_instance_gen();
+        let jf_headless = bs.get("headless").and_then(Value::as_bool).unwrap_or(false);
 
         let mut ff_args: Vec<String> = vec![
             "-no-remote".into(),
@@ -6950,12 +7010,18 @@ impl BrowserRuntimeManager {
             "-profile".into(),
             browser_dir.to_string_lossy().into_owned(),
             "-remote-debugging-off".into(),
-            "-juggler".into(),
-            "0".into(),
-            "-juggler-token".into(),
-            juggler_token.clone(),
         ];
-        let jf_headless = bs.get("headless").and_then(Value::as_bool).unwrap_or(false);
+        let juggler_token = if is_pipe_mode {
+            ff_args.push("-juggler-pipe".into());
+            String::new()
+        } else {
+            let tok = uuid::Uuid::new_v4().to_string(); // 36 chars (> 35 required by Juggler.js!)
+            ff_args.push("-juggler".into());
+            ff_args.push("0".into());
+            ff_args.push("-juggler-token".into());
+            ff_args.push(tok.clone());
+            tok
+        };
         if jf_headless {
             ff_args.push("-headless".into());
         }
@@ -6967,132 +7033,239 @@ impl BrowserRuntimeManager {
             }
         }
 
-        let mut cmd = Command::new(&firefox_exe);
-        // Keep Firefox renderer Content Sandbox ENABLED (never set MOZ_DISABLE_CONTENT_SANDBOX=1);
-        // keep MOZ_DISABLE_GPU_SANDBOX=1 only for GUI WebGL compatibility on elevated Windows hosts.
-        cmd.args(&ff_args)
-            .env("MOZ_NO_REMOTE", "1")
-            .env("MOZ_REMOTE_SETTINGS_DEVTOOLS", "1")
-            .env("MOZ_DISABLE_GPU_SANDBOX", "1")
-            // Piped (and drained for the process lifetime) so we can read Junglefox's own
-            // `Juggler listening on ws://127.0.0.1:<port>/<token>` announcement.
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(ref icp) = ic_file_path {
-            cmd.env("IC_PATH", icp);
-        }
-        if let Some(wr_s) = wr_opt.as_str() {
-            cmd.env("KAMELEO_WEBRTC_ADDR", wr_s);
-        }
-        if let Some(ref tz) = tz_val {
-            cmd.env("TZ_", tz);
-        }
-        // Headless Firefox sizes its window to the virtual headless screen (default 1366x768 device px), so a
-        // spoofed 1366x768 screen with a 720 px work area reported outerHeight 768 > availHeight 720. Size the
-        // virtual screen to the spoofed AVAILABLE area in device pixels (rounded down) instead.
-        if jf_headless {
-            if let Some((hw, hh)) = jf_headless_screen_px(fp, sp, jf_dpr) {
-                cmd.env("MOZ_HEADLESS_WIDTH", hw.to_string());
-                cmd.env("MOZ_HEADLESS_HEIGHT", hh.to_string());
-            }
-        }
-
         if self.is_start_cancelled(profile_id, start_epoch) {
             return Err(start_conflict(START_CANCELLED_MSG));
         }
 
-        let mut child = cmd.spawn()?;
-
-        #[cfg(windows)]
-        {
-            if let (Some(ref job), Some(pid)) = (&self.job, child.id()) {
-                job.assign_pid(pid);
-            }
-            let pj = KillOnCloseJob::create();
-            if let (Some(ref job), Some(pid)) = (&pj, child.id()) {
-                job.assign_pid(pid);
-            }
-            cleanup.instance_job = pj;
-        }
-        let (port_tx, mut port_rx) = tokio::sync::mpsc::channel::<u16>(2);
-        if let Some(out) = child.stdout.take() {
-            tokio::spawn(jf_scan_juggler_output(out, juggler_token.clone(), port_tx.clone()));
-        }
-        if let Some(err) = child.stderr.take() {
-            tokio::spawn(jf_scan_juggler_output(err, juggler_token.clone(), port_tx.clone()));
-        }
-        drop(port_tx);
-        let child_pid = child.id();
-        cleanup.child = Some(child);
-
-        // 7. Wait for Junglefox to announce the Juggler port it bound, verify the listening socket is
-        //    owned by OUR spawned process tree (per-instance Job Object / launcher child), and only
-        //    then connect with the secret token (`ws://127.0.0.1:{juggler_port}/{juggler_token}`).
-        //    Fail closed: no token, proxy credentials or spoofing options go to an unverified endpoint.
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let mut announced_port: Option<u16> = None;
-        let mut owner_verified = false;
-        let mut ws_opt = None;
-        while Instant::now() < deadline {
-            if self.is_start_cancelled(profile_id, start_epoch) {
-                if let Some(ref mut ch) = cleanup.child {
-                    let _ = ch.kill().await;
+        let (juggler_port, juggler_ws_url, mut ws, pipe_mux): (
+            u16,
+            String,
+            BrowserChannel,
+            Option<Arc<DebugPipeMux>>,
+        ) = if is_pipe_mode {
+            #[cfg(windows)]
+            {
+                let mut env_overrides: Vec<(String, String)> = vec![
+                    ("MOZ_LAUNCHER_PROCESS".into(), "0".into()),
+                    ("MOZ_NO_REMOTE".into(), "1".into()),
+                    ("MOZ_REMOTE_SETTINGS_DEVTOOLS".into(), "1".into()),
+                    ("MOZ_DISABLE_GPU_SANDBOX".into(), "1".into()),
+                ];
+                if let Some(ref icp) = ic_file_path {
+                    env_overrides.push((
+                        "IC_PATH".into(),
+                        AsRef::<Path>::as_ref(icp).to_string_lossy().into_owned(),
+                    ));
                 }
-                return Err(start_conflict(START_CANCELLED_MSG));
-            }
-            if let Some(ref mut ch) = cleanup.child {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    bail!("Junglefox exited immediately with {status}");
+                if let Some(wr_s) = wr_opt.as_str() {
+                    env_overrides.push(("KAMELEO_WEBRTC_ADDR".into(), wr_s.to_string()));
                 }
-            }
-            let Some(port) = announced_port else {
-                match tokio::time::timeout(Duration::from_millis(150), port_rx.recv()).await {
-                    Ok(Some(p)) => announced_port = Some(p),
-                    Ok(None) => sleep(Duration::from_millis(150)).await,
-                    Err(_) => {}
+                if let Some(ref tz) = tz_val {
+                    env_overrides.push(("TZ_".into(), tz.clone()));
                 }
-                continue;
-            };
-            if !owner_verified {
-                #[cfg(windows)]
-                let job_handle: Option<isize> = cleanup.instance_job.as_ref().map(|j| j.0);
-                #[cfg(not(windows))]
-                let job_handle: Option<isize> = None;
-                match jf_check_juggler_listener(port, child_pid, job_handle) {
-                    Ok(true) => owner_verified = true,
-                    Ok(false) => {
-                        sleep(Duration::from_millis(100)).await;
-                        continue;
+                if jf_headless {
+                    if let Some((hw, hh)) = jf_headless_screen_px(fp, sp, jf_dpr) {
+                        env_overrides.push(("MOZ_HEADLESS_WIDTH".into(), hw.to_string()));
+                        env_overrides.push(("MOZ_HEADLESS_HEIGHT".into(), hh.to_string()));
                     }
-                    Err(err) => {
+                }
+                let pj = KillOnCloseJob::create();
+                let spawned = spawn_with_debug_pipes(
+                    &firefox_exe,
+                    &ff_args,
+                    &env_overrides,
+                    true,
+                    jf_headless,
+                    self.job.as_deref(),
+                    pj.as_ref(),
+                )?;
+                cleanup.instance_job = pj;
+                cleanup.child = Some(ManagedChild::Win32(spawned.child));
+                let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<()>(2);
+                if let Some(out_h) = spawned.stdout_read {
+                    spawn_stdio_drain_and_scan(
+                        out_h,
+                        "Juggler listening to the pipe",
+                        ready_tx.clone(),
+                    );
+                }
+                if let Some(err_h) = spawned.stderr_read {
+                    spawn_stdio_drain_and_scan(
+                        err_h,
+                        "Juggler listening to the pipe",
+                        ready_tx.clone(),
+                    );
+                }
+                drop(ready_tx);
+
+                let mux = Arc::new(DebugPipeMux::from_win32_pipes(
+                    PipeMode::Juggler,
+                    spawned.parent_read,
+                    spawned.parent_write,
+                )?);
+                cleanup.pipe_mux = Some(Arc::clone(&mux));
+
+                let deadline = Instant::now() + Duration::from_secs(25);
+                let mut announced = false;
+                while Instant::now() < deadline {
+                    if self.is_start_cancelled(profile_id, start_epoch) {
                         if let Some(ref mut ch) = cleanup.child {
                             let _ = ch.kill().await;
                         }
-                        bail!("Refusing to connect to Junglefox Juggler endpoint: {err}");
+                        return Err(start_conflict(START_CANCELLED_MSG));
+                    }
+                    if let Some(ref mut ch) = cleanup.child {
+                        if let Ok(Some(status)) = ch.try_wait() {
+                            bail!("Junglefox exited immediately with {status}");
+                        }
+                    }
+                    match tokio::time::timeout(Duration::from_millis(120), ready_rx.recv()).await {
+                        Ok(Some(())) => {
+                            announced = true;
+                            break;
+                        }
+                        Ok(None) => sleep(Duration::from_millis(120)).await,
+                        Err(_) => {}
                     }
                 }
-            }
-            let url = format!("ws://127.0.0.1:{port}/{juggler_token}");
-            if let Ok(ws) = connect_cdp_ws(&url, Duration::from_millis(800)).await {
-                ws_opt = Some(ws);
-                break;
-            }
-            sleep(Duration::from_millis(150)).await;
-        }
-
-        let (Some(juggler_port), Some(mut ws)) = (announced_port, ws_opt) else {
-            if let Some(ref mut ch) = cleanup.child {
-                let _ = ch.kill().await;
-            }
-            match announced_port {
-                None => bail!("Timed out waiting for Junglefox to announce its Juggler endpoint"),
-                Some(p) if !owner_verified => {
-                    bail!("Timed out verifying ownership of the Junglefox Juggler listener on port {p}")
+                if !announced {
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    bail!("Timed out waiting for Junglefox to announce 'Juggler listening to the pipe'");
                 }
-                Some(p) => bail!("Timed out waiting for Junglefox Juggler endpoint on port {p}"),
+                let boot_client = mux.open_juggler_bootstrap_client().await?;
+                (0u16, String::new(), BrowserChannel::Pipe(boot_client), Some(mux))
             }
+            #[cfg(not(windows))]
+            {
+                bail!("Debug pipe transport is only supported on Windows");
+            }
+        } else {
+            let mut cmd = Command::new(&firefox_exe);
+            // Keep Firefox renderer Content Sandbox ENABLED (never set MOZ_DISABLE_CONTENT_SANDBOX=1);
+            // keep MOZ_DISABLE_GPU_SANDBOX=1 only for GUI WebGL compatibility on elevated Windows hosts.
+            cmd.args(&ff_args)
+                .env("MOZ_NO_REMOTE", "1")
+                .env("MOZ_REMOTE_SETTINGS_DEVTOOLS", "1")
+                .env("MOZ_DISABLE_GPU_SANDBOX", "1")
+                // Piped (and drained for the process lifetime) so we can read Junglefox's own
+                // `Juggler listening on ws://127.0.0.1:<port>/<token>` announcement.
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(ref icp) = ic_file_path {
+                cmd.env("IC_PATH", icp);
+            }
+            if let Some(wr_s) = wr_opt.as_str() {
+                cmd.env("KAMELEO_WEBRTC_ADDR", wr_s);
+            }
+            if let Some(ref tz) = tz_val {
+                cmd.env("TZ_", tz);
+            }
+            // Headless Firefox sizes its window to the virtual headless screen (default 1366x768 device px), so a
+            // spoofed 1366x768 screen with a 720 px work area reported outerHeight 768 > availHeight 720. Size the
+            // virtual screen to the spoofed AVAILABLE area in device pixels (rounded down) instead.
+            if jf_headless {
+                if let Some((hw, hh)) = jf_headless_screen_px(fp, sp, jf_dpr) {
+                    cmd.env("MOZ_HEADLESS_WIDTH", hw.to_string());
+                    cmd.env("MOZ_HEADLESS_HEIGHT", hh.to_string());
+                }
+            }
+
+            let mut child = cmd.spawn()?;
+
+            #[cfg(windows)]
+            {
+                if let (Some(ref job), Some(pid)) = (&self.job, child.id()) {
+                    let _ = job.assign_pid(pid);
+                }
+                let pj = KillOnCloseJob::create();
+                if let (Some(ref job), Some(pid)) = (&pj, child.id()) {
+                    let _ = job.assign_pid(pid);
+                }
+                cleanup.instance_job = pj;
+            }
+            let (port_tx, mut port_rx) = tokio::sync::mpsc::channel::<u16>(2);
+            if let Some(out) = child.stdout.take() {
+                tokio::spawn(jf_scan_juggler_output(out, juggler_token.clone(), port_tx.clone()));
+            }
+            if let Some(err) = child.stderr.take() {
+                tokio::spawn(jf_scan_juggler_output(err, juggler_token.clone(), port_tx.clone()));
+            }
+            drop(port_tx);
+            let child_pid = child.id();
+            cleanup.child = Some(ManagedChild::Tokio(child));
+
+            // 7. Wait for Junglefox to announce the Juggler port it bound, verify the listening socket is
+            //    owned by OUR spawned process tree (per-instance Job Object / launcher child), and only
+            //    then connect with the secret token (`ws://127.0.0.1:{juggler_port}/{juggler_token}`).
+            //    Fail closed: no token, proxy credentials or spoofing options go to an unverified endpoint.
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut announced_port: Option<u16> = None;
+            let mut owner_verified = false;
+            let mut ws_opt = None;
+            while Instant::now() < deadline {
+                if self.is_start_cancelled(profile_id, start_epoch) {
+                    if let Some(ref mut ch) = cleanup.child {
+                        let _ = ch.kill().await;
+                    }
+                    return Err(start_conflict(START_CANCELLED_MSG));
+                }
+                if let Some(ref mut ch) = cleanup.child {
+                    if let Ok(Some(status)) = ch.try_wait() {
+                        bail!("Junglefox exited immediately with {status}");
+                    }
+                }
+                let Some(port) = announced_port else {
+                    match tokio::time::timeout(Duration::from_millis(150), port_rx.recv()).await {
+                        Ok(Some(p)) => announced_port = Some(p),
+                        Ok(None) => sleep(Duration::from_millis(150)).await,
+                        Err(_) => {}
+                    }
+                    continue;
+                };
+                if !owner_verified {
+                    #[cfg(windows)]
+                    let job_handle: Option<isize> = cleanup.instance_job.as_ref().map(KillOnCloseJob::raw_handle);
+                    #[cfg(not(windows))]
+                    let job_handle: Option<isize> = None;
+                    match jf_check_juggler_listener(port, child_pid, job_handle) {
+                        Ok(true) => owner_verified = true,
+                        Ok(false) => {
+                            sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        Err(err) => {
+                            if let Some(ref mut ch) = cleanup.child {
+                                let _ = ch.kill().await;
+                            }
+                            bail!("Refusing to connect to Junglefox Juggler endpoint: {err}");
+                        }
+                    }
+                }
+                let url = format!("ws://127.0.0.1:{port}/{juggler_token}");
+                if let Ok(ws) = connect_cdp_ws(&url, Duration::from_millis(800)).await {
+                    ws_opt = Some(ws);
+                    break;
+                }
+                sleep(Duration::from_millis(150)).await;
+            }
+
+            let (Some(juggler_port), Some(ws)) = (announced_port, ws_opt) else {
+                if let Some(ref mut ch) = cleanup.child {
+                    let _ = ch.kill().await;
+                }
+                match announced_port {
+                    None => bail!("Timed out waiting for Junglefox to announce its Juggler endpoint"),
+                    Some(p) if !owner_verified => {
+                        bail!("Timed out verifying ownership of the Junglefox Juggler listener on port {p}")
+                    }
+                    Some(p) => bail!("Timed out waiting for Junglefox Juggler endpoint on port {p}"),
+                }
+            };
+            let juggler_ws_url = format!("ws://127.0.0.1:{juggler_port}/{juggler_token}");
+            (juggler_port, juggler_ws_url, BrowserChannel::Ws(Box::new(ws)), None)
         };
-        let juggler_ws_url = format!("ws://127.0.0.1:{juggler_port}/{juggler_token}");
 
         // 8. Apply full Juggler RPC spoofing sequence (matches `client-browser-interactor-junglefox.dll`)
         let mut rpc_id: u64 = 1;
@@ -7102,9 +7275,11 @@ impl BrowserRuntimeManager {
             cur
         };
 
-        // 8a. Enable browser domain (attachToDefaultContext=false so external Juggler/Playwright clients
-        //     can attach cleanly without hitting `double-register for namespace page`, while still awaiting
-        //     `_startCompletePromise` so `_targetRegistry.targets()[0]` is ready).
+        // 8a. Enable browser domain:
+        //     - In `"pipe"` mode: `attachToDefaultContext=true` once so `JugglerPipeMux` records the
+        //       initial target/frame/context/`Page.ready` shadow state and replays it to every later client.
+        //     - In `"port"` mode: `attachToDefaultContext=false` so external Juggler/Playwright clients
+        //       can attach cleanly without hitting `double-register for namespace page`.
         //     Also enforce critical security prefs via `userPrefs` AFTER `playwright.cfg` AutoConfig runs
         //     (`playwright.cfg` sets `security.fileuri.strict_origin_policy=false` which overrides `user.js`!).
         //     It waits for the browser's startup to complete, so it gets a longer timeout than other RPCs.
@@ -7113,7 +7288,7 @@ impl BrowserRuntimeManager {
             next_rpc_id(),
             "Browser.enable",
             json!({
-                "attachToDefaultContext": false,
+                "attachToDefaultContext": is_pipe_mode,
                 "userPrefs": [
                     {"name": "security.fileuri.strict_origin_policy", "value": true},
                     {"name": "xpinstall.signatures.required", "value": true},
@@ -7344,7 +7519,9 @@ impl BrowserRuntimeManager {
         if !extra_urls.is_empty() {
             use tokio_tungstenite::tungstenite::Message as TungMsg;
             sleep(Duration::from_millis(80)).await;
-            if let Ok(mut tab_ws) = connect_cdp_ws(&juggler_ws_url, Duration::from_secs(5)).await {
+            if let Ok(mut tab_ws) =
+                open_bootstrap_channel(&juggler_ws_url, pipe_mux.as_ref(), Duration::from_secs(5)).await
+            {
                 let mut tid_seq: u64 = 1000;
                 let mut next_tid = || {
                     let c = tid_seq;
@@ -7452,15 +7629,22 @@ impl BrowserRuntimeManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
+        let cdp_http_url = if juggler_port == 0 {
+            String::new()
+        } else {
+            format!("http://127.0.0.1:{juggler_port}")
+        };
         let snap = RunningStatusSnapshot {
             profile_id: profile_id.to_string(),
             cdp_port: juggler_port,
-            cdp_http_url: format!("http://127.0.0.1:{juggler_port}"),
+            cdp_http_url,
             cdp_ws_url: juggler_ws_url.clone(),
             automation_protocol: "juggler".into(),
+            debug_transport: debug_transport.as_str().into(),
+            instance_gen,
             kernel_path: firefox_exe.to_string_lossy().into_owned(),
             started_at,
-            pid: cleanup.child.as_ref().and_then(Child::id),
+            pid: cleanup.child.as_ref().and_then(ManagedChild::id),
             headless: jf_headless,
             resolved_geo: resolved_geo.clone(),
             effective_webrtc: wr_opt.clone(),
@@ -7484,6 +7668,8 @@ impl BrowserRuntimeManager {
                 cdp_port: juggler_port,
                 cdp_ws_url: juggler_ws_url,
                 automation_protocol: "juggler".into(),
+                debug_transport: debug_transport.as_str().into(),
+                instance_gen,
                 kernel_path: snap.kernel_path.clone(),
                 started_at,
                 headless: jf_headless,
@@ -7495,6 +7681,7 @@ impl BrowserRuntimeManager {
                 effective_timezone: tz_val,
                 emulation_shutdown: None,
                 warnings: launch_warnings,
+                pipe_mux: cleanup.pipe_mux.take(),
                 #[cfg(windows)]
                 instance_job: cleanup.instance_job.take(),
             };
@@ -7506,12 +7693,25 @@ impl BrowserRuntimeManager {
     /// Persistent browser-level CDP emulation keeper:
     /// Grants geolocation permission globally and keeps `Emulation.setGeolocationOverride` +
     /// mobile touch/viewport overrides active across ALL existing and newly opened tabs!
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn spawn_cdp_emulation_keeper(
         &self,
         snap: &RunningStatusSnapshot,
         prof: &Value,
         deferred_start_urls: &[String],
         engine_boot_blank: bool,
+    ) -> (Option<oneshot::Sender<()>>, bool) {
+        self.spawn_cdp_emulation_keeper_with_mux(snap, prof, deferred_start_urls, engine_boot_blank, None)
+            .await
+    }
+
+    async fn spawn_cdp_emulation_keeper_with_mux(
+        &self,
+        snap: &RunningStatusSnapshot,
+        prof: &Value,
+        deferred_start_urls: &[String],
+        engine_boot_blank: bool,
+        pipe_mux: Option<&Arc<DebugPipeMux>>,
     ) -> (Option<oneshot::Sender<()>>, bool) {
         let geo_mode = prof
             .pointer("/spoofing/geolocation/mode")
@@ -7591,7 +7791,7 @@ impl BrowserRuntimeManager {
             None
         };
 
-        let Ok(mut ws) = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await else {
+        let Ok(mut ws) = open_bootstrap_channel(&snap.cdp_ws_url, pipe_mux, Duration::from_secs(5)).await else {
             return (None, false);
         };
 
@@ -8180,30 +8380,43 @@ impl BrowserRuntimeManager {
         (Some(tx), opened_urls)
     }
 
-    /// server-lifecycle#1: before any (cookie) command is sent to a running Chroma instance, re-check
-    /// that its CDP port is still owned by that instance's process tree (a crashed browser's port
-    /// could otherwise be re-bound by another local process and receive our cookie traffic).
-    fn verify_running_cdp_owner(&self, snap: &RunningStatusSnapshot) -> Result<()> {
+    /// Verify that `snap` still refers to the exact live running instance (`instance_gen` +
+    /// `debug_transport` + alive process). In `"pipe"` mode returns the active `DebugPipeMux`
+    /// without scanning the TCP table; in `"port"` mode verifies Windows loopback listener ownership.
+    fn verify_and_get_pipe_mux(&self, snap: &RunningStatusSnapshot) -> Result<Option<Arc<DebugPipeMux>>> {
+        let mut map = self.running.lock().unwrap();
+        let Some(inst) = map.get_mut(&snap.profile_id) else {
+            bail!("Profile {} is no longer running", snap.profile_id);
+        };
+        if inst.instance_gen != snap.instance_gen {
+            bail!("Stale snapshot for profile {} (instance restarted)", snap.profile_id);
+        }
+        if inst.debug_transport != snap.debug_transport {
+            bail!("Stale debug transport for profile {}", snap.profile_id);
+        }
+        if !inst.is_alive() {
+            bail!("Profile {} is no longer running", snap.profile_id);
+        }
+        if inst.debug_transport == "pipe" {
+            let Some(ref mux) = inst.pipe_mux else {
+                bail!("Debug pipe of profile {} is unavailable", snap.profile_id);
+            };
+            if !mux.is_alive() {
+                bail!("Debug pipe of profile {} is no longer active", snap.profile_id);
+            }
+            return Ok(Some(Arc::clone(mux)));
+        }
+        if inst.cdp_port != snap.cdp_port || inst.cdp_ws_url != snap.cdp_ws_url {
+            bail!("Stale CDP endpoint for profile {}", snap.profile_id);
+        }
         #[cfg(windows)]
         {
-            let mut map = self.running.lock().unwrap();
-            let Some(inst) = map.get_mut(&snap.profile_id) else {
-                bail!("Profile {} is no longer running", snap.profile_id);
-            };
-            if inst.cdp_port != snap.cdp_port || inst.cdp_ws_url != snap.cdp_ws_url {
-                bail!("Stale CDP endpoint for profile {}", snap.profile_id);
-            }
-            // After the browser exits another process could re-bind the freed port and receive the
-            // (secret-token) URL: never reconnect to a dead instance's endpoint.
-            if !inst.is_alive() {
-                bail!("Profile {} is no longer running", snap.profile_id);
-            }
             let pid = inst.child.id().unwrap_or(0);
             if snap.automation_protocol != "cdp" {
                 // Juggler: same listener-ownership rule as at launch (launcher, its Job Object or its children).
-                let job: Option<isize> = inst.instance_job.as_ref().map(|j| j.0);
+                let job: Option<isize> = inst.instance_job.as_ref().map(KillOnCloseJob::raw_handle);
                 return match jf_check_juggler_listener(snap.cdp_port, Some(pid), job) {
-                    Ok(true) => Ok(()),
+                    Ok(true) => Ok(None),
                     Ok(false) => bail!("Juggler endpoint of profile {} is no longer listening", snap.profile_id),
                     Err(e) => bail!(
                         "Juggler port {} of profile {}: {e}; refusing to send commands (fail-closed)",
@@ -8224,26 +8437,93 @@ impl BrowserRuntimeManager {
                 ),
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// server-lifecycle#1: before any (cookie) command is sent to a running instance, re-check
+    /// snapshot generation, process liveness, and debug pipe or loopback listener ownership.
+    fn verify_running_cdp_owner(&self, snap: &RunningStatusSnapshot) -> Result<()> {
+        self.verify_and_get_pipe_mux(snap).map(|_| ())
     }
 
     /// Public form of the endpoint check used before every runtime CDP/Juggler command: the instance is still
-    /// alive and its loopback listener belongs to the launched browser tree. The server's `/cdp/{id}` reverse
-    /// proxy calls this before connecting a client to the internal endpoint.
+    /// alive, `instance_gen` matches, and its pipe or loopback listener belongs to the launched browser tree.
     pub fn verify_endpoint_owner(&self, snap: &RunningStatusSnapshot) -> Result<()> {
         self.verify_running_cdp_owner(snap)
     }
 
-    /// Execute a browser-level CDP command directly on Chrome's browser WebSocket (e.g. `Storage.*`).
+    /// Open a browser-level automation channel (`BrowserChannel::Pipe` in `"pipe"` mode,
+    /// `BrowserChannel::Ws` in legacy `"port"` mode) after verifying snapshot ownership.
+    pub async fn open_channel(&self, snap: &RunningStatusSnapshot) -> Result<BrowserChannel> {
+        if let Some(mux) = self.verify_and_get_pipe_mux(snap)? {
+            return Ok(BrowserChannel::Pipe(mux.open_browser_client().await?));
+        }
+        let ws = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await?;
+        Ok(BrowserChannel::Ws(Box::new(ws)))
+    }
+
+    /// Open a target-level CDP automation channel (`kind` / `target_id`).
+    /// Rejects Juggler instances and invalid path segments.
+    pub async fn open_target_channel(
+        &self,
+        snap: &RunningStatusSnapshot,
+        kind: &str,
+        target_id: &str,
+    ) -> Result<BrowserChannel> {
+        if snap.automation_protocol != "cdp" {
+            bail!(
+                "Junglefox uses Juggler WebSocket RPC at /cdp/{} (CDP /devtools/* targets are unsupported)",
+                snap.profile_id
+            );
+        }
+        let is_safe_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && s != "."
+                && s != ".."
+        };
+        if !is_safe_seg(kind) || !is_safe_seg(target_id) {
+            bail!("Invalid CDP target descriptor");
+        }
+        if let Some(mux) = self.verify_and_get_pipe_mux(snap)? {
+            return Ok(BrowserChannel::Pipe(mux.open_target_client(kind, target_id).await?));
+        }
+        let upstream_url = format!("ws://127.0.0.1:{}/devtools/{kind}/{target_id}", snap.cdp_port);
+        let ws = connect_cdp_ws(&upstream_url, Duration::from_secs(5)).await?;
+        Ok(BrowserChannel::Ws(Box::new(ws)))
+    }
+
+    /// Execute a browser-level CDP/Juggler command over pipe or WebSocket (e.g. `Storage.*`, `Browser.*`).
     pub async fn cdp_call_browser(&self, snap: &RunningStatusSnapshot, method: &str, params: Value) -> Result<Value> {
-        self.verify_running_cdp_owner(snap)?;
-        let mut ws = connect_cdp_ws(&snap.cdp_ws_url, Duration::from_secs(5)).await?;
-        let res = cdp_rpc(&mut ws, 1, method, params).await;
-        let _ = ws.close(None).await;
+        let mut ch = self.open_channel(snap).await?;
+        let res = cdp_rpc(&mut ch, 1, method, params).await;
+        let _ = ch.close(None).await;
         res
     }
 
     pub async fn cdp_call_page(&self, snap: &RunningStatusSnapshot, method: &str, params: Value) -> Result<Value> {
+        if snap.debug_transport == "pipe" {
+            let targets = self.cdp_call_browser(snap, "Target.getTargets", json!({})).await?;
+            let page_tid = targets
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .and_then(|infos| {
+                    infos
+                        .iter()
+                        .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+                        .and_then(|t| t.get("targetId").and_then(Value::as_str))
+                        .map(str::to_string)
+                });
+            let mut ch = match page_tid {
+                Some(ref tid) => self.open_target_channel(snap, "page", tid).await?,
+                None => self.open_channel(snap).await?,
+            };
+            let res = cdp_rpc(&mut ch, 1, method, params).await;
+            let _ = ch.close(None).await;
+            return res;
+        }
         self.verify_running_cdp_owner(snap)?;
         let targets: Vec<Value> = self
             .http
@@ -8309,8 +8589,10 @@ impl BrowserRuntimeManager {
             let _ = tx.send(());
         }
         if inst.is_alive() {
-            // Send graceful Browser.close over CDP / Juggler so Chromium/Junglefox flushes Cookies cleanly
-            if let Ok(mut ws) = connect_cdp_ws(&inst.cdp_ws_url, Duration::from_millis(1500)).await {
+            // Send graceful Browser.close over pipe or WS so Chromium/Junglefox flushes Cookies cleanly.
+            if let Some(ref mux) = inst.pipe_mux {
+                let _ = mux.send_browser_close().await;
+            } else if let Ok(mut ws) = connect_cdp_ws(&inst.cdp_ws_url, Duration::from_millis(1500)).await {
                 let _ = ws
                     .send(Message::Text(r#"{"id":1,"method":"Browser.close","params":{}}"#.into()))
                     .await;
@@ -8323,6 +8605,9 @@ impl BrowserRuntimeManager {
                 }
                 sleep(Duration::from_millis(80)).await;
             }
+        }
+        if let Some(mux) = inst.pipe_mux.take() {
+            mux.shutdown();
         }
         if inst.is_alive() {
             let _ = inst.child.kill().await;
@@ -8467,6 +8752,30 @@ fn force_ephemeral_remote_debugging_port(args: &mut Vec<String>) {
     args.retain(|a| !is_remote_debugging_transport_arg(a));
     let idx = pos.unwrap_or(0).min(args.len());
     args.insert(idx, "--remote-debugging-port=0".into());
+}
+
+/// Replace any remote-debugging transport switch with portless `--remote-debugging-pipe`
+/// so Chroma opens zero loopback TCP listeners and speaks NUL-delimited JSON on FD 3/4.
+fn force_remote_debugging_pipe(args: &mut Vec<String>) {
+    let pos = args.iter().position(|a| is_remote_debugging_transport_arg(a));
+    args.retain(|a| !is_remote_debugging_transport_arg(a));
+    let idx = pos.unwrap_or(0).min(args.len());
+    args.insert(idx, "--remote-debugging-pipe".into());
+}
+
+/// Open a channel during startup (before the instance is committed to `self.running`).
+async fn open_bootstrap_channel(
+    ws_url: &str,
+    pipe_mux: Option<&Arc<DebugPipeMux>>,
+    timeout_dur: Duration,
+) -> Result<BrowserChannel> {
+    if let Some(mux) = pipe_mux {
+        return Ok(BrowserChannel::Pipe(
+            mux.open_browser_client_with_timeout(timeout_dur).await?,
+        ));
+    }
+    let ws = connect_cdp_ws(ws_url, timeout_dur).await?;
+    Ok(BrowserChannel::Ws(Box::new(ws)))
 }
 
 /// The (last) `--user-data-dir=` passed to Chroma; `DevToolsActivePort` is written there.
@@ -9227,8 +9536,17 @@ struct StartupCookieInjection {
     per_cookie_retry: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn inject_startup_cookies(ws_url: &str, cookies: &[Value]) -> StartupCookieInjection {
-    let Ok(mut ws) = connect_cdp_ws(ws_url, Duration::from_secs(5)).await else {
+    inject_startup_cookies_with_mux(ws_url, None, cookies).await
+}
+
+async fn inject_startup_cookies_with_mux(
+    ws_url: &str,
+    pipe_mux: Option<&Arc<DebugPipeMux>>,
+    cookies: &[Value],
+) -> StartupCookieInjection {
+    let Ok(mut ws) = open_bootstrap_channel(ws_url, pipe_mux, Duration::from_secs(5)).await else {
         return StartupCookieInjection {
             remaining: cookies.to_vec(),
             ..Default::default()
@@ -9285,11 +9603,16 @@ where
 /// `history.length` is 1 from the first script. The `about:blank` boot tab the ENGINE added is closed
 /// afterwards; an `about:blank` tab the profile asked for stays and stays active (Chrome activates its
 /// first command-line tab), the start URLs then open behind it.
-async fn navigate_deferred_start_urls(ws_url: &str, urls: &[String], engine_boot_blank: bool) -> Result<()> {
+async fn navigate_deferred_start_urls(
+    ws_url: &str,
+    pipe_mux: Option<&Arc<DebugPipeMux>>,
+    urls: &[String],
+    engine_boot_blank: bool,
+) -> Result<()> {
     if urls.is_empty() {
         return Ok(());
     }
-    let mut ws = connect_cdp_ws(ws_url, Duration::from_secs(5)).await?;
+    let mut ws = open_bootstrap_channel(ws_url, pipe_mux, Duration::from_secs(5)).await?;
     let sid = match open_deferred_start_urls_on_ws(&mut ws, urls, engine_boot_blank).await {
         Ok(Some(sid)) => sid,
         other => {
@@ -9557,10 +9880,12 @@ mod geo_cache_tests {
         let inst = RunningInstance {
             profile_id: "ports-1".into(),
             profile_dir: tmp.join("ports-1"),
-            child,
+            child: ManagedChild::Tokio(child),
             cdp_port: 45_678,
             cdp_ws_url: String::new(),
             automation_protocol: "cdp".into(),
+            debug_transport: "port".into(),
+            instance_gen: next_instance_gen(),
             kernel_path: String::new(),
             started_at: 0.0,
             headless: false,
@@ -9572,6 +9897,7 @@ mod geo_cache_tests {
             effective_timezone: None,
             emulation_shutdown: None,
             warnings: Vec::new(),
+            pipe_mux: None,
             #[cfg(windows)]
             instance_job: None,
         };
@@ -11902,6 +12228,8 @@ mod integration_fix_tests {
             cdp_http_url: String::new(),
             cdp_ws_url: String::new(),
             automation_protocol: "cdp".into(),
+            debug_transport: "port".into(),
+            instance_gen: 1,
             kernel_path: String::new(),
             started_at: 0.0,
             pid: None,
@@ -12469,6 +12797,8 @@ mod r3_tests {
             cdp_http_url: String::new(),
             cdp_ws_url: ws_url.into(),
             automation_protocol: "cdp".into(),
+            debug_transport: "port".into(),
+            instance_gen: 1,
             kernel_path: String::new(),
             started_at: 0.0,
             pid: None,
@@ -12742,10 +13072,12 @@ mod r3_tests {
                 RunningInstance {
                     profile_id: "prof-b".into(),
                     profile_dir: tmp.join("prof-b"),
-                    child: c_b,
+                    child: ManagedChild::Tokio(c_b),
                     cdp_port: 41002,
                     cdp_ws_url: "ws://127.0.0.1:41002/b".into(),
                     automation_protocol: "juggler".into(),
+                    debug_transport: "port".into(),
+                    instance_gen: next_instance_gen(),
                     kernel_path: String::new(),
                     started_at: 20.0,
                     headless: true,
@@ -12757,6 +13089,7 @@ mod r3_tests {
                     effective_timezone: None,
                     emulation_shutdown: None,
                     warnings: Vec::new(),
+                    pipe_mux: None,
                     #[cfg(windows)]
                     instance_job: None,
                 },
@@ -12766,10 +13099,12 @@ mod r3_tests {
                 RunningInstance {
                     profile_id: "prof-a".into(),
                     profile_dir: tmp.join("prof-a"),
-                    child: c_a,
+                    child: ManagedChild::Tokio(c_a),
                     cdp_port: 41001,
                     cdp_ws_url: "ws://127.0.0.1:41001/a".into(),
                     automation_protocol: "cdp".into(),
+                    debug_transport: "port".into(),
+                    instance_gen: next_instance_gen(),
                     kernel_path: String::new(),
                     started_at: 10.0,
                     headless: false,
@@ -12781,6 +13116,7 @@ mod r3_tests {
                     effective_timezone: None,
                     emulation_shutdown: None,
                     warnings: Vec::new(),
+                    pipe_mux: None,
                     #[cfg(windows)]
                     instance_job: None,
                 },
@@ -12815,6 +13151,122 @@ mod r3_tests {
                 let _ = inst.child.start_kill();
                 let _ = inst.child.wait().await;
             }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn force_remote_debugging_pipe_replaces_port_switches() {
+        let mut args = vec![
+            "--no-first-run".into(),
+            "--remote-debugging-port=51234".into(),
+            "--remote-debugging-address=127.0.0.1".into(),
+            "--remote-debugging-io-pipes=3,4".into(),
+            "about:blank".into(),
+        ];
+        force_remote_debugging_pipe(&mut args);
+        assert_eq!(
+            args,
+            vec![
+                "--no-first-run".to_string(),
+                "--remote-debugging-pipe".into(),
+                "about:blank".into(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_snapshot_status_map_and_stale_instance_gen_guard() {
+        let tmp = std::env::temp_dir().join(format!("km_pipe_rt_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = EngineConfig::discover(Some(tmp.clone()), Some(tmp.join("data")), None, None);
+        let store = ProfileStore::new(cfg.clone()).unwrap();
+        let m = BrowserRuntimeManager::new(cfg, store);
+
+        #[cfg(windows)]
+        let child = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            c.spawn().unwrap()
+        };
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let (_in_tx, in_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let mux = Arc::new(DebugPipeMux::from_channels(
+            crate::debug_pipe::PipeMode::Juggler,
+            in_rx,
+            out_tx,
+        ));
+        let gen_id = next_instance_gen();
+        let inst = RunningInstance {
+            profile_id: "pipe-1".into(),
+            profile_dir: tmp.join("pipe-1"),
+            child: ManagedChild::Tokio(child),
+            cdp_port: 0,
+            cdp_ws_url: String::new(),
+            automation_protocol: "juggler".into(),
+            debug_transport: "pipe".into(),
+            instance_gen: gen_id,
+            kernel_path: String::new(),
+            started_at: 1.0,
+            headless: true,
+            proxy_tunnel: None,
+            webrtc_blackhole_tunnel: None,
+            temp_kpp_dir: None,
+            resolved_geo: None,
+            effective_webrtc: Value::Null,
+            effective_timezone: None,
+            emulation_shutdown: None,
+            warnings: Vec::new(),
+            pipe_mux: Some(Arc::clone(&mux)),
+            #[cfg(windows)]
+            instance_job: None,
+        };
+        assert_eq!(inst.cdp_http_url(), "");
+        m.running.lock().unwrap().insert("pipe-1".into(), inst);
+
+        // Status map includes `debugTransport: "pipe"` and omits cdpPort/cdpHttpUrl/cdpWsUrl.
+        let smap = m.list_status_map();
+        let st = &smap["pipe-1"];
+        assert_eq!(st["debugTransport"], "pipe");
+        assert!(st.get("cdpPort").is_none());
+        assert!(st.get("cdpHttpUrl").is_none());
+        assert!(st.get("cdpWsUrl").is_none());
+        assert!(m.running_owned_ports().is_empty());
+
+        // Live snapshot passes ownership verification; stale instance_gen fails closed.
+        let snap = m.get_running_snapshot("pipe-1").unwrap();
+        assert_eq!(snap.debug_transport, "pipe");
+        assert_eq!(snap.instance_gen, gen_id);
+        assert_eq!(snap.cdp_http_url, "");
+        assert!(m.verify_endpoint_owner(&snap).is_ok());
+
+        let mut stale = snap.clone();
+        stale.instance_gen = gen_id.wrapping_add(999);
+        assert!(m.verify_endpoint_owner(&stale).is_err());
+
+        // Target channel rejected for Juggler.
+        assert!(m.open_target_channel(&snap, "page", "T1").await.is_err());
+
+        // Pipe shutdown invalidates ownership check immediately.
+        mux.shutdown();
+        assert!(m.verify_endpoint_owner(&snap).is_err());
+
+        if let Some(mut inst) = m.running.lock().unwrap().remove("pipe-1") {
+            let _ = inst.child.start_kill();
+            let _ = inst.child.wait().await;
         }
         let _ = fs::remove_dir_all(&tmp);
     }

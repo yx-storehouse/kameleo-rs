@@ -297,6 +297,30 @@ fn start_embedded_server(
 }
 
 fn main() {
+    let startup_args: Vec<String> = std::env::args().collect();
+    if kameleo_server::pw_bridge::should_run_pw_bridge(&startup_args) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let code = match rt {
+            Ok(rt) => match rt.block_on(kameleo_server::pw_bridge::run_pw_bridge(&startup_args)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("pw-bridge error: {e:#}");
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("pw-bridge runtime error: {e}");
+                1
+            }
+        };
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     install_panic_dialog_hook();
 
     tracing_subscriber::fmt()
@@ -452,6 +476,7 @@ fn main() {
                         "quit" => {
                             let st = st_tray.clone();
                             rt_tray.block_on(async move {
+                                st.scripts.stop_all().await;
                                 st.sync.stop("quit").await;
                                 st.runtime.stop_all().await;
                             });
@@ -521,6 +546,7 @@ fn main() {
         app.run_return(move |_app_handle, event| {
             if let RunEvent::Exit = event {
                 rt_handle_exit.block_on(async {
+                    app_state.scripts.stop_all().await;
                     app_state.sync.stop("quit").await;
                     app_state.runtime.stop_all().await;
                 });

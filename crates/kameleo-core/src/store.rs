@@ -31,6 +31,10 @@ mod trash;
 #[path = "ui_state.rs"]
 mod ui_state;
 pub use ui_state::*;
+// Built-in local script runner SQLite store (impl ProfileStore in scripts_store.rs, v2.4.0).
+#[path = "scripts_store.rs"]
+mod scripts_store;
+pub use scripts_store::*;
 // U1: deleting a profile's data never holds the global commit lock.
 #[cfg(test)]
 #[path = "store_unlocked_removal_tests.rs"]
@@ -1103,6 +1107,8 @@ fn sanitize_imported_profile(prof: &mut Value) {
         bs.insert("extensions".into(), json!([]));
         bs.insert("preferences".into(), json!({}));
         bs.insert("arguments".into(), json!([]));
+        // Never allow an untrusted import to silently downgrade a profile from portless "pipe" to TCP "port".
+        bs.remove("debugTransport");
         // A pinned kernel id is only a directory name; drop anything that is not a plain token
         // (kernel resolution already falls back safely, this just avoids storing garbage pins).
         if let Some(kid) = bs.get("kernelId").and_then(Value::as_str) {
@@ -1401,6 +1407,20 @@ pub fn validate_profile_input(payload: &Value) -> Result<()> {
                 .unwrap_or(false);
             if !valid {
                 bail!("Invalid browserMajor: must be an integer between 1 and 9999");
+            }
+        }
+    }
+    if let Some(dt_val) = payload.pointer("/browserSettings/debugTransport") {
+        if !dt_val.is_null() {
+            let Some(s) = dt_val.as_str() else {
+                bail!("Invalid browserSettings.debugTransport: must be a string ('pipe', 'port', or empty)");
+            };
+            let norm = s.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "pipe" && norm != "port" {
+                bail!(
+                    "Invalid browserSettings.debugTransport '{}': must be 'pipe', 'port', or empty",
+                    printable_prefix(s)
+                );
             }
         }
     }
@@ -2027,6 +2047,16 @@ pub fn normalize_profile_payload_with_version(
         if !bs_obj.get("preferences").map(Value::is_object).unwrap_or(false) {
             bs_obj.insert("preferences".into(), json!({}));
         }
+        if let Some(dt_val) = bs_obj.get("debugTransport").cloned() {
+            match dt_val.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "pipe" || s == "port" => {
+                    bs_obj.insert("debugTransport".into(), Value::String(s.clone()));
+                }
+                _ => {
+                    bs_obj.remove("debugTransport");
+                }
+            }
+        }
     }
 
     let now = now_iso();
@@ -2432,6 +2462,7 @@ impl ProfileStore {
         // Fatal: every profile read selects the column, so an engine without it could only answer 500s.
         Self::ensure_last_opened_column(&con)?;
         Self::ensure_ui_state_table(&con)?;
+        Self::ensure_scripts_table(&con)?;
         if let Err(e) = self.migrate_case_variant_profile_ids(&mut con) {
             tracing::warn!("Profile ID case canonicalization migration failed: {e}");
         }
