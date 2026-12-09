@@ -124,6 +124,43 @@
       wasActive: false,
       lastStopKey: "",
     },
+    cdp: {
+      subTab: "gateway",
+      snippetTab: "playwright-chroma",
+      snippetProfileId: "",
+      ports: Object.create(null),
+      portFetching: new Set(),
+    },
+    scripts: {
+      loaded: false,
+      loading: false,
+      remoteBlocked: false,
+      runtimes: null,
+      runtimesLoading: false,
+      templates: [],
+      items: [],
+      selectedId: "",
+      dirty: false,
+      saving: false,
+      deleting: false,
+      starting: false,
+      stopping: false,
+      selectedTargets: new Set(),
+      runs: [],
+      activeRunId: "",
+      activeRun: null,
+      logEntries: [],
+      nextSeq: 0,
+      truncated: false,
+      clearedBeforeSeq: 0,
+      logFilterProfileId: "",
+      autoScroll: true,
+      pollTimer: 0,
+      pollInFlight: false,
+      pollRunId: "",
+      loadSeq: 0,
+      runLogSeq: 0,
+    },
     legacyBusy: false, // 原版迁移 import in flight (re-entry guard)
     legacyImported: false, // an import ran in this session: hide the header hint dot
     flashIds: new Set(),
@@ -1872,11 +1909,13 @@
       if ($("#drawer-edit-proxy")?.classList.contains("open")) syncEpRotateBtn();
       // The same for open settings: the 刷新代理 IP and 在线更新 cards follow engine flags.
       if ($("#modal-health")?.classList.contains("open")) {
+        renderHealthKvList();
         syncRefreshRouteCard();
         syncUpdaterCard(false);
       }
       if (cap("updater") && !state.updater.autoChecked) maybeAutoCheckUpdates();
       reconcileSyncFromHealth(state.health);
+      reconcileScriptRunnerFromHealth();
       if (state.activeNav === "sync" && cap("windowArrange") && !state.syncLive.monitorsLoaded && !state.syncLive.monitorsLoading) {
         loadSyncMonitors(true);
       }
@@ -3712,6 +3751,18 @@
         if (key) safeSet(state.runWarnShown, p.id, key);
         const ws = Array.isArray(res?.warnings) && res.warnings.length ? res.warnings : p?.status?.warnings;
         if (key && Array.isArray(res?.warnings) && res.warnings.length) safeSet(state.runWarnList, p.id, { key, list: startWarnList(res.warnings) });
+        if (p) {
+          const startedPort = Number(res?.cdpPort);
+          const canCachePort =
+            key &&
+            res?.automationProtocol !== "juggler" &&
+            res?.debugTransport !== "pipe" &&
+            Number.isInteger(startedPort) &&
+            startedPort > 0 &&
+            startedPort <= 65535;
+          if (canCachePort) safeSet(state.cdp.ports, p.id, { key, port: startedPort });
+          else safeDel(state.cdp.ports, p.id);
+        }
         showStartWarnings(id, ws);
       }
       state.busyIds.delete(id);
@@ -3734,6 +3785,7 @@
       toast(`${profToastLabel(id)} 关闭失败：${asStr(e?.message).trim() || "未知错误"}`, "err");
     } finally {
       await refreshAll(true);
+      safeDel(state.cdp.ports, id);
       state.busyIds.delete(id);
       safeDel(state.busyKind, id);
       renderWindowsTable();
@@ -5369,6 +5421,7 @@
         $("#f-px-tunnel").checked = true; $("#f-px-udp").checked = true; $("#f-px-quic-udp").checked = true;
         $("#f-start-page").value = "about:blank";
         $("#f-pwd-mgr").value = "enabled";
+        syncDebugTransportField("");
         $("#f-args").value = "";
         $("#f-headless").checked = false;
         $("#f-account-id").value = "";
@@ -5445,6 +5498,7 @@
         $("#f-px-quic-udp").checked = px.quicSocks5Udp !== false;
         $("#f-start-page").value = asStr(bs.startPage, "about:blank") || "about:blank";
         $("#f-pwd-mgr").value = asStr(bs.passwordManager, "enabled") || "enabled";
+        syncDebugTransportField(bs.debugTransport);
         $("#f-args").value = (Array.isArray(bs.arguments) ? bs.arguments.map((a) => asStr(a)).filter(Boolean) : []).join("\n");
         $("#f-headless").checked = Boolean(bs.headless);
         const bound = (ex.accounts || []).find((a) => a.profileId === id);
@@ -5640,6 +5694,17 @@
       headless: $("#f-headless").checked,
       arguments: $("#f-args").value.split("\n").map((s) => s.trim()).filter(Boolean),
     };
+    const dtSel = $("#f-debug-transport");
+    if (dtSel && !dtSel.disabled) {
+      const dtVal = asLow(dtSel.value);
+      if (dtVal === "pipe" || dtVal === "port") {
+        browserSettings.debugTransport = dtVal;
+      } else if (asLow(prevBs.debugTransport)) {
+        browserSettings.debugTransport = "";
+      }
+    } else if (prevBs.debugTransport !== undefined) {
+      browserSettings.debugTransport = prevBs.debugTransport;
+    }
     if (!id) {
       const globalBs = getEnabledGlobalBrowserExtras();
       if (globalBs.bookmarks.length) browserSettings.bookmarks = globalBs.bookmarks;
@@ -7181,11 +7246,410 @@
     }
   }
 
-  function renderCdpSnippet() {
-    const el = $("#cdp-snippet");
-    if (!el) return;
-    const origin = location.origin || "http://127.0.0.1:5055";
-    el.textContent = `import json, os, urllib.request
+  const VALID_CDP_SNIPPET_TABS = new Set([
+    "playwright-chroma",
+    "stealth-sdk",
+    "patchright",
+    "playwright-junglefox",
+    "puppeteer",
+    "nodriver",
+  ]);
+  const CDP_SNIPPET_HINTS = Object.freeze({
+    "playwright-chroma": "使用 Playwright 标准 CDP 反向代理接入 Chroma 内核；令牌从环境变量 KAMELEO_API_TOKEN 读取。",
+    "stealth-sdk": "零第三方依赖 Python 3.10+ 隐身 SDK（sdk/kameleo_stealth.py）：不调用 Runtime.enable、使用隔离世界与拟人贝塞尔输入（isTrusted=true）。",
+    "patchright": "使用 Patchright（免泄露版 Playwright）连接内置 CDP 网关；适合兼容 Playwright API 的高隐身场景。",
+    "playwright-junglefox": "通过 kameleo-engine.exe --pw-bridge 管道桥接 Junglefox（必须用 launch_persistent_context + no_viewport=True，默认 --keep-open 断开不关闭窗口）。",
+    "puppeteer": "Node.js puppeteer-core 连接内置 WebSocket 反向代理网关，令牌通过 KAMELEO_API_TOKEN 环境变量传入。",
+    "nodriver": "nodriver 需直连 loopback TCP 端口或解析 /cdp/{id}/json/version；如需原生 host/port 接入请将窗口 debugTransport 设为 port。",
+  });
+  const SCRIPT_MAX_CODE_BYTES = 524288; // 512 KiB
+  const SCRIPT_LOG_POLL_MS = 600;
+  const SCRIPT_MAX_LOG_LINES = 5000;
+  const SCRIPT_STARTER_CODE = Object.freeze({
+    python: `import os
+from kameleo_stealth import KameleoClient
+
+BASE = os.environ.get("KAMELEO_BASE_URL", "http://127.0.0.1:5055")
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+PID = os.environ["KAMELEO_PROFILE_ID"]
+
+client = KameleoClient(base_url=BASE, api_token=TOKEN)
+with client.connect_cdp(PID) as sess:
+    sess.navigate("https://example.com")
+    print("TITLE:", sess.title())
+`,
+    node: `const base = process.env.KAMELEO_BASE_URL || "http://127.0.0.1:5055";
+const token = process.env.KAMELEO_API_TOKEN || "";
+const profileId = process.env.KAMELEO_PROFILE_ID;
+const wsUrl = process.env.KAMELEO_CDP_WS_URL;
+
+console.log("Profile:", profileId, "Protocol:", process.env.KAMELEO_PROTOCOL, "WS:", wsUrl);
+const headers = token ? { "X-Kameleo-Token": token } : {};
+const resp = await fetch(\`\${base}/cdp/\${profileId}/json/version\`, { headers });
+console.log("Version:", await resp.json());
+`,
+  });
+
+  function syncDebugTransportField(storedVal) {
+    const sel = $("#f-debug-transport");
+    if (!sel) return;
+    const defOpt = sel.querySelector('option[value=""]');
+    const defIsPort = state.health?.defaultDebugTransport === "port";
+    if (defOpt) {
+      defOpt.textContent = defIsPort ? "默认（本机回环端口）" : "默认（无端口管道，推荐）";
+    }
+    const norm = asLow(storedVal);
+    sel.value = norm === "pipe" || norm === "port" ? norm : "";
+    const hint = $("#f-debug-transport-hint");
+    const unsupported = Boolean(state.health) && !cap("debugPipe");
+    sel.disabled = unsupported;
+    if (hint) {
+      hint.textContent = unsupported
+        ? "当前引擎版本不支持无端口调试管道（需 v2.4.0+），窗口将使用本机回环端口。"
+        : "默认通过匿名管道连接内核，不监听任何本机 TCP 调试端口；如需兼容旧工具直连调试端口可切换为 port。";
+    }
+  }
+
+  function resolveProfileDebugTransport(p) {
+    const raw = asLow(p?.status?.debugTransport);
+    if (raw === "pipe" || raw === "port") return raw;
+    if (Number(p?.status?.cdpPort) > 0) return "port";
+    if (cap("debugPipe") && state.health?.defaultDebugTransport !== "port") return "pipe";
+    return "port";
+  }
+
+  function isJugglerProfile(p) {
+    return p?.status?.automationProtocol === "juggler" || asLow(p?.fingerprint?.browser?.product) === "firefox";
+  }
+
+  function validTcpPort(v) {
+    const n = Number(v);
+    return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0;
+  }
+
+  function knownProfileCdpPort(p) {
+    if (!p || p.status?.state !== "Running" || isJugglerProfile(p)) return 0;
+    if (resolveProfileDebugTransport(p) !== "port") return 0;
+    const direct = validTcpPort(p.status?.cdpPort);
+    if (direct > 0) return direct;
+    const cached = safeGet(state.cdp.ports, p.id);
+    const key = runKeyOf(p);
+    if (cached && cached.key === key) return validTcpPort(cached.port);
+    return 0;
+  }
+
+  function ensureNodriverCdpPort(p) {
+    if (!p || p.status?.state !== "Running" || isJugglerProfile(p)) return;
+    if (resolveProfileDebugTransport(p) !== "port") return;
+    if (validTcpPort(p.status?.cdpPort) > 0) return;
+    if (typeof A.getProfile !== "function") return;
+    const key = runKeyOf(p);
+    const cached = safeGet(state.cdp.ports, p.id);
+    if (cached && cached.key === key) return;
+    const id = p.id;
+    if (state.cdp.portFetching.has(id)) return;
+    state.cdp.portFetching.add(id);
+    Promise.resolve(A.getProfile(id))
+      .then((doc) => {
+        const port = validTcpPort(doc?.status?.cdpPort);
+        const cur = state.profiles.find((x) => x.id === id && x.status?.state === "Running");
+        if (cur && runKeyOf(cur) === key) {
+          safeSet(state.cdp.ports, id, { key, port });
+          if (port > 0 && state.cdp.snippetTab === "nodriver" && state.cdp.snippetProfileId === id) {
+            renderCdpSnippet();
+          }
+        }
+      })
+      .catch(() => {
+        const cur = state.profiles.find((x) => x.id === id && x.status?.state === "Running");
+        if (cur && runKeyOf(cur) === key) {
+          safeSet(state.cdp.ports, id, { key, port: 0 });
+        }
+      })
+      .finally(() => {
+        state.cdp.portFetching.delete(id);
+      });
+  }
+
+  function safeSnippetOrigin() {
+    const raw = (typeof location !== "undefined" && location.origin) ? String(location.origin) : "http://127.0.0.1:5055";
+    return raw.replace(/["\\\r\n]/g, "") || "http://127.0.0.1:5055";
+  }
+
+  function safeSnippetId(raw) {
+    return asStr(raw).trim().replace(/[^a-zA-Z0-9._-]/g, "");
+  }
+
+  function buildJunglefoxBridgeSnippet(origin, wsOrigin, profileId) {
+    const pid = safeSnippetId(profileId) || "<PROFILE_ID>";
+    return `import os, tempfile
+from playwright.sync_api import sync_playwright
+
+BASE = "${origin}"
+WS_URL = "${wsOrigin}/playwright/${pid}"
+ENGINE_EXE = os.environ.get("KAMELEO_ENGINE_EXE", r".\\kameleo-engine.exe")
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
+# 令牌通过环境变量传入，禁止拼接到 CLI 参数；默认 --keep-open（ctx.close() 不关闭窗口）
+env = os.environ.copy()
+if TOKEN:
+    env["KAMELEO_API_TOKEN"] = TOKEN
+
+with tempfile.TemporaryDirectory(prefix="km-jf-") as tmp_dir:
+    with sync_playwright() as p:
+        ctx = p.firefox.launch_persistent_context(
+            tmp_dir,
+            executable_path=ENGINE_EXE,
+            args=["--pw-bridge", WS_URL],
+            no_viewport=True,
+            env=env,
+        )
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://example.com")
+        print(page.title())
+        ctx.close()`;
+  }
+
+  function buildCdpSnippet(tab, origin, targetProfile) {
+    const wsOrigin = origin.replace(/^http/i, "ws");
+    const pid = targetProfile ? safeSnippetId(targetProfile.id) : "";
+
+    if (tab === "stealth-sdk") {
+      const targetLine = pid
+        ? `profile_id = "${pid}"`
+        : `prof = client.create_profile({"name": "StealthBot", "osFamily": "windows"})\nprofile_id = prof["id"]\nclient.start_profile(profile_id)`;
+      const stopLine = pid ? "" : `\nclient.stop_profile(profile_id)`;
+      return `import os, sys
+sys.path.insert(0, os.environ.get("KAMELEO_SDK_DIR", r".\\sdk"))
+from kameleo_stealth import KameleoClient
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
+# 纯 Python 3.10+ 标准库实现：零 pip 依赖、绝不调用 Runtime.enable
+client = KameleoClient(base_url=BASE, api_token=TOKEN)
+${targetLine}
+
+with client.connect_cdp(profile_id) as sess:
+    sess.navigate("https://example.com")
+    # 在隔离世界 (Page.createIsolatedWorld) 中求值，无 UtilityScript 泄露
+    info = sess.eval_isolated("({ title: document.title, webdriver: navigator.webdriver })")
+    print(info)
+    # 拟人贝塞尔鼠标轨迹 + 键盘输入（event.isTrusted === true）
+    sess.human_move(420, 310)
+    sess.human_click(selector="a")
+    sess.human_type("hello kameleo")${stopLine}`;
+    }
+
+    if (tab === "patchright") {
+      if (pid) {
+        return `import os
+from patchright.sync_api import sync_playwright
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+PROFILE_ID = "${pid}"
+
+with sync_playwright() as p:
+    cdp_hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else None
+    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{PROFILE_ID}", headers=cdp_hdrs)
+    page = browser.contexts[0].pages[0]
+    page.goto("https://example.com")
+    print(page.title())
+    browser.close()`;
+      }
+      return `import json, os, urllib.request
+from patchright.sync_api import sync_playwright
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if TOKEN:
+        hdrs["X-Kameleo-Token"] = TOKEN
+    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+prof = api("POST", "/api/profiles", {"name": "PatchrightBot", "osFamily": "windows"})
+api("POST", f"/api/profiles/{prof['id']}/start", {})
+
+with sync_playwright() as p:
+    cdp_hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else None
+    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{prof['id']}", headers=cdp_hdrs)
+    page = browser.contexts[0].pages[0]
+    page.goto("https://example.com")
+    print(page.title())
+    browser.close()
+
+api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
+    }
+
+    if (tab === "playwright-junglefox") {
+      if (pid) return buildJunglefoxBridgeSnippet(origin, wsOrigin, pid);
+      return `import json, os, tempfile, urllib.request
+from playwright.sync_api import sync_playwright
+
+BASE = "${origin}"
+WS_BASE = "${wsOrigin}"
+ENGINE_EXE = os.environ.get("KAMELEO_ENGINE_EXE", r".\\kameleo-engine.exe")
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if TOKEN:
+        hdrs["X-Kameleo-Token"] = TOKEN
+    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+prof = api("POST", "/api/profiles", {
+    "name": "JunglefoxBot",
+    "osFamily": "windows",
+    "browserProduct": "firefox",
+})
+api("POST", f"/api/profiles/{prof['id']}/start", {})
+
+# 提示：也可直接使用 kameleo_stealth.KameleoClient.connect_firefox_playwright(p, prof["id"])
+env = os.environ.copy()
+if TOKEN:
+    env["KAMELEO_API_TOKEN"] = TOKEN
+
+with tempfile.TemporaryDirectory(prefix="km-jf-") as tmp_dir:
+    with sync_playwright() as p:
+        ctx = p.firefox.launch_persistent_context(
+            tmp_dir,
+            executable_path=ENGINE_EXE,
+            args=["--pw-bridge", f"{WS_BASE}/playwright/{prof['id']}"],
+            no_viewport=True,
+            env=env,
+        )
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://example.com")
+        print(page.title())
+        ctx.close()  # 默认 --keep-open：桥接退出但保持窗口运行
+
+api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
+    }
+
+    if (tab === "puppeteer") {
+      const pidExpr = pid ? `"${pid}"` : `process.env.KAMELEO_PROFILE_ID || "<PROFILE_ID>"`;
+      return `import puppeteer from "puppeteer-core";
+
+const BASE = "${origin}";
+const WS_BASE = "${wsOrigin}";
+const TOKEN = process.env.KAMELEO_API_TOKEN || "";
+const PROFILE_ID = ${pidExpr};
+
+const headers = TOKEN ? { "X-Kameleo-Token": TOKEN } : {};
+const browser = await puppeteer.connect({
+  browserWSEndpoint: \`\${WS_BASE}/cdp/\${PROFILE_ID}\`,
+  headers,
+  defaultViewport: null,
+});
+
+try {
+  const pages = await browser.pages();
+  const page = pages[0] || (await browser.newPage());
+  await page.goto("https://example.com", { waitUntil: "domcontentloaded" });
+  console.log("BASE:", BASE, "Title:", await page.title());
+} finally {
+  await browser.disconnect();
+}`;
+    }
+
+    if (tab === "nodriver") {
+      if (pid) {
+        const isJf = isJugglerProfile(targetProfile);
+        const transport = resolveProfileDebugTransport(targetProfile);
+        const livePort = knownProfileCdpPort(targetProfile);
+        let noteLine = '# nodriver 需 loopback host/port（仅本机回环监听的 "port" 模式窗口暴露 status.cdpPort）';
+        if (isJf) {
+          noteLine = '# 注意：当前所选窗口为 Junglefox (Juggler)，nodriver 仅支持 Chromium CDP；请改用「Playwright (Junglefox 桥接)」';
+        } else if (transport === "pipe") {
+          noteLine = '# 注意：当前所选窗口运行于无端口 "pipe" 模式（无 cdpPort）；请在窗口编辑器将 browserSettings.debugTransport 设为 "port" 并重启，或改用「隐身 SDK (免泄露)」';
+        } else if (livePort > 0) {
+          noteLine = `# 当前运行实例 cdpPort = ${livePort}（窗口重启后会重新分配，下方运行时自动从 GET /api/profiles/{PROFILE_ID} 读取）`;
+        }
+        return `import asyncio, json, os, urllib.request
+import nodriver as uc
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+PROFILE_ID = "${pid}"
+
+${noteLine}
+def api(path):
+    hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else {}
+    req = urllib.request.Request(f"{BASE}{path}", headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+async def main():
+    prof = api(f"/api/profiles/{PROFILE_ID}")
+    cdp_port = (prof.get("status") or {}).get("cdpPort")
+    if not cdp_port:
+        raise RuntimeError('当前窗口未暴露 cdpPort（可能处于无端口 pipe 模式、为 Junglefox 或非回环监听）；请在窗口编辑器切换 debugTransport="port" 并重启，或改用 kameleo_stealth')
+    browser = await uc.start(host="127.0.0.1", port=int(cdp_port))
+    tab = await browser.get("https://example.com")
+    print(await tab.evaluate("document.title"))
+
+asyncio.run(main())`;
+      }
+      return `import asyncio, json, os, urllib.request
+import nodriver as uc
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if TOKEN:
+        hdrs["X-Kameleo-Token"] = TOKEN
+    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+async def main():
+    # nodriver 需要回环 TCP 调试端口；若要保持零端口 pipe 模式请改用「隐身 SDK (免泄露)」
+    prof = api("POST", "/api/profiles", {
+        "name": "NoDriverBot",
+        "osFamily": "windows",
+        "browserSettings": {"debugTransport": "port"},
+    })
+    rt = api("POST", f"/api/profiles/{prof['id']}/start", {})
+    try:
+        browser = await uc.start(host="127.0.0.1", port=int(rt["cdpPort"]))
+        tab = await browser.get("https://example.com")
+        print(await tab.evaluate("document.title"))
+    finally:
+        api("POST", f"/api/profiles/{prof['id']}/stop", {})
+
+asyncio.run(main())`;
+    }
+
+    // Default: playwright-chroma (MUST contain BASE = "${origin}", X-Kameleo-Token, connect_over_cdp, NO sdk.client)
+    if (pid) {
+      return `import os
+from playwright.sync_api import sync_playwright
+
+BASE = "${origin}"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+PROFILE_ID = "${pid}"
+
+with sync_playwright() as p:
+    cdp_hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else None
+    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{PROFILE_ID}", headers=cdp_hdrs)
+    page = browser.contexts[0].pages[0]
+    page.goto("https://httpbin.org/headers")
+    print(page.content())
+    browser.close()`;
+    }
+    return `import json, os, urllib.request
 from playwright.sync_api import sync_playwright
 
 BASE = "${origin}"
@@ -7216,14 +7680,1020 @@ with sync_playwright() as p:
 api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
   }
 
+  function renderCdpSnippet() {
+    const el = $("#cdp-snippet");
+    if (!el) return;
+    const tab = VALID_CDP_SNIPPET_TABS.has(state.cdp.snippetTab) ? state.cdp.snippetTab : "playwright-chroma";
+    state.cdp.snippetTab = tab;
+    const origin = safeSnippetOrigin();
+    const selId = state.cdp.snippetProfileId;
+    const target = selId
+      ? state.profiles.find((p) => p.id === selId && p.status?.state === "Running") || null
+      : null;
+    if (selId && !target) state.cdp.snippetProfileId = "";
+    el.textContent = buildCdpSnippet(tab, origin, target);
+    if (tab === "nodriver" && target) ensureNodriverCdpPort(target);
+    $$("#cdp-snippet-tabs [data-snippet-tab]").forEach((btn) => {
+      const on = btn.dataset.snippetTab === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const hint = $("#cdp-snippet-hint");
+    if (hint) hint.textContent = CDP_SNIPPET_HINTS[tab] || "";
+  }
+
+  function switchCdpSubTab(tab) {
+    const next = tab === "scripts" ? "scripts" : "gateway";
+    state.cdp.subTab = next;
+    $$("#cdp-subtabs [data-cdp-tab]").forEach((btn) => {
+      const on = btn.dataset.cdpTab === next;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const gw = $("#cdp-pane-gateway");
+    const sr = $("#cdp-pane-scripts");
+    if (gw) {
+      gw.classList.toggle("active", next === "gateway");
+      gw.classList.toggle("hidden", next !== "gateway");
+    }
+    if (sr) {
+      sr.classList.toggle("active", next === "scripts");
+      sr.classList.toggle("hidden", next !== "scripts");
+    }
+    if (next === "scripts") {
+      renderScriptRunnerView();
+      if (scriptRunnerMode() === "enabled") {
+        if (!state.scripts.loaded && !state.scripts.loading) {
+          loadScriptRunnerData(false);
+        } else if (state.scripts.activeRun?.state === "running") {
+          startScriptLogPoll();
+        }
+      }
+    } else {
+      stopScriptLogPoll();
+    }
+  }
+
   function renderCdpView() {
-    renderCdpSnippet();
+    const sub = state.cdp.subTab === "scripts" ? "scripts" : "gateway";
+    $$("#cdp-subtabs [data-cdp-tab]").forEach((btn) => {
+      const on = btn.dataset.cdpTab === sub;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const gw = $("#cdp-pane-gateway");
+    const sr = $("#cdp-pane-scripts");
+    if (gw) {
+      gw.classList.toggle("active", sub === "gateway");
+      gw.classList.toggle("hidden", sub !== "gateway");
+    }
+    if (sr) {
+      sr.classList.toggle("active", sub === "scripts");
+      sr.classList.toggle("hidden", sub !== "scripts");
+    }
+
     const run = state.profiles.filter((p) => p.status?.state === "Running");
-    $("#cdp-live-list").innerHTML = run.length ? run.map((p) => `
+    const sel = $("#cdp-snippet-profile");
+    if (sel) {
+      const opts = [["", "创建新窗口示例"]].concat(run.map((p) => {
+        const proto = asStr(p.status?.automationProtocol, "cdp");
+        return [asStr(p.id), `${asStr(p.name, "Profile")} (${proto})`];
+      }));
+      const sig = JSON.stringify(opts);
+      if (sel.dataset.sig !== sig) {
+        sel.innerHTML = opts.map(([id, lbl]) => `<option value="${esc(id)}">${esc(lbl)}</option>`).join("");
+        sel.dataset.sig = sig;
+      }
+      if (state.cdp.snippetProfileId && !run.some((p) => p.id === state.cdp.snippetProfileId)) {
+        state.cdp.snippetProfileId = "";
+      }
+      sel.value = state.cdp.snippetProfileId || "";
+    }
+    const runIds = new Set(run.map((p) => p.id));
+    for (const cid of Object.keys(state.cdp.ports)) {
+      if (!runIds.has(cid)) safeDel(state.cdp.ports, cid);
+    }
+
+    const defChip = $("#cdp-default-transport-chip");
+    if (defChip) {
+      if (!state.health) {
+        defChip.className = "chip muted";
+        defChip.textContent = "默认通道检测中";
+      } else if (cap("debugPipe") && state.health.defaultDebugTransport !== "port") {
+        defChip.className = "chip ok";
+        defChip.textContent = "默认 PIPE 无端口";
+      } else {
+        defChip.className = "chip muted";
+        defChip.textContent = "默认 PORT 回环端口";
+      }
+    }
+    const sumChip = $("#cdp-live-summary");
+    if (sumChip) {
+      sumChip.className = run.length ? "chip upd-chip-brand" : "chip muted";
+      sumChip.textContent = `${run.length} 个运行中`;
+    }
+
+    renderCdpSnippet();
+
+    const listEl = $("#cdp-live-list");
+    if (listEl) {
+      listEl.innerHTML = run.length ? run.map((p) => {
+        const proto = asStr(p.status?.automationProtocol, "cdp");
+        const transport = resolveProfileDebugTransport(p);
+        const isPipe = transport === "pipe";
+        const tBadge = isPipe
+          ? `<span class="chip ok" data-transport="pipe">PIPE 无端口</span>`
+          : `<span class="chip" data-transport="port">PORT</span>`;
+        const ws = asStr(p.status?.proxyWsEndpoint);
+        return `
       <div class="cdp-live-row">
-        <div style="min-width:0"><strong>${esc(asStr(p.name))}</strong> <span class="chip">${esc(asStr(p.status?.automationProtocol, "cdp"))}</span><div class="card-mono" style="margin-top:2px">${esc(asStr(p.status?.proxyWsEndpoint))}</div></div>
-        <div style="display:flex;gap:6px"><button class="btn xs" data-copy-val="${esc(asStr(p.status?.proxyWsEndpoint))}">复制 WS</button><button class="btn xs primary" data-show-auto="${esc(p.id)}">详情 / 代码</button></div>
-      </div>`).join("") : `<div class="card-desc">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>`;
+        <div class="cdp-live-info">
+          <div class="cdp-live-top">
+            <strong class="truncate">${esc(asStr(p.name, "Profile"))}</strong>
+            ${tBadge}
+            <span class="chip" data-protocol="${esc(proto)}">${esc(proto)}</span>
+          </div>
+          <div class="card-mono">${esc(ws)}</div>
+        </div>
+        <div class="cdp-live-acts">
+          <button type="button" class="btn xs" data-copy-val="${esc(ws)}">复制 WS</button>
+          <button type="button" class="btn xs primary" data-show-auto="${esc(p.id)}">详情 / 代码</button>
+        </div>
+      </div>`;
+      }).join("") : `<div class="card-desc">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>`;
+    }
+
+    renderScriptRunnerView();
+  }
+
+  // --------------------------------------------------------------------------
+  // Built-in Local Script Runner (v2.4.0+, health.scriptRunner / scriptRunnerEnabled)
+  // --------------------------------------------------------------------------
+  function scriptRunnerMode() {
+    if (!state.health) return "loading";
+    if (!cap("scriptRunner")) return "unsupported";
+    if (!cap("scriptRunnerEnabled") || state.scripts.remoteBlocked) return "disabled_remote";
+    return "enabled";
+  }
+
+  function utf8ByteLen(str) {
+    const s = typeof str === "string" ? str : String(str ?? "");
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(s).length;
+    return unescape(encodeURIComponent(s)).length;
+  }
+
+  function fmtScriptBytes(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n < 1024) return `${n} B`;
+    return `${(n / 1024).toFixed(1)} KiB`;
+  }
+
+  function scriptApiErrText(e, fallback) {
+    const code = asStr(e?.data?.code);
+    if (code === "script_runner_disabled_remote" || (e?.status === 403 && /remote/i.test(asStr(e?.message)))) {
+      state.scripts.remoteBlocked = true;
+      stopScriptLogPoll();
+      renderScriptRunnerView();
+      return "远端非回环监听模式下脚本运行器默认禁用，请使用 --allow-remote-scripts 或 KAMELEO_ALLOW_REMOTE_SCRIPTS=1 启用。";
+    }
+    if (code === "runtime_unavailable") {
+      return asStr(e?.message) || "未检测到可用的 Python / Node.js 运行环境，请安装或设置 KAMELEO_PYTHON / KAMELEO_NODE。";
+    }
+    if (code === "too_many_runs" || e?.status === 429) {
+      return "同时运行的脚本任务已达上限（最多 8 个），请等待完成或先停止旧任务。";
+    }
+    if (code === "scripts_limit_reached") {
+      return "已保存脚本数量已达上限（最多 500 个），请先删除不需要的脚本。";
+    }
+    if (e?.status === 409) {
+      return asStr(e?.message) || "部分目标窗口未处于运行状态，请刷新后重试。";
+    }
+    return asStr(e?.message, fallback) || fallback;
+  }
+
+  function scriptTargetStateBadge(raw) {
+    const s = asLow(raw);
+    if (s === "running") return { label: "运行中", cls: "chip upd-chip-brand", key: "running" };
+    if (s === "succeeded" || s === "ok" || s === "completed") return { label: "成功", cls: "chip ok", key: "ok" };
+    if (s === "failed" || s === "error") return { label: "失败", cls: "chip upd-chip-err", key: "failed" };
+    if (s === "timed_out" || s === "timedout" || s === "timeout") return { label: "超时", cls: "chip upd-chip-warn", key: "timeout" };
+    if (s === "cancelled" || s === "canceled") return { label: "已取消", cls: "chip muted", key: "cancelled" };
+    return { label: "排队中", cls: "chip muted", key: "queued" };
+  }
+
+  function scriptRunStateBadge(raw) {
+    const s = asLow(raw);
+    if (s === "running") return { label: "运行中", cls: "chip upd-chip-brand" };
+    if (s === "completed" || s === "succeeded" || s === "ok") return { label: "已完成", cls: "chip ok" };
+    if (s === "failed" || s === "error") return { label: "失败", cls: "chip upd-chip-err" };
+    if (s === "timed_out" || s === "timedout" || s === "timeout") return { label: "超时", cls: "chip upd-chip-warn" };
+    if (s === "cancelled" || s === "canceled") return { label: "已取消", cls: "chip muted" };
+    return { label: "空闲", cls: "chip muted" };
+  }
+
+  function fmtRunTime(ts) {
+    const s = asStr(ts).trim();
+    if (!s) return "";
+    const d = new Date(s);
+    if (!Number.isFinite(d.getTime())) return s.slice(11, 19) || s;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtDurationMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n < 1000) return `${Math.round(n)}ms`;
+    return `${(n / 1000).toFixed(1)}s`;
+  }
+
+  function updateScriptCodeSize() {
+    const el = $("#sr-code-size");
+    const ta = $("#sr-code");
+    if (!el || !ta) return;
+    const bytes = utf8ByteLen(ta.value);
+    el.textContent = `${fmtScriptBytes(bytes)} / 512 KiB`;
+    el.classList.toggle("is-over", bytes > SCRIPT_MAX_CODE_BYTES);
+  }
+
+  function setScriptDirty(on) {
+    state.scripts.dirty = Boolean(on);
+    const chip = $("#sr-dirty-chip");
+    if (chip) chip.classList.toggle("hidden", !state.scripts.dirty);
+  }
+
+  function loadScriptIntoEditor(doc, { dirty = false } = {}) {
+    const d = doc && typeof doc === "object" ? doc : null;
+    state.scripts.selectedId = d ? asStr(d.id) : "";
+    const nameEl = $("#sr-name");
+    const langEl = $("#sr-lang");
+    const toEl = $("#sr-timeout");
+    const concEl = $("#sr-concurrency");
+    const descEl = $("#sr-desc");
+    const codeEl = $("#sr-code");
+    const titleEl = $("#sr-editor-title");
+    const delBtn = $("#btn-sr-delete");
+    if (nameEl) nameEl.value = d ? asStr(d.name) : "";
+    if (langEl) langEl.value = d && asLow(d.language) === "node" ? "node" : "python";
+    if (toEl) toEl.value = String(d && Number(d.timeoutSecs) >= 1 ? Math.round(Number(d.timeoutSecs)) : 300);
+    if (concEl) concEl.value = String(d && Number(d.concurrency) >= 1 ? Math.round(Number(d.concurrency)) : 1);
+    if (descEl) descEl.value = d ? asStr(d.description) : "";
+    if (codeEl) codeEl.value = d ? asStr(d.code) : SCRIPT_STARTER_CODE.python;
+    if (titleEl) titleEl.textContent = d ? `编辑脚本 · ${asStr(d.name, "未命名")}` : "新建脚本";
+    if (delBtn) delBtn.disabled = !state.scripts.selectedId || state.scripts.deleting;
+    setScriptDirty(dirty);
+    updateScriptCodeSize();
+    renderScriptList();
+  }
+
+  function resetScriptEditorNew(lang = "python") {
+    const cleanLang = lang === "node" ? "node" : "python";
+    loadScriptIntoEditor({
+      id: "",
+      name: "",
+      language: cleanLang,
+      description: "",
+      timeoutSecs: 300,
+      concurrency: 1,
+      code: SCRIPT_STARTER_CODE[cleanLang],
+    }, { dirty: false });
+  }
+
+  function renderScriptRuntimes() {
+    const pyEl = $("#sr-rt-python");
+    const ndEl = $("#sr-rt-node");
+    const sdkEl = $("#sr-rt-sdk");
+    const btn = $("#btn-sr-refresh-rt");
+    if (btn) {
+      btn.disabled = state.scripts.runtimesLoading || scriptRunnerMode() !== "enabled";
+      btn.textContent = state.scripts.runtimesLoading ? "检测中…" : "刷新环境";
+    }
+    const rt = state.scripts.runtimes;
+    if (!rt) {
+      if (pyEl) { pyEl.className = "chip muted"; pyEl.textContent = state.scripts.runtimesLoading ? "Python 检测中…" : "Python 未检测"; pyEl.title = ""; }
+      if (ndEl) { ndEl.className = "chip muted"; ndEl.textContent = state.scripts.runtimesLoading ? "Node.js 检测中…" : "Node.js 未检测"; ndEl.title = ""; }
+      if (sdkEl) { sdkEl.className = "chip muted"; sdkEl.textContent = "隐身 SDK 未检测"; sdkEl.title = ""; }
+      return;
+    }
+    if (pyEl) {
+      const py = rt.python || {};
+      if (py.available) {
+        pyEl.className = "chip ok";
+        const pyVer = asStr(py.version || py.command || "就绪").trim().replace(/^python(?:\.exe)?(?:\s+|$)/i, "");
+        pyEl.textContent = `Python ${pyVer || "就绪"}`;
+        pyEl.title = asStr(py.path || py.command);
+      } else {
+        pyEl.className = "chip upd-chip-warn";
+        pyEl.textContent = "Python 未检测到";
+        pyEl.title = "请安装 Python 3.10+ 或设置 KAMELEO_PYTHON";
+      }
+    }
+    if (ndEl) {
+      const nd = rt.node || {};
+      if (nd.available) {
+        ndEl.className = "chip ok";
+        const ndVer = asStr(nd.version || nd.command || "就绪").trim().replace(/^node(?:\.js|\.exe)?(?:\s+|$)/i, "");
+        ndEl.textContent = `Node.js ${ndVer || "就绪"}`;
+        ndEl.title = asStr(nd.path || nd.command);
+      } else {
+        ndEl.className = "chip muted";
+        ndEl.textContent = "Node.js 未检测到";
+        ndEl.title = "如需运行 JS 脚本请安装 Node.js 或设置 KAMELEO_NODE";
+      }
+    }
+    if (sdkEl) {
+      if (rt.sdkAvailable) {
+        sdkEl.className = "chip ok";
+        sdkEl.textContent = "隐身 SDK 已就绪";
+        sdkEl.title = asStr(rt.sdkDir);
+      } else {
+        sdkEl.className = "chip muted";
+        sdkEl.textContent = "隐身 SDK 未找到";
+        sdkEl.title = "缺少 sdk/kameleo_stealth.py";
+      }
+    }
+  }
+
+  function renderScriptTemplates() {
+    const sel = $("#sr-template-select");
+    if (!sel) return;
+    const tpls = Array.isArray(state.scripts.templates) ? state.scripts.templates : [];
+    const items = [["", tpls.length ? `从内置模板创建 (${tpls.length})…` : "暂无内置模板"]]
+      .concat(tpls.map((t) => [asStr(t.id), `${asStr(t.name)} [${asStr(t.language, "python")}]`]));
+    const sig = JSON.stringify(items);
+    if (sel.dataset.sig !== sig) {
+      const prev = sel.value;
+      sel.innerHTML = items.map(([id, lbl]) => `<option value="${esc(id)}">${esc(lbl)}</option>`).join("");
+      sel.value = tpls.some((t) => t.id === prev) ? prev : "";
+      sel.dataset.sig = sig;
+    }
+    const cloneBtn = $("#btn-sr-clone-tpl");
+    if (cloneBtn) cloneBtn.disabled = scriptRunnerMode() !== "enabled" || !tpls.length || state.scripts.saving;
+  }
+
+  function renderScriptList() {
+    const listEl = $("#sr-list");
+    const cntEl = $("#sr-count");
+    const items = Array.isArray(state.scripts.items) ? state.scripts.items : [];
+    if (cntEl) cntEl.textContent = String(items.length);
+    if (!listEl) return;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="page-empty-sm">${state.scripts.loading ? "加载脚本列表中…" : "暂无已保存脚本，可点击「+ 新建脚本」或从内置模板克隆。"}</div>`;
+      return;
+    }
+    listEl.innerHTML = items.map((s) => {
+      const sid = asStr(s.id);
+      const active = sid === state.scripts.selectedId;
+      const lang = asLow(s.language) === "node" ? "node" : "py";
+      const desc = asStr(s.description).trim();
+      const meta = `${Number(s.timeoutSecs) || 300}s · 并发 ${Number(s.concurrency) || 1}`;
+      return `<button type="button" class="sr-item${active ? " is-active" : ""}" data-sr-select="${esc(sid)}">
+        <div class="sr-item-top">
+          <span class="sr-item-name truncate">${esc(asStr(s.name, "未命名脚本"))}</span>
+          <span class="sr-item-lang">${esc(lang)}</span>
+        </div>
+        ${desc ? `<div class="sr-item-desc">${esc(desc)}</div>` : ""}
+        <div class="sr-item-meta">${esc(meta)}</div>
+      </button>`;
+    }).join("");
+  }
+
+  function renderScriptTargets() {
+    const box = $("#sr-targets");
+    const cntEl = $("#sr-target-cnt");
+    const running = state.profiles.filter((p) => p.status?.state === "Running");
+    const runIds = new Set(running.map((p) => p.id));
+    for (const id of Array.from(state.scripts.selectedTargets)) {
+      if (!runIds.has(id)) state.scripts.selectedTargets.delete(id);
+    }
+    if (cntEl) cntEl.textContent = `${state.scripts.selectedTargets.size} / ${running.length}`;
+    if (box) {
+      if (!running.length) {
+        box.innerHTML = `<div class="card-desc">暂无运行中窗口，请先在「窗口管理」打开至少一个窗口。</div>`;
+      } else {
+        box.innerHTML = running.map((p) => {
+          const checked = state.scripts.selectedTargets.has(p.id);
+          const proto = asStr(p.status?.automationProtocol, "cdp");
+          const transport = resolveProfileDebugTransport(p);
+          return `<label class="sr-target-pill${checked ? " is-checked" : ""}">
+            <input type="checkbox" data-sr-target="${esc(p.id)}"${checked ? " checked" : ""} />
+            <span class="sr-tp-name truncate">${esc(asStr(p.name, "Profile"))}</span>
+            <span class="sr-tp-tag">${esc(proto)}/${esc(transport)}</span>
+          </label>`;
+        }).join("");
+      }
+    }
+    const modeOk = scriptRunnerMode() === "enabled";
+    const isActiveRun = state.scripts.activeRun?.state === "running";
+    const runBtn = $("#btn-sr-run");
+    const stopBtn = $("#btn-sr-stop");
+    if (runBtn) {
+      runBtn.disabled = !modeOk || state.scripts.starting || !running.length;
+      runBtn.textContent = state.scripts.starting ? "启动中…" : "运行脚本";
+    }
+    if (stopBtn) {
+      stopBtn.disabled = !modeOk || !isActiveRun || state.scripts.stopping;
+      stopBtn.textContent = state.scripts.stopping ? "停止中…" : "停止运行";
+    }
+  }
+
+  function renderScriptRuns() {
+    const box = $("#sr-runs");
+    const runs = Array.isArray(state.scripts.runs) ? state.scripts.runs : [];
+    const chip = $("#sr-active-chip");
+    if (chip) {
+      if (state.scripts.activeRun) {
+        const b = scriptRunStateBadge(state.scripts.activeRun.state);
+        chip.className = b.cls;
+        chip.textContent = b.label;
+      } else {
+        chip.className = "chip muted";
+        chip.textContent = "空闲";
+      }
+    }
+    if (!box) return;
+    if (!runs.length) {
+      box.innerHTML = `<div class="card-desc">暂无运行记录。</div>`;
+      return;
+    }
+    box.innerHTML = runs.map((r) => {
+      const rid = asStr(r.id);
+      const active = rid === state.scripts.activeRunId;
+      const b = scriptRunStateBadge(r.state);
+      const c = r.counts || {};
+      const okCnt = Number(c.succeeded ?? c.ok ?? 0) || 0;
+      const totCnt = Number(c.total ?? (Array.isArray(r.targets) ? r.targets.length : 0)) || 0;
+      const failCnt = (Number(c.failed) || 0) + (Number(c.timedOut) || 0);
+      const summary = `${okCnt}/${totCnt}${failCnt ? ` · 异常 ${failCnt}` : ""}`;
+      return `<button type="button" class="sr-run-row${active ? " is-active" : ""}" data-sr-run="${esc(rid)}">
+        <span class="sr-run-row-left">
+          <span class="${b.cls}">${esc(b.label)}</span>
+          <strong class="truncate">${esc(asStr(r.scriptName, "脚本"))}</strong>
+        </span>
+        <span class="sr-run-row-right">
+          <span>${esc(summary)}</span>
+          <span>${esc(fmtRunTime(r.startedAt))}</span>
+        </span>
+      </button>`;
+    }).join("");
+  }
+
+  function renderScriptRunTargets() {
+    const box = $("#sr-run-targets");
+    const filterSel = $("#sr-log-filter");
+    const run = state.scripts.activeRun;
+    const targets = Array.isArray(run?.targets) ? run.targets : [];
+    if (box) {
+      if (!targets.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+      } else {
+        box.classList.remove("hidden");
+        box.innerHTML = targets.map((t) => {
+          const b = scriptTargetStateBadge(t.state);
+          const dur = fmtDurationMs(t.durationMs);
+          const exitStr = (t.exitCode !== null && t.exitCode !== undefined) ? `rc=${Number(t.exitCode)}` : "";
+          const meta = [exitStr, dur].filter(Boolean).join(" ");
+          const tip = asStr(t.error).trim();
+          return `<span class="sr-rt-pill" data-target-state="${esc(b.key)}"${tip ? ` title="${esc(tip)}"` : ""}>
+            <span class="sr-rtp-name truncate">${esc(asStr(t.profileName || t.profileId))}</span>
+            <span class="${b.cls}">${esc(b.label)}</span>
+            ${meta ? `<span class="sr-rtp-dur">${esc(meta)}</span>` : ""}
+          </span>`;
+        }).join("");
+      }
+    }
+    if (filterSel) {
+      const opts = [["", "全部窗口"]].concat(targets.map((t) => [asStr(t.profileId), asStr(t.profileName || t.profileId)]));
+      const sig = JSON.stringify(opts);
+      if (filterSel.dataset.sig !== sig) {
+        filterSel.innerHTML = opts.map(([id, lbl]) => `<option value="${esc(id)}">${esc(lbl)}</option>`).join("");
+        filterSel.dataset.sig = sig;
+      }
+      if (state.scripts.logFilterProfileId && !targets.some((t) => t.profileId === state.scripts.logFilterProfileId)) {
+        state.scripts.logFilterProfileId = "";
+      }
+      filterSel.value = state.scripts.logFilterProfileId || "";
+    }
+  }
+
+  function renderScriptLogs() {
+    const out = $("#sr-log-output");
+    const truncEl = $("#sr-log-truncated");
+    if (truncEl) truncEl.classList.toggle("hidden", !state.scripts.truncated);
+    if (!out) return;
+    const run = state.scripts.activeRun;
+    const nameMap = Object.create(null);
+    if (Array.isArray(run?.targets)) {
+      run.targets.forEach((t) => {
+        if (t?.profileId) nameMap[t.profileId] = asStr(t.profileName || t.profileId.slice(0, 8));
+      });
+    }
+    const flt = state.scripts.logFilterProfileId;
+    const rows = state.scripts.logEntries.filter((e) => {
+      if (Number(e.seq) <= state.scripts.clearedBeforeSeq) return false;
+      if (flt && e.profileId !== flt) return false;
+      return true;
+    });
+    if (!rows.length) {
+      out.textContent = state.scripts.clearedBeforeSeq > 0
+        ? "视图已清空（新日志将继续追加）。"
+        : (run ? (run.state === "running" ? "脚本运行中，等待日志输出…" : "本次运行暂无日志输出。") : "暂无日志输出。");
+      return;
+    }
+    // Strictly plain text via textContent — zero XSS even for arbitrary stdout/stderr payloads.
+    out.textContent = rows.map((e) => {
+      const ts = fmtRunTime(e.ts);
+      const pLbl = e.profileId ? (nameMap[e.profileId] || asStr(e.profileId).slice(0, 8)) : "runner";
+      const st = asStr(e.stream, "stdout");
+      const rawText = asStr(e.text).replace(/\r?\n$/, "");
+      return `${ts ? `[${ts}] ` : ""}[${pLbl}] [${st}] ${rawText}`;
+    }).join("\n");
+    if (state.scripts.autoScroll) {
+      out.scrollTop = out.scrollHeight;
+    }
+  }
+
+  function renderScriptRunnerView() {
+    const mode = scriptRunnerMode();
+    const note = $("#sr-degraded-note");
+    const wb = $("#sr-workbench");
+    if (note) {
+      if (mode === "unsupported") {
+        note.classList.remove("hidden");
+        note.textContent = "当前引擎版本不支持内置脚本运行器，请升级至 v2.4.0+。";
+      } else if (mode === "disabled_remote") {
+        note.classList.remove("hidden");
+        note.textContent = "当前引擎处于非回环远端监听模式，内置脚本运行器默认禁用。如需启用，请使用 --allow-remote-scripts 启动引擎或设置环境变量 KAMELEO_ALLOW_REMOTE_SCRIPTS=1。";
+      } else {
+        note.classList.add("hidden");
+        note.textContent = "";
+      }
+    }
+    const enabled = mode === "enabled";
+    if (wb) {
+      wb.classList.toggle("is-disabled", !enabled);
+      wb.setAttribute("aria-disabled", enabled ? "false" : "true");
+    }
+    const saveBtn = $("#btn-sr-save");
+    const dupBtn = $("#btn-sr-dup");
+    const delBtn = $("#btn-sr-delete");
+    if (saveBtn) {
+      saveBtn.disabled = !enabled || state.scripts.saving;
+      saveBtn.textContent = state.scripts.saving ? "保存中…" : "保存";
+    }
+    if (dupBtn) dupBtn.disabled = !enabled || state.scripts.saving;
+    if (delBtn) delBtn.disabled = !enabled || !state.scripts.selectedId || state.scripts.deleting;
+    renderScriptRuntimes();
+    renderScriptTemplates();
+    renderScriptList();
+    renderScriptTargets();
+    renderScriptRuns();
+    renderScriptRunTargets();
+    renderScriptLogs();
+    updateScriptCodeSize();
+  }
+
+  function stopScriptLogPoll() {
+    if (state.scripts.pollTimer) {
+      clearInterval(state.scripts.pollTimer);
+      state.scripts.pollTimer = 0;
+    }
+  }
+
+  function canPollScriptLogs() {
+    return (
+      scriptRunnerMode() === "enabled" &&
+      state.activeNav === "cdp" &&
+      state.cdp.subTab === "scripts" &&
+      !document.hidden &&
+      Boolean(state.scripts.activeRunId) &&
+      state.scripts.activeRun?.state === "running"
+    );
+  }
+
+  function startScriptLogPoll() {
+    if (!canPollScriptLogs()) {
+      stopScriptLogPoll();
+      return;
+    }
+    if (state.scripts.pollTimer) return;
+    state.scripts.pollTimer = setInterval(() => {
+      if (!canPollScriptLogs()) {
+        stopScriptLogPoll();
+        return;
+      }
+      pollScriptRunLogs(false);
+    }, SCRIPT_LOG_POLL_MS);
+  }
+
+  function upsertScriptRunSummary(summary) {
+    if (!summary || typeof summary !== "object" || !summary.id) return;
+    const idx = state.scripts.runs.findIndex((r) => r.id === summary.id);
+    if (idx >= 0) state.scripts.runs[idx] = summary;
+    else state.scripts.runs.unshift(summary);
+    if (state.scripts.runs.length > 58) state.scripts.runs.length = 58;
+  }
+
+  async function pollScriptRunLogs(forceOnce = false) {
+    if (scriptRunnerMode() !== "enabled") {
+      stopScriptLogPoll();
+      return;
+    }
+    const runId = state.scripts.activeRunId;
+    if (!runId) {
+      stopScriptLogPoll();
+      return;
+    }
+    if (state.scripts.pollInFlight && !forceOnce) return;
+    const reqSeq = ++state.scripts.runLogSeq;
+    state.scripts.pollInFlight = true;
+    state.scripts.pollRunId = runId;
+    try {
+      const res = await A.getScriptRun(runId, state.scripts.nextSeq, { timeoutMs: 8000 });
+      if (state.scripts.activeRunId !== runId || reqSeq < state.scripts.runLogSeq) return;
+      if (res?.run && typeof res.run === "object") {
+        state.scripts.activeRun = res.run;
+        upsertScriptRunSummary(res.run);
+      }
+      if (res?.truncated === true) state.scripts.truncated = true;
+      const incoming = Array.isArray(res?.logs) ? res.logs : [];
+      if (incoming.length) {
+        let lastSeq = state.scripts.logEntries.length
+          ? (Number(state.scripts.logEntries[state.scripts.logEntries.length - 1].seq) || 0)
+          : 0;
+        for (const entry of incoming) {
+          if (!entry || typeof entry !== "object") continue;
+          const es = Number(entry.seq) || 0;
+          if (es > 0 && es <= lastSeq) continue;
+          state.scripts.logEntries.push(entry);
+          if (es > lastSeq) lastSeq = es;
+        }
+        if (state.scripts.logEntries.length > SCRIPT_MAX_LOG_LINES) {
+          state.scripts.logEntries.splice(0, state.scripts.logEntries.length - SCRIPT_MAX_LOG_LINES);
+          state.scripts.truncated = true;
+        }
+        if (lastSeq > state.scripts.nextSeq) state.scripts.nextSeq = lastSeq;
+      }
+      const nextFromSrv = Number(res?.nextSeq);
+      if (Number.isFinite(nextFromSrv) && nextFromSrv > state.scripts.nextSeq) {
+        state.scripts.nextSeq = Math.floor(nextFromSrv);
+      }
+      renderScriptTargets();
+      renderScriptRuns();
+      renderScriptRunTargets();
+      renderScriptLogs();
+      if (state.scripts.activeRun?.state !== "running") {
+        stopScriptLogPoll();
+      } else {
+        startScriptLogPoll();
+      }
+    } catch (e) {
+      if (e?.data?.code === "script_runner_disabled_remote" || e?.status === 404) {
+        if (e?.data?.code === "script_runner_disabled_remote") state.scripts.remoteBlocked = true;
+        stopScriptLogPoll();
+        renderScriptRunnerView();
+      }
+    } finally {
+      if (state.scripts.pollRunId === runId) state.scripts.pollInFlight = false;
+    }
+  }
+
+  async function selectScriptRun(runId) {
+    const clean = asStr(runId).trim();
+    if (!clean) return;
+    stopScriptLogPoll();
+    state.scripts.activeRunId = clean;
+    state.scripts.activeRun = state.scripts.runs.find((r) => r.id === clean) || null;
+    state.scripts.logEntries = [];
+    state.scripts.nextSeq = 0;
+    state.scripts.truncated = false;
+    state.scripts.clearedBeforeSeq = 0;
+    state.scripts.logFilterProfileId = "";
+    renderScriptRuns();
+    renderScriptRunTargets();
+    renderScriptLogs();
+    await pollScriptRunLogs(true);
+  }
+
+  async function refreshScriptRuntimes(silent = false) {
+    if (scriptRunnerMode() !== "enabled" || state.scripts.runtimesLoading) return;
+    state.scripts.runtimesLoading = true;
+    renderScriptRuntimes();
+    try {
+      const rt = await A.getScriptRuntimes({ timeoutMs: 8000 });
+      state.scripts.runtimes = rt && typeof rt === "object" ? rt : null;
+      if (rt && rt.enabled === false) state.scripts.remoteBlocked = true;
+      if (!silent) toast("已刷新本机 Python / Node.js 运行环境");
+    } catch (e) {
+      if (!silent) toast(scriptApiErrText(e, "检测运行环境失败"), "err");
+    } finally {
+      state.scripts.runtimesLoading = false;
+      renderScriptRunnerView();
+    }
+  }
+
+  async function refreshScriptRuns(silent = false) {
+    if (scriptRunnerMode() !== "enabled") return;
+    try {
+      const res = await A.listScriptRuns({ timeoutMs: 8000 });
+      state.scripts.runs = Array.isArray(res?.runs) ? res.runs : [];
+      if (state.scripts.activeRunId) {
+        const hit = state.scripts.runs.find((r) => r.id === state.scripts.activeRunId);
+        if (hit) state.scripts.activeRun = hit;
+      } else if (state.scripts.runs.length) {
+        await selectScriptRun(state.scripts.runs[0].id);
+        return;
+      }
+      renderScriptTargets();
+      renderScriptRuns();
+      renderScriptRunTargets();
+      if (!silent) toast("已刷新运行记录");
+    } catch (e) {
+      if (!silent) toast(scriptApiErrText(e, "获取运行记录失败"), "err");
+    }
+  }
+
+  async function loadScriptRunnerData(force = false) {
+    if (scriptRunnerMode() !== "enabled") {
+      renderScriptRunnerView();
+      return;
+    }
+    if (state.scripts.loading && !force) return;
+    const seq = ++state.scripts.loadSeq;
+    state.scripts.loading = true;
+    state.scripts.runtimesLoading = true;
+    renderScriptRunnerView();
+    try {
+      const [rtRes, tplRes, listRes, runsRes] = await Promise.all([
+        A.getScriptRuntimes({ timeoutMs: 8000 }),
+        A.getScriptTemplates(),
+        A.listScripts(),
+        A.listScriptRuns({ timeoutMs: 8000 }),
+      ]);
+      if (seq !== state.scripts.loadSeq) return;
+      state.scripts.runtimes = rtRes && typeof rtRes === "object" ? rtRes : null;
+      if (rtRes && rtRes.enabled === false) state.scripts.remoteBlocked = true;
+      state.scripts.templates = Array.isArray(tplRes?.templates) ? tplRes.templates : [];
+      state.scripts.items = Array.isArray(listRes?.scripts) ? listRes.scripts : [];
+      state.scripts.runs = Array.isArray(runsRes?.runs) ? runsRes.runs : [];
+      state.scripts.loaded = true;
+      if (!state.scripts.dirty) {
+        const cur = state.scripts.selectedId
+          ? state.scripts.items.find((s) => s.id === state.scripts.selectedId)
+          : null;
+        if (cur) loadScriptIntoEditor(cur, { dirty: false });
+        else if (state.scripts.items.length) loadScriptIntoEditor(state.scripts.items[0], { dirty: false });
+        else resetScriptEditorNew("python");
+      }
+      if (!state.scripts.activeRunId && state.scripts.runs.length) {
+        await selectScriptRun(state.scripts.runs[0].id);
+      } else if (state.scripts.activeRun?.state === "running") {
+        startScriptLogPoll();
+      }
+    } catch (e) {
+      if (seq !== state.scripts.loadSeq) return;
+      toast(scriptApiErrText(e, "加载脚本运行器数据失败"), "err");
+    } finally {
+      if (seq === state.scripts.loadSeq) {
+        state.scripts.loading = false;
+        state.scripts.runtimesLoading = false;
+        renderScriptRunnerView();
+      }
+    }
+  }
+
+  function reconcileScriptRunnerFromHealth() {
+    if (cap("scriptRunner") && cap("scriptRunnerEnabled")) {
+      state.scripts.remoteBlocked = false;
+    } else {
+      stopScriptLogPoll();
+      if (!cap("scriptRunner")) {
+        state.scripts.loaded = false;
+      }
+    }
+    if (state.activeNav === "cdp" && state.cdp.subTab === "scripts") {
+      renderScriptRunnerView();
+      if (scriptRunnerMode() === "enabled" && !state.scripts.loaded && !state.scripts.loading) {
+        loadScriptRunnerData(false);
+      }
+    }
+  }
+
+  function readScriptEditorForm() {
+    const name = asStr($("#sr-name")?.value).trim();
+    const language = asLow($("#sr-lang")?.value, "python") === "node" ? "node" : "python";
+    const description = asStr($("#sr-desc")?.value);
+    const code = asStr($("#sr-code")?.value);
+    const toRaw = Number($("#sr-timeout")?.value);
+    const concRaw = Number($("#sr-concurrency")?.value);
+    if (!name) return { ok: false, error: "请输入脚本名称" };
+    if (name.length > 120) return { ok: false, error: "脚本名称不能超过 120 个字符" };
+    if (/[\x00-\x1f\x7f]/.test(name)) return { ok: false, error: "脚本名称不能包含控制字符" };
+    if (description.length > 1000) return { ok: false, error: "描述不能超过 1000 个字符" };
+    if (code.includes("\0")) return { ok: false, error: "脚本代码不能包含 NUL (\\0) 字符" };
+    const codeBytes = utf8ByteLen(code);
+    if (codeBytes > SCRIPT_MAX_CODE_BYTES) return { ok: false, error: `脚本代码超过 512 KiB 上限（当前 ${fmtScriptBytes(codeBytes)}）` };
+    if (!Number.isFinite(toRaw) || toRaw < 1 || toRaw > 3600) return { ok: false, error: "超时秒数需在 1–3600 之间" };
+    if (!Number.isFinite(concRaw) || concRaw < 1 || concRaw > 16) return { ok: false, error: "并发数需在 1–16 之间" };
+    return {
+      ok: true,
+      doc: {
+        name,
+        language,
+        description,
+        code,
+        timeoutSecs: Math.round(toRaw),
+        concurrency: Math.round(concRaw),
+      },
+    };
+  }
+
+  async function handleSaveScript(silent = false) {
+    if (scriptRunnerMode() !== "enabled" || state.scripts.saving) return null;
+    const parsed = readScriptEditorForm();
+    if (!parsed.ok) {
+      toast(parsed.error, "warn");
+      return null;
+    }
+    state.scripts.saving = true;
+    renderScriptRunnerView();
+    try {
+      const existingId = state.scripts.selectedId;
+      const saved = existingId
+        ? await A.updateScript(existingId, parsed.doc)
+        : await A.createScript(parsed.doc);
+      if (saved && saved.id) {
+        const idx = state.scripts.items.findIndex((s) => s.id === saved.id);
+        if (idx >= 0) state.scripts.items.splice(idx, 1);
+        state.scripts.items.unshift(saved);
+        loadScriptIntoEditor(saved, { dirty: false });
+      }
+      if (!silent) toast(existingId ? `已保存脚本「${parsed.doc.name}」` : `已创建脚本「${parsed.doc.name}」`);
+      return saved;
+    } catch (e) {
+      toast(scriptApiErrText(e, "保存脚本失败"), "err");
+      return null;
+    } finally {
+      state.scripts.saving = false;
+      renderScriptRunnerView();
+    }
+  }
+
+  async function handleCloneTemplate() {
+    if (scriptRunnerMode() !== "enabled" || state.scripts.saving) return;
+    const tplId = asStr($("#sr-template-select")?.value).trim();
+    if (!tplId) return toast("请先选择一个内置脚本模板", "warn");
+    const tpl = state.scripts.templates.find((t) => t.id === tplId);
+    if (!tpl) return toast("未找到所选模板", "warn");
+    state.scripts.saving = true;
+    renderScriptRunnerView();
+    try {
+      const created = await A.createScript({
+        name: asStr(tpl.name, tpl.id),
+        language: asLow(tpl.language, "python") === "node" ? "node" : "python",
+        description: asStr(tpl.description),
+        code: asStr(tpl.code),
+        timeoutSecs: Number(tpl.timeoutSecs) || 300,
+        concurrency: Number(tpl.concurrency) || 1,
+      });
+      if (created && created.id) {
+        state.scripts.items.unshift(created);
+        loadScriptIntoEditor(created, { dirty: false });
+      }
+      const sel = $("#sr-template-select");
+      if (sel) sel.value = "";
+      toast(`已从模板克隆脚本「${asStr(tpl.name, tpl.id)}」`);
+    } catch (e) {
+      toast(scriptApiErrText(e, "克隆模板失败"), "err");
+    } finally {
+      state.scripts.saving = false;
+      renderScriptRunnerView();
+    }
+  }
+
+  async function handleDuplicateScript() {
+    if (scriptRunnerMode() !== "enabled" || state.scripts.saving) return;
+    const parsed = readScriptEditorForm();
+    if (!parsed.ok) return toast(parsed.error, "warn");
+    const baseName = parsed.doc.name.slice(0, 112);
+    state.scripts.saving = true;
+    renderScriptRunnerView();
+    try {
+      const created = await A.createScript({ ...parsed.doc, name: `${baseName} (副本)` });
+      if (created && created.id) {
+        state.scripts.items.unshift(created);
+        loadScriptIntoEditor(created, { dirty: false });
+      }
+      toast(`已复制脚本「${asStr(created?.name || baseName)}」`);
+    } catch (e) {
+      toast(scriptApiErrText(e, "复制脚本失败"), "err");
+    } finally {
+      state.scripts.saving = false;
+      renderScriptRunnerView();
+    }
+  }
+
+  async function handleDeleteScript() {
+    const id = state.scripts.selectedId;
+    if (!id || scriptRunnerMode() !== "enabled" || state.scripts.deleting) return;
+    const cur = state.scripts.items.find((s) => s.id === id);
+    const label = asStr(cur?.name, id);
+    const r = await confirmDialog({
+      title: "删除脚本",
+      message: `确认永久删除脚本「${label}」？此操作不可撤销。`,
+      okText: "删除",
+      danger: true,
+      enterConfirms: false,
+    });
+    if (!r.ok) return;
+    state.scripts.deleting = true;
+    renderScriptRunnerView();
+    try {
+      await A.deleteScript(id);
+      state.scripts.items = state.scripts.items.filter((s) => s.id !== id);
+      if (state.scripts.items.length) loadScriptIntoEditor(state.scripts.items[0], { dirty: false });
+      else resetScriptEditorNew("python");
+      toast(`已删除脚本「${label}」`);
+    } catch (e) {
+      toast(scriptApiErrText(e, "删除脚本失败"), "err");
+    } finally {
+      state.scripts.deleting = false;
+      renderScriptRunnerView();
+    }
+  }
+
+  async function handleRunScript() {
+    if (scriptRunnerMode() !== "enabled" || state.scripts.starting) return;
+    const runIds = state.profiles
+      .filter((p) => p.status?.state === "Running" && state.scripts.selectedTargets.has(p.id))
+      .map((p) => p.id);
+    if (!runIds.length) return toast("请先勾选至少一个运行中的窗口", "warn");
+    let scriptId = state.scripts.selectedId;
+    if (!scriptId || state.scripts.dirty) {
+      const saved = await handleSaveScript(true);
+      if (!saved || !saved.id) return;
+      scriptId = saved.id;
+    }
+    const timeoutSecs = Math.max(1, Math.min(3600, Math.round(Number($("#sr-timeout")?.value) || 300)));
+    const concurrency = Math.max(1, Math.min(16, Math.round(Number($("#sr-concurrency")?.value) || 1)));
+    state.scripts.starting = true;
+    renderScriptTargets();
+    try {
+      const res = await A.runScript(scriptId, { profileIds: runIds, concurrency, timeoutSecs });
+      const summary = (res && res.run && typeof res.run === "object") ? res.run : res;
+      if (summary && summary.id) {
+        stopScriptLogPoll();
+        upsertScriptRunSummary(summary);
+        state.scripts.activeRunId = summary.id;
+        state.scripts.activeRun = summary;
+        state.scripts.logEntries = [];
+        state.scripts.nextSeq = 0;
+        state.scripts.truncated = false;
+        state.scripts.clearedBeforeSeq = 0;
+        state.scripts.logFilterProfileId = "";
+        renderScriptTargets();
+        renderScriptRuns();
+        renderScriptRunTargets();
+        renderScriptLogs();
+        if (summary.state === "running") {
+          startScriptLogPoll();
+          pollScriptRunLogs(true);
+        } else {
+          pollScriptRunLogs(true);
+        }
+      }
+      toast(`已启动脚本任务（${runIds.length} 个窗口）`);
+    } catch (e) {
+      toast(scriptApiErrText(e, "运行脚本失败"), "err");
+    } finally {
+      state.scripts.starting = false;
+      renderScriptTargets();
+    }
+  }
+
+  async function handleStopScriptRun() {
+    const runId = state.scripts.activeRunId;
+    if (!runId || scriptRunnerMode() !== "enabled" || state.scripts.stopping) return;
+    state.scripts.stopping = true;
+    renderScriptTargets();
+    try {
+      const res = await A.stopScriptRun(runId);
+      const summary = res?.run && typeof res.run === "object" ? res.run : null;
+      if (summary) {
+        state.scripts.activeRun = summary;
+        upsertScriptRunSummary(summary);
+      }
+      toast("已发送停止信号，正在终止脚本进程树", "warn");
+      await pollScriptRunLogs(true);
+    } catch (e) {
+      toast(scriptApiErrText(e, "停止脚本失败"), "err");
+    } finally {
+      state.scripts.stopping = false;
+      renderScriptTargets();
+      renderScriptRuns();
+      renderScriptRunTargets();
+    }
   }
 
   let lastFps = [];
@@ -7403,24 +8873,49 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     const p = state.profiles.find((x) => x.id === id);
     if (!p || p.status?.state !== "Running") return toast("请先打开该窗口，再查看自动化接入点", "warn");
     const isJuggler = p.status?.automationProtocol === "juggler" || asLow(p.fingerprint?.browser?.product) === "firefox";
-    $("#auto-http").value = isJuggler ? "(Junglefox 使用 Juggler WebSocket RPC)" : `${location.origin}/cdp/${p.id}`;
-    $("#auto-ws").value = asStr(p.status.proxyWsEndpoint);
+    const proto = isJuggler ? "juggler" : "cdp";
+    const transport = resolveProfileDebugTransport(p);
+    const origin = safeSnippetOrigin();
+    const wsOrigin = origin.replace(/^http/i, "ws");
+    const safeId = safeSnippetId(p.id);
+    const nameEl = $("#auto-profile-name");
+    const protoEl = $("#auto-proto-chip");
+    const transEl = $("#auto-transport-chip");
+    const lblEl = $("#auto-pw-label");
+    if (nameEl) nameEl.textContent = asStr(p.name, safeId);
+    if (protoEl) protoEl.textContent = proto;
+    if (transEl) {
+      transEl.className = transport === "pipe" ? "chip ok" : "chip";
+      transEl.textContent = transport === "pipe" ? "PIPE 无端口" : "PORT";
+    }
+    if (lblEl) {
+      lblEl.textContent = isJuggler ? "Python Playwright (--pw-bridge 桥接) 示例" : "Python Playwright (CDP) 示例";
+    }
+    $("#auto-http").value = isJuggler
+      ? "(Junglefox 使用 Juggler 协议 / --pw-bridge 管道桥接)"
+      : `${origin}/cdp/${safeId}`;
+    $("#auto-ws").value = asStr(p.status.proxyWsEndpoint) || `${wsOrigin}/${isJuggler ? "playwright" : "cdp"}/${safeId}`;
     $("#auto-pw").value = isJuggler
-      ? `import asyncio, json, websockets\n\n# Junglefox (Firefox) Juggler WebSocket RPC\nasync def main():\n    ws_url = "${location.origin.replace(/^http/, "ws")}/cdp/${p.id}"\n    async with websockets.connect(ws_url) as ws:\n        await ws.send(json.dumps({"id": 1, "method": "Browser.getVersion", "params": {}}))\n        print(await ws.recv())\n\nasyncio.run(main())`
-      : `from playwright.sync_api import sync_playwright\n\nwith sync_playwright() as p:\n    browser = p.chromium.connect_over_cdp("${location.origin}/cdp/${p.id}")\n    page = browser.contexts[0].pages[0]\n    page.goto("https://example.com")\n    print(page.title())`;
+      ? buildJunglefoxBridgeSnippet(origin, wsOrigin, safeId)
+      : `import os\nfrom playwright.sync_api import sync_playwright\n\nBASE = "${origin}"\nTOKEN = os.environ.get("KAMELEO_API_TOKEN", "")\n\nwith sync_playwright() as p:\n    hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else None\n    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/${safeId}", headers=hdrs)\n    page = browser.contexts[0].pages[0]\n    page.goto("https://example.com")\n    print(page.title())\n    browser.close()`;
     openMask("#modal-auto");
   }
 
-  function openSettingsModal(tab = "appearance") {
-    const ex = A.getExtras();
-    applyTheme(ex.theme || "light");
-    $("#set-confirm-del").checked = Boolean(ex.skipRecycleConfirm);
-    $("#set-show-notes").checked = Boolean(ex.showNotes);
+  function renderHealthKvList() {
+    const kvEl = $("#health-kv-list");
+    if (!kvEl) return;
     const h = state.health || {};
     // [label, value, status, mono]: status "ok" / "bad" colours only real health states (c.db,
-    // QUIC, installed kernels); plain facts stay --text-1. mono = address / path (plan §4).
+    // QUIC, installed kernels, Stage 2 capabilities); plain facts stay --text-1. mono = address / path.
     const chromaCnt = Number(h.chromaKernelCount ?? h.kernelCount ?? 0) || 0;
     const jfCnt = Number(h.junglefoxKernelCount || 0) || 0;
+    const pipeVal = h.debugPipe === true
+      ? `已启用 (默认 ${h.defaultDebugTransport === "port" ? "PORT 回环端口" : "PIPE 无端口"})`
+      : (h.defaultDebugTransport === "port" ? "PORT 回环端口" : "未支持 (需 v2.4.0+)");
+    const bridgeVal = h.pwBridge === true ? "已支持 (--pw-bridge 管道桥接)" : "未支持 (需 v2.4.0+)";
+    const srVal = h.scriptRunner === true
+      ? (h.scriptRunnerEnabled === true ? "已启用 (本机隔离执行)" : "远程监听已禁用 (--allow-remote-scripts)")
+      : "未支持 (需 v2.4.0+)";
     const rows = [
       ["引擎名称", `${h.name || "Kameleo Rust"}${h.version ? ` v${h.version}` : ""}`, "", false],
       ["本地服务监听", h.host && h.port ? `${h.host}:${h.port}` : (location.host || "—"), "", true],
@@ -7429,6 +8924,9 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       ["c.db 画布与硬件库", h.hasCdb ? "已就绪 (777 硬件 / AES-256-CBC)" : "未检测到 c.db", h.hasCdb ? "ok" : "bad", false],
       ["代理与隧道引擎", h.pureRustSsh ? "100% Pure Rust (SOCKS5 TCP+UDP / QUIC / HTTP+TLS / russh)" : "兼容模式", "", false],
       ["HTTP/3 QUIC over SOCKS5 UDP", h.quicSocks5Udp ? "已支持 (Chroma 158+ 自动协商)" : "未启用", h.quicSocks5Udp ? "ok" : "", false],
+      ["调试管道 (debugPipe)", pipeVal, h.debugPipe === true ? "ok" : "", false],
+      ["Junglefox 桥接 (pwBridge)", bridgeVal, h.pwBridge === true ? "ok" : "", false],
+      ["脚本运行器 (scriptRunner)", srVal, h.scriptRunner === true && h.scriptRunnerEnabled === true ? "ok" : "", false],
       ["内核解压引擎", h.pureRust7z ? "100% Pure Rust (sevenz-rust)" : "7z.exe", "", false],
       ["内核运行模式", h.embeddedBundle ? "单文件内嵌自释放 (Zstd Overlay)" : "本地独立目录", "", false],
       ["当前内核目录", asStr(h.kernelsDir, "-"), "", Boolean(h.kernelsDir)],
@@ -7436,7 +8934,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
       ["已安装 Junglefox 内核", `${jfCnt} 个${h.activeJunglefoxVersion ? ` (v${h.activeJunglefoxVersion})` : ""}`, jfCnt > 0 ? "ok" : "", false],
       ["运行中窗口实例", `${h.runningCount || 0} / ∞`, "", false],
     ];
-    $("#health-kv-list").innerHTML = rows.map(([k, v, st, mono]) => `<div class="kv-row"><span>${esc(k)}</span><strong${st ? ` class="${st}"` : ""}>${mono ? `<span class="mono">${esc(v)}</span>` : esc(v)}</strong></div>`).join("");
+    kvEl.innerHTML = rows.map(([k, v, st, mono]) => `<div class="kv-row"><span>${esc(k)}</span><strong${st ? ` class="${st}"` : ""}>${mono ? `<span class="mono">${esc(v)}</span>` : esc(v)}</strong></div>`).join("");
+  }
+
+  function openSettingsModal(tab = "appearance") {
+    const ex = A.getExtras();
+    applyTheme(ex.theme || "light");
+    $("#set-confirm-del").checked = Boolean(ex.skipRecycleConfirm);
+    $("#set-show-notes").checked = Boolean(ex.showNotes);
+    renderHealthKvList();
     $$("#settings-tabs .d-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tab));
     $$("#modal-health .fpane").forEach((p) => p.classList.toggle("active", p.dataset.spane === tab));
     openMask("#modal-health");
@@ -7444,11 +8950,14 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     syncUpdaterCard(true);
     // The flags are otherwise as fresh as the last list refresh (up to 5 s): an engine swapped since
     // shows / hides / degrades the 刷新代理 IP & 在线更新 cards by its own answer.
-    A.getHealth().then(() => {
+    A.getHealth().then((fresh) => {
+      if (fresh && typeof fresh === "object" && !Array.isArray(fresh)) state.health = fresh;
       if ($("#modal-health")?.classList.contains("open")) {
+        renderHealthKvList();
         syncRefreshRouteCard();
         syncUpdaterCard(false);
       }
+      reconcileScriptRunnerFromHealth();
     }).catch(() => {});
   }
 
@@ -8759,6 +10268,7 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
 
   function switchNav(nav) {
     if (nav !== state.activeNav) cancelPendingEditorOpen(); // the editor must not pop up over the new page
+    if (nav !== "cdp") stopScriptLogPoll();
     state.activeNav = nav;
     $$(".nav-item[data-nav]").forEach((b) => b.classList.toggle("active", b.dataset.nav === nav));
     $$(".page-view").forEach((v) => v.classList.toggle("active", v.id === "pv-" + nav));
@@ -8773,7 +10283,13 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     }
     else if (nav === "projects") renderProjectsView();
     else if (nav === "proxies") renderProxiesView();
-    else if (nav === "cdp") renderCdpView();
+    else if (nav === "cdp") {
+      renderCdpView();
+      if (state.cdp.subTab === "scripts" && scriptRunnerMode() === "enabled") {
+        if (!state.scripts.loaded && !state.scripts.loading) loadScriptRunnerData(false);
+        else if (state.scripts.activeRun?.state === "running") startScriptLogPoll();
+      }
+    }
     else if (nav === "cookies") {
       renderCookiesView();
       const selId = $("#ck-page-select")?.value;
@@ -11419,13 +12935,106 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     };
     $("#btn-sync-goto-cdp").onclick = () => switchNav("cdp");
 
-    // CDP, Fingerprints, Kernels, Cookies
+    // CDP, Script Runner, Fingerprints, Kernels, Cookies
+    $("#cdp-subtabs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-cdp-tab]");
+      if (b) switchCdpSubTab(b.dataset.cdpTab);
+    });
+    $("#cdp-snippet-tabs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-snippet-tab]");
+      if (!b || !VALID_CDP_SNIPPET_TABS.has(b.dataset.snippetTab)) return;
+      state.cdp.snippetTab = b.dataset.snippetTab;
+      renderCdpSnippet();
+    });
+    $("#cdp-snippet-profile")?.addEventListener("change", (e) => {
+      state.cdp.snippetProfileId = asStr(e.target.value).trim();
+      renderCdpSnippet();
+    });
     $("#cdp-live-list").addEventListener("click", (e) => {
       const c = e.target.closest("[data-copy-val]"); if (c) return copyText(c.dataset.copyVal, "WS");
       const s = e.target.closest("[data-show-auto]"); if (s) showAutoModal(s.dataset.showAuto);
     });
     $("#btn-copy-cdp-snippet").onclick = () => copyText($("#cdp-snippet").textContent, "示例");
     $("#btn-copy-ws").onclick = () => copyText($("#auto-ws").value, "WS");
+    const copyAutoPwBtn = $("#btn-copy-auto-pw");
+    if (copyAutoPwBtn) copyAutoPwBtn.onclick = () => copyText($("#auto-pw")?.value || "", "示例");
+
+    $("#btn-sr-refresh-rt")?.addEventListener("click", () => refreshScriptRuntimes(false));
+    $("#btn-sr-new")?.addEventListener("click", () => {
+      resetScriptEditorNew(asLow($("#sr-lang")?.value) === "node" ? "node" : "python");
+      $("#sr-name")?.focus?.();
+    });
+    $("#btn-sr-clone-tpl")?.addEventListener("click", handleCloneTemplate);
+    $("#sr-list")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-sr-select]");
+      if (!b) return;
+      const hit = state.scripts.items.find((s) => s.id === b.dataset.srSelect);
+      if (hit) loadScriptIntoEditor(hit, { dirty: false });
+    });
+    ["#sr-name", "#sr-timeout", "#sr-concurrency", "#sr-desc"].forEach((sel) => {
+      $(sel)?.addEventListener("input", () => setScriptDirty(true));
+    });
+    $("#sr-lang")?.addEventListener("change", (e) => {
+      const nextLang = asLow(e.target.value) === "node" ? "node" : "python";
+      const codeEl = $("#sr-code");
+      if (!state.scripts.selectedId && !state.scripts.dirty && codeEl) {
+        if (!codeEl.value.trim() || codeEl.value === SCRIPT_STARTER_CODE.python || codeEl.value === SCRIPT_STARTER_CODE.node) {
+          codeEl.value = SCRIPT_STARTER_CODE[nextLang];
+          updateScriptCodeSize();
+          return;
+        }
+      }
+      setScriptDirty(true);
+    });
+    $("#sr-code")?.addEventListener("input", () => {
+      setScriptDirty(true);
+      updateScriptCodeSize();
+    });
+    $("#btn-sr-save")?.addEventListener("click", () => handleSaveScript(false));
+    $("#btn-sr-dup")?.addEventListener("click", handleDuplicateScript);
+    $("#btn-sr-copy-code")?.addEventListener("click", () => copyText($("#sr-code")?.value || "", "脚本代码"));
+    $("#btn-sr-delete")?.addEventListener("click", handleDeleteScript);
+    $("#btn-sr-sel-all")?.addEventListener("click", () => {
+      state.profiles.forEach((p) => { if (p.status?.state === "Running") state.scripts.selectedTargets.add(p.id); });
+      renderScriptTargets();
+    });
+    $("#btn-sr-sel-none")?.addEventListener("click", () => {
+      state.scripts.selectedTargets.clear();
+      renderScriptTargets();
+    });
+    $("#sr-targets")?.addEventListener("change", (e) => {
+      const cb = e.target.closest("input[data-sr-target]");
+      if (!cb) return;
+      const pid = cb.dataset.srTarget;
+      if (cb.checked) state.scripts.selectedTargets.add(pid);
+      else state.scripts.selectedTargets.delete(pid);
+      renderScriptTargets();
+    });
+    $("#btn-sr-run")?.addEventListener("click", handleRunScript);
+    $("#btn-sr-stop")?.addEventListener("click", handleStopScriptRun);
+    $("#btn-sr-refresh-runs")?.addEventListener("click", () => refreshScriptRuns(false));
+    $("#sr-runs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-sr-run]");
+      if (b) selectScriptRun(b.dataset.srRun);
+    });
+    $("#sr-log-filter")?.addEventListener("change", (e) => {
+      state.scripts.logFilterProfileId = asStr(e.target.value).trim();
+      renderScriptLogs();
+    });
+    $("#sr-log-autoscroll")?.addEventListener("change", (e) => {
+      state.scripts.autoScroll = Boolean(e.target.checked);
+      if (state.scripts.autoScroll) {
+        const out = $("#sr-log-output");
+        if (out) out.scrollTop = out.scrollHeight;
+      }
+    });
+    $("#btn-sr-log-copy")?.addEventListener("click", () => copyText($("#sr-log-output")?.textContent || "", "日志"));
+    $("#btn-sr-log-clear")?.addEventListener("click", () => {
+      state.scripts.clearedBeforeSeq = state.scripts.nextSeq;
+      state.scripts.logEntries = [];
+      state.scripts.truncated = false;
+      renderScriptLogs();
+    });
     $("#btn-fp-search").onclick = renderFingerprintsView;
     $("#fp-grid").addEventListener("click", (e) => { const b = e.target.closest("[data-use-fp]"); if (b) openEditor(null, lastFps[Number(b.dataset.useFp)]); });
     $("#btn-install-kernel").onclick = async () => {
@@ -11620,15 +13229,23 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})`;
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopSyncStatusPoll();
-      } else if (cap("windowSync") && (state.syncLive.status?.active || state.health?.syncActive)) {
-        startSyncStatusPoll();
-        refreshSyncStatus(true);
+        stopScriptLogPoll();
+      } else {
+        if (cap("windowSync") && (state.syncLive.status?.active || state.health?.syncActive)) {
+          startSyncStatusPoll();
+          refreshSyncStatus(true);
+        }
+        if (canPollScriptLogs()) {
+          startScriptLogPoll();
+          pollScriptRunLogs(true);
+        }
       }
     });
     window.addEventListener("pagehide", () => {
       stopUpdaterPoll();
       stopUpdaterRestartPoll();
       stopSyncStatusPoll();
+      stopScriptLogPoll();
       if (state.syncLive.optTimer) { clearTimeout(state.syncLive.optTimer); state.syncLive.optTimer = 0; }
       const tok = $("#upd-token");
       if (tok) tok.value = "";

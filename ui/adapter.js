@@ -3831,9 +3831,12 @@
   // updater (2.2.0+): modular online updater (/api/update/*) and DELETE /api/kernels/{id}.
   // uiState / windowArrange / windowSync (2.3.0+): SQLite non-secret UI state, Win32 window tiling,
   // and hybrid multi-window input synchronizer.
+  // debugPipe / pwBridge / scriptRunner / scriptRunnerEnabled (2.4.0+): portless debug pipe
+  // transport, Junglefox --pw-bridge mode, and built-in local Script Runner (/api/scripts/*).
   const ENGINE_CAP_FLAGS = Object.freeze([
     "profileIdSnapshot", "proxyRefresh", "profileLastOpenedAt", "proxyRefreshSystemProxy",
     "vaultRev", "updater", "uiState", "windowArrange", "windowSync",
+    "debugPipe", "pwBridge", "scriptRunner", "scriptRunnerEnabled",
   ]);
   const engineCaps = {
     known: false,
@@ -3846,6 +3849,10 @@
     uiState: false,
     windowArrange: false,
     windowSync: false,
+    debugPipe: false,
+    pwBridge: false,
+    scriptRunner: false,
+    scriptRunnerEnabled: false,
   };
   async function getHealth() {
     const res = await apiFetch("/api/health");
@@ -4252,9 +4259,16 @@
   // object the caller built the body from (a listed profile, a fetched one, a legacy snapshot). The
   // caller's object is left as it is.
   function writableProfile(payload) {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload) || !hasOwn(payload, "lastOpenedAt")) return payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+    const stripLast = hasOwn(payload, "lastOpenedAt");
+    const bs = payload.browserSettings;
+    const hasDtStr = bs && typeof bs === "object" && !Array.isArray(bs) && hasOwn(bs, "debugTransport") && typeof bs.debugTransport === "string";
+    const normDt = hasDtStr ? bs.debugTransport.trim().toLowerCase() : "";
+    const needNormDt = hasDtStr && normDt !== bs.debugTransport;
+    if (!stripLast && !needNormDt) return payload;
     const out = { ...payload };
-    delete out.lastOpenedAt;
+    if (stripLast) delete out.lastOpenedAt;
+    if (needNormDt) out.browserSettings = { ...bs, debugTransport: normDt };
     return out;
   }
 
@@ -4915,6 +4929,113 @@
     return await apiFetch("/api/sync/tab", { method: "POST", json: body });
   }
 
+  // Built-in local Script Runner (engine v2.4.0+, health.scriptRunner & health.scriptRunnerEnabled).
+  // All routes require X-Kameleo-Token and fail closed (403 script_runner_disabled_remote) on
+  // non-loopback binds unless --allow-remote-scripts / KAMELEO_ALLOW_REMOTE_SCRIPTS=1 is set.
+  const SCRIPT_MAX_TARGETS = 64;
+  const trimId = (v) => (typeof v === "string" ? v.trim() : "");
+  async function getScriptRuntimes(opts = {}) {
+    const fetchOpts = opts && Number(opts.timeoutMs) > 0 ? { timeoutMs: Number(opts.timeoutMs) } : {};
+    return await apiFetch("/api/scripts/runtimes", fetchOpts);
+  }
+  async function getScriptTemplates() {
+    return await apiFetch("/api/scripts/templates");
+  }
+  async function listScripts() {
+    return await apiFetch("/api/scripts");
+  }
+  async function getScript(id) {
+    const cleanId = trimId(id);
+    if (!cleanId) throw new Error("缺少脚本 ID");
+    return await apiFetch(`/api/scripts/${encodeURIComponent(cleanId)}`);
+  }
+  async function createScript(doc = {}) {
+    const d = doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    const body = {
+      name: String(d.name ?? "").trim(),
+      language: String(d.language ?? "python").trim().toLowerCase(),
+      description: hasOwn(d, "description") ? String(d.description ?? "") : "",
+      code: typeof d.code === "string" ? d.code : String(d.code ?? ""),
+    };
+    if (hasOwn(d, "timeoutSecs") && d.timeoutSecs !== undefined && d.timeoutSecs !== null && d.timeoutSecs !== "") {
+      body.timeoutSecs = clampInt(d.timeoutSecs, 1, 3600, 300);
+    }
+    if (hasOwn(d, "concurrency") && d.concurrency !== undefined && d.concurrency !== null && d.concurrency !== "") {
+      body.concurrency = clampInt(d.concurrency, 1, 16, 1);
+    }
+    return await apiFetch("/api/scripts", { method: "POST", json: body });
+  }
+  async function updateScript(id, patch = {}) {
+    const cleanId = trimId(id);
+    if (!cleanId) throw new Error("缺少脚本 ID");
+    const p = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+    const body = {};
+    if (hasOwn(p, "name") && p.name !== undefined) body.name = String(p.name ?? "").trim();
+    if (hasOwn(p, "language") && p.language !== undefined) body.language = String(p.language ?? "").trim().toLowerCase();
+    if (hasOwn(p, "description") && p.description !== undefined) body.description = String(p.description ?? "");
+    if (hasOwn(p, "code") && p.code !== undefined) body.code = typeof p.code === "string" ? p.code : String(p.code ?? "");
+    if (hasOwn(p, "timeoutSecs") && p.timeoutSecs !== undefined && p.timeoutSecs !== null && p.timeoutSecs !== "") {
+      body.timeoutSecs = clampInt(p.timeoutSecs, 1, 3600, 300);
+    }
+    if (hasOwn(p, "concurrency") && p.concurrency !== undefined && p.concurrency !== null && p.concurrency !== "") {
+      body.concurrency = clampInt(p.concurrency, 1, 16, 1);
+    }
+    return await apiFetch(`/api/scripts/${encodeURIComponent(cleanId)}`, { method: "PUT", json: body });
+  }
+  async function deleteScript(id) {
+    const cleanId = trimId(id);
+    if (!cleanId) throw new Error("缺少脚本 ID");
+    return await apiFetch(`/api/scripts/${encodeURIComponent(cleanId)}`, { method: "DELETE" });
+  }
+  async function runScript(id, opts = {}) {
+    const cleanId = trimId(id);
+    if (!cleanId) throw new Error("缺少脚本 ID");
+    const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+    const profileIds = Array.from(new Set(
+      (Array.isArray(o.profileIds) ? o.profileIds : []).map(trimId).filter(Boolean)
+    )).slice(0, SCRIPT_MAX_TARGETS);
+    if (!profileIds.length) throw new Error("请先选择至少一个运行中的窗口");
+    const body = { profileIds };
+    if (hasOwn(o, "concurrency") && o.concurrency !== undefined && o.concurrency !== null && o.concurrency !== "") {
+      body.concurrency = clampInt(o.concurrency, 1, 16, 1);
+    }
+    if (hasOwn(o, "timeoutSecs") && o.timeoutSecs !== undefined && o.timeoutSecs !== null && o.timeoutSecs !== "") {
+      body.timeoutSecs = clampInt(o.timeoutSecs, 1, 3600, 300);
+    }
+    return await apiFetch(`/api/scripts/${encodeURIComponent(cleanId)}/run`, { method: "POST", json: body });
+  }
+  async function listScriptRuns(opts = {}) {
+    const fetchOpts = opts && Number(opts.timeoutMs) > 0 ? { timeoutMs: Number(opts.timeoutMs) } : {};
+    return await apiFetch("/api/scripts/runs", fetchOpts);
+  }
+  async function getScriptRun(runId, since, opts = {}) {
+    const cleanId = trimId(runId);
+    if (!cleanId) throw new Error("缺少运行记录 ID");
+    const optObj = (since && typeof since === "object" && !Array.isArray(since))
+      ? since
+      : (opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {});
+    const rawSince = (since && typeof since === "object" && !Array.isArray(since)) ? since.since : since;
+    const params = new URLSearchParams();
+    if (rawSince !== undefined && rawSince !== null && rawSince !== "") {
+      const sNum = Number(rawSince);
+      params.set("since", String(Number.isFinite(sNum) && sNum > 0 ? Math.floor(sNum) : 0));
+    }
+    if (typeof optObj.profileId === "string" && optObj.profileId.trim()) {
+      params.set("profileId", optObj.profileId.trim());
+    }
+    if (hasOwn(optObj, "limit") && optObj.limit !== undefined && optObj.limit !== null && optObj.limit !== "") {
+      params.set("limit", String(clampInt(optObj.limit, 1, 2000, 500)));
+    }
+    const qs = params.toString();
+    const fetchOpts = Number(optObj.timeoutMs) > 0 ? { timeoutMs: Number(optObj.timeoutMs) } : {};
+    return await apiFetch(`/api/scripts/runs/${encodeURIComponent(cleanId)}${qs ? `?${qs}` : ""}`, fetchOpts);
+  }
+  async function stopScriptRun(runId) {
+    const cleanId = trimId(runId);
+    if (!cleanId) throw new Error("缺少运行记录 ID");
+    return await apiFetch(`/api/scripts/runs/${encodeURIComponent(cleanId)}/stop`, { method: "POST", json: {} });
+  }
+
   function cacheProxyGeo(profileId, geo) {
     if (!extras.proxyGeoCache || typeof extras.proxyGeoCache !== "object") {
       extras.proxyGeoCache = Object.create(null);
@@ -4999,6 +5120,17 @@
     broadcastSyncText,
     broadcastSyncNavigate,
     broadcastSyncTab,
+    listScripts,
+    getScript,
+    createScript,
+    updateScript,
+    deleteScript,
+    getScriptTemplates,
+    getScriptRuntimes,
+    runScript,
+    listScriptRuns,
+    getScriptRun,
+    stopScriptRun,
     pruneOrphanWindowSecrets,
     secretPending,
     quickProxyPending,

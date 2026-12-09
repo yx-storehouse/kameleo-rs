@@ -640,18 +640,59 @@
 
         <!-- VIEW 7: CDP & API -->
         <section class="page-view" id="pv-cdp">
-          <div class="tabs-bar"><div class="page-head"><h2 class="page-title">CDP 网关</h2><p class="page-sub">CDP / Juggler 反向代理网关，可用 Playwright 或 REST API 接入运行中的窗口</p></div></div>
+          <div class="tabs-bar cdp-tabs-bar">
+            <div class="page-head"><h2 class="page-title">CDP 网关</h2><p class="page-sub">无端口 Pipe / WebSocket 反向代理网关、隐身接入示例与内置本地脚本运行器</p></div>
+            <div class="tabs-spacer"></div>
+            <div class="cdp-subtabs" id="cdp-subtabs" role="tablist" aria-label="CDP 网关分区">
+              <button type="button" class="cdp-subtab active" id="btn-cdp-tab-gateway" data-cdp-tab="gateway" role="tab" aria-selected="true" aria-controls="cdp-pane-gateway">接入点与示例</button>
+              <button type="button" class="cdp-subtab" id="btn-cdp-tab-scripts" data-cdp-tab="scripts" role="tab" aria-selected="false" aria-controls="cdp-pane-scripts">脚本运行器</button>
+            </div>
+          </div>
           <div class="subview-body">
-            <div class="sec-card"><div class="sec-title"><span>当前运行中的自动化接入点</span></div><div id="cdp-live-list" style="display:flex;flex-direction:column;gap:8px"></div></div>
-            <div class="sec-card">
-              <div class="sec-title"><span>Playwright / 标准 Python REST 接入示例</span><button class="btn xs soft" id="btn-copy-cdp-snippet">复制代码</button></div>
-              <pre class="code-dark" id="cdp-snippet">import json, urllib.request
+            <!-- Sub-tab 1: Gateway endpoints & 6-tab code snippets (default active) -->
+            <div class="cdp-pane active" id="cdp-pane-gateway" data-cdp-pane="gateway" role="tabpanel" aria-labelledby="btn-cdp-tab-gateway">
+              <div class="sec-card">
+                <div class="sec-title">
+                  <span>当前运行中的自动化接入点</span>
+                  <div class="cdp-title-chips">
+                    <span class="chip muted" id="cdp-default-transport-chip">默认通道检测中</span>
+                    <span class="chip muted" id="cdp-live-summary">0 个运行中</span>
+                  </div>
+                </div>
+                <div id="cdp-live-list" class="cdp-live-list"></div>
+              </div>
+              <div class="sec-card">
+                <div class="sec-title cdp-snip-head">
+                  <span>自动化接入代码示例</span>
+                  <div class="cdp-snip-actions">
+                    <select class="input sm cdp-prof-sel" id="cdp-snippet-profile" aria-label="示例目标窗口">
+                      <option value="">创建新窗口示例</option>
+                    </select>
+                    <button type="button" class="btn xs soft" id="btn-copy-cdp-snippet">复制代码</button>
+                  </div>
+                </div>
+                <div class="cdp-snip-tabs" id="cdp-snippet-tabs" role="tablist" aria-label="代码示例语言与框架">
+                  <button type="button" class="cdp-snip-tab active" data-snippet-tab="playwright-chroma" role="tab" aria-selected="true">Playwright (Chroma)</button>
+                  <button type="button" class="cdp-snip-tab" data-snippet-tab="stealth-sdk" role="tab" aria-selected="false">隐身 SDK (免泄露)</button>
+                  <button type="button" class="cdp-snip-tab" data-snippet-tab="patchright" role="tab" aria-selected="false">Patchright</button>
+                  <button type="button" class="cdp-snip-tab" data-snippet-tab="playwright-junglefox" role="tab" aria-selected="false">Playwright (Junglefox 桥接)</button>
+                  <button type="button" class="cdp-snip-tab" data-snippet-tab="puppeteer" role="tab" aria-selected="false">Puppeteer</button>
+                  <button type="button" class="cdp-snip-tab" data-snippet-tab="nodriver" role="tab" aria-selected="false">nodriver</button>
+                </div>
+                <div class="cdp-snip-hint" id="cdp-snippet-hint">使用 Playwright 标准 CDP 反向代理接入 Chroma 内核；令牌从环境变量 <code>KAMELEO_API_TOKEN</code> 读取。</div>
+                <pre class="code-dark" id="cdp-snippet">import json, os, urllib.request
 from playwright.sync_api import sync_playwright
 
 BASE = "http://127.0.0.1:5055"
+TOKEN = os.environ.get("KAMELEO_API_TOKEN", "")
+
 def api(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
-    hdrs = {"Content-Type": "application/json"} if data else {}
+    hdrs = {}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    if TOKEN:
+        hdrs["X-Kameleo-Token"] = TOKEN
     req = urllib.request.Request(f"{BASE}{path}", data=data, method=method, headers=hdrs)
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
@@ -660,15 +701,145 @@ prof = api("POST", "/api/profiles", {"name": "AutoBot", "osFamily": "windows"})
 rt = api("POST", f"/api/profiles/{prof['id']}/start", {})
 
 with sync_playwright() as p:
-    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{prof['id']}")
+    cdp_hdrs = {"X-Kameleo-Token": TOKEN} if TOKEN else None
+    browser = p.chromium.connect_over_cdp(f"{BASE}/cdp/{prof['id']}", headers=cdp_hdrs)
     page = browser.contexts[0].pages[0]
     page.goto("https://httpbin.org/headers")
     print(page.content())
     browser.close()
 
 api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
-              <div style="font-size:12px;color:var(--text-2);line-height:1.8">
-                核心 REST 接口：<code>GET/POST /api/profiles</code> · <code>POST /api/profiles/search</code> · <code>PUT/DELETE /api/profiles/{id}</code> · <code>POST /api/profiles/{id}/start|stop|duplicate</code> · <code>GET/POST/DELETE /api/profiles/{id}/cookies</code> · <code>WS /cdp/{id}</code>
+                <div class="cdp-rest-line">
+                  核心 REST / WS 接口：<code>GET/POST /api/profiles</code> · <code>POST /api/profiles/search</code> · <code>PUT/DELETE /api/profiles/{id}</code> · <code>POST /api/profiles/{id}/start|stop|duplicate</code> · <code>GET/POST/DELETE /api/profiles/{id}/cookies</code> · <code>WS /cdp/{id}</code> · <code>WS /playwright/{id}</code> · <code>/api/scripts</code>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-tab 2: Built-in Local Script Runner workbench -->
+            <div class="cdp-pane hidden" id="cdp-pane-scripts" data-cdp-pane="scripts" role="tabpanel" aria-labelledby="btn-cdp-tab-scripts">
+              <div class="sync-degraded-note hidden" id="sr-degraded-note" role="status"></div>
+              <div class="sr-workbench" id="sr-workbench">
+                <div class="sec-card sr-rt-bar" id="sr-runtime-bar">
+                  <div class="sr-rt-chips">
+                    <span class="sr-rt-label">本机运行环境</span>
+                    <span class="chip muted" id="sr-rt-python">Python 检测中…</span>
+                    <span class="chip muted" id="sr-rt-node">Node.js 检测中…</span>
+                    <span class="chip muted" id="sr-rt-sdk">隐身 SDK 检测中…</span>
+                  </div>
+                  <button type="button" class="btn xs" id="btn-sr-refresh-rt">刷新环境</button>
+                </div>
+
+                <div class="sr-layout">
+                  <aside class="sr-sidebar">
+                    <div class="sr-side-head">
+                      <span>已保存脚本 (<span id="sr-count">0</span>)</span>
+                      <button type="button" class="btn xs primary" id="btn-sr-new">+ 新建脚本</button>
+                    </div>
+                    <div class="sr-tpl-bar">
+                      <select class="input sm" id="sr-template-select" aria-label="从内置模板创建脚本">
+                        <option value="">从内置模板创建…</option>
+                      </select>
+                      <button type="button" class="btn xs soft" id="btn-sr-clone-tpl">克隆</button>
+                    </div>
+                    <div class="sr-list" id="sr-list"></div>
+                  </aside>
+
+                  <div class="sr-main">
+                    <div class="sec-card" id="sr-editor-card">
+                      <div class="sec-title sr-ed-head">
+                        <div class="sr-ed-title-wrap">
+                          <span id="sr-editor-title">新建脚本</span>
+                          <span class="chip upd-chip-warn hidden" id="sr-dirty-chip">未保存</span>
+                        </div>
+                        <div class="sr-ed-actions">
+                          <button type="button" class="btn xs primary" id="btn-sr-save">保存</button>
+                          <button type="button" class="btn xs" id="btn-sr-dup">复制副本</button>
+                          <button type="button" class="btn xs soft" id="btn-sr-copy-code">复制代码</button>
+                          <button type="button" class="btn xs danger" id="btn-sr-delete" disabled>删除</button>
+                        </div>
+                      </div>
+                      <div class="sr-meta-grid">
+                        <div class="field sr-meta-name">
+                          <label for="sr-name">脚本名称</label>
+                          <input id="sr-name" class="input sm" maxlength="120" autocomplete="off" placeholder="例如：批量采集页面标题" />
+                        </div>
+                        <div class="field">
+                          <label for="sr-lang">语言</label>
+                          <select id="sr-lang" class="input sm">
+                            <option value="python">Python</option>
+                            <option value="node">Node.js</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label for="sr-timeout">超时 (秒)</label>
+                          <input id="sr-timeout" type="number" class="input sm mono" min="1" max="3600" value="300" />
+                        </div>
+                        <div class="field">
+                          <label for="sr-concurrency">并发数</label>
+                          <input id="sr-concurrency" type="number" class="input sm mono" min="1" max="16" value="1" />
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label for="sr-desc">描述（可选）</label>
+                        <input id="sr-desc" class="input sm" maxlength="1000" autocomplete="off" placeholder="简述脚本用途、依赖或注意事项…" />
+                      </div>
+                      <div class="field">
+                        <div class="sr-code-lbl-row">
+                          <label for="sr-code">脚本代码</label>
+                          <span class="sr-code-size mono" id="sr-code-size">0 B / 512 KiB</span>
+                        </div>
+                        <textarea id="sr-code" class="code-area sr-code-area" rows="12" spellcheck="false" placeholder="# 通过环境变量读取 KAMELEO_BASE_URL / KAMELEO_API_TOKEN / KAMELEO_PROFILE_ID / KAMELEO_CDP_WS_URL"></textarea>
+                      </div>
+                      <div class="sr-env-hint">
+                        注入环境变量：<code>KAMELEO_BASE_URL</code> · <code>KAMELEO_API_TOKEN</code> · <code>KAMELEO_PROFILE_ID</code> · <code>KAMELEO_PROFILE_NAME</code> · <code>KAMELEO_CDP_WS_URL</code> · <code>KAMELEO_PROTOCOL</code> · <code>KAMELEO_DEBUG_TRANSPORT</code> · <code>KAMELEO_ENGINE_EXE</code> · <code>PYTHONPATH</code>（stdout/stderr 中 Token 已自动脱敏）
+                      </div>
+                    </div>
+
+                    <div class="sec-card" id="sr-run-card">
+                      <div class="sec-title sr-run-head">
+                        <span>运行与实时日志</span>
+                        <span class="chip muted" id="sr-active-chip">空闲</span>
+                      </div>
+                      <div class="sr-target-bar">
+                        <div class="sr-target-meta">
+                          <span>目标运行中窗口 (<strong id="sr-target-cnt">0</strong>)</span>
+                          <button type="button" class="btn xs ghost" id="btn-sr-sel-all">全选</button>
+                          <button type="button" class="btn xs ghost" id="btn-sr-sel-none">清空</button>
+                        </div>
+                        <div class="sr-run-btns">
+                          <button type="button" class="btn sm primary" id="btn-sr-run">运行脚本</button>
+                          <button type="button" class="btn sm danger" id="btn-sr-stop" disabled>停止运行</button>
+                        </div>
+                      </div>
+                      <div class="sr-targets" id="sr-targets"></div>
+
+                      <div class="sr-runs-wrap">
+                        <div class="sr-runs-head">
+                          <span>最近运行记录</span>
+                          <button type="button" class="btn xs ghost" id="btn-sr-refresh-runs">刷新</button>
+                        </div>
+                        <div class="sr-runs" id="sr-runs"></div>
+                      </div>
+
+                      <div class="sr-run-targets hidden" id="sr-run-targets"></div>
+
+                      <div class="sr-log-bar">
+                        <div class="sr-log-bar-left">
+                          <select class="input sm sr-log-filter" id="sr-log-filter" aria-label="按窗口筛选日志">
+                            <option value="">全部窗口</option>
+                          </select>
+                          <label class="chk"><input type="checkbox" id="sr-log-autoscroll" checked /> <span>自动滚动</span></label>
+                          <span class="chip upd-chip-warn hidden" id="sr-log-truncated">早期日志已截断</span>
+                        </div>
+                        <div class="sr-log-bar-right">
+                          <button type="button" class="btn xs" id="btn-sr-log-copy">复制日志</button>
+                          <button type="button" class="btn xs ghost" id="btn-sr-log-clear">清空视图</button>
+                        </div>
+                      </div>
+                      <pre class="code-dark sr-log-output" id="sr-log-output">暂无日志输出。</pre>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1248,6 +1419,15 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
               <div class="f-grid-2">
                 <div class="field"><label>绑定平台账号</label><select id="f-account-id" class="input"><option value="">-- 不绑定 --</option></select></div>
                 <div class="field"><label>密码管理器</label><select id="f-pwd-mgr" class="input"><option value="enabled">Enabled (允许保存密码)</option><option value="disabled">Disabled (禁用密码弹窗)</option></select></div>
+                <div class="field" id="f-debug-transport-wrap" style="grid-column:1/-1">
+                  <label for="f-debug-transport">调试通道传输模式</label>
+                  <select id="f-debug-transport" class="input">
+                    <option value="">默认（无端口管道，推荐）</option>
+                    <option value="pipe">无端口管道 (pipe)</option>
+                    <option value="port">本机回环端口 (port)</option>
+                  </select>
+                  <div class="field-help" id="f-debug-transport-hint">默认通过匿名管道连接内核，不监听任何本机 TCP 调试端口；如需兼容旧工具直连调试端口可切换为 port。</div>
+                </div>
                 <div class="field" style="grid-column:1/-1"><label>起始页 URL</label><input id="f-start-page" class="input mono" value="about:blank" /></div>
                 <div class="field" style="grid-column:1/-1"><label>附加启动参数 (每行一个)</label><textarea id="f-args" class="input mono" rows="3" placeholder="--mute-audio"></textarea></div>
               </div>
@@ -1344,11 +1524,22 @@ api("POST", f"/api/profiles/{prof['id']}/stop", {})</pre>
     <div class="modal-box md">
       <div class="d-head"><h3>CDP / Juggler 自动化接入点</h3><button type="button" class="close-drawer d-close" data-close="modal-auto" aria-label="关闭" data-tip="关闭 (Esc)"><svg class="ic-x" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button></div>
       <div class="d-body">
+        <div class="auto-meta-bar" id="auto-meta-bar">
+          <strong class="truncate" id="auto-profile-name"></strong>
+          <span class="chip" id="auto-proto-chip">cdp</span>
+          <span class="chip ok" id="auto-transport-chip">PIPE 无端口</span>
+        </div>
         <div class="field"><label>HTTP CDP 网关 URL (Playwright connect_over_cdp)</label><input id="auto-http" class="input mono" readonly /></div>
         <div class="field"><label>内置反向代理 WebSocket URL</label><input id="auto-ws" class="input mono" readonly /></div>
-        <div class="field"><label>Python 示例</label><textarea id="auto-pw" class="code-area" rows="9" readonly></textarea></div>
+        <div class="field"><label id="auto-pw-label">Python 示例</label><textarea id="auto-pw" class="code-area" rows="11" readonly></textarea></div>
       </div>
-      <div class="d-foot"><button class="btn sm" id="btn-copy-ws">复制 WS</button><div class="d-foot-right"><button class="btn primary sm close-drawer" data-close="modal-auto">关闭</button></div></div>
+      <div class="d-foot">
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn sm" id="btn-copy-ws">复制 WS</button>
+          <button type="button" class="btn sm soft" id="btn-copy-auto-pw">复制示例</button>
+        </div>
+        <div class="d-foot-right"><button type="button" class="btn primary sm close-drawer" data-close="modal-auto">关闭</button></div>
+      </div>
     </div>
   </div>
 
